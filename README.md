@@ -6,13 +6,21 @@ Mosaic is being built in stages. Each stage is one pull request, reviewed before
 
 | Stage | What it adds | Status |
 |---|---|---|
-| 1 | The record: tables, rows, links and versions | This pull request |
-| 2 | Signatures: every change signed by its author's key | Next |
-| 3 | Reading: a plain page to browse tables, rows and history | |
-| 4 | Accounts: sign in with an emailed code | |
-| 5 | Suggestions: propose a change, discuss it, a reviewer merges or rejects it with a reason | |
-| 6 | Sources, files and credit | |
-| 7 | Running it on a server | |
+| 1 | The record: tables, rows, links and versions | Done |
+| — | A browse page: tables, rows, versions, what changed, what links here, the log | This pull request |
+| 2 | Edit proposals: every change is proposed, checked, discussed and merged whole or not at all | Next |
+| 3 | A web API and a `mosaic` command line | |
+| 4 | Stamps: every change signed by its author | |
+| 5 | Accounts and levels | |
+| 6 | Pages to browse and review | |
+| 7 | Files | |
+| 8 | Running it on its own server | |
+
+## Try the browse page
+
+`npm install`, then `node scripts/dev.ts`. It starts a throwaway database with a little example data and serves the page at http://localhost:8080. It reads only; nothing on the page can change the record. The page checks for new commits every few seconds and redraws, and reloads itself when the page's own code changes.
+
+To run it against a real database: `DATABASE_URL=postgres://mosaic:...@host/mosaic node src/server.ts`, or build the `Dockerfile`. `scripts/seed-example.ts` fills an empty preview database with the same example data and refuses to touch one that has any commit.
 
 ## How the record works
 
