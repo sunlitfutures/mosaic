@@ -100,3 +100,11 @@ textarea { min-height: 70px; resize: vertical; }
 .inline-form { margin: 8px 0; display: grid; gap: 6px; }
 .edit-card { border: 1px solid var(--line); border-radius: 8px; padding: 12px; background: var(--surface); }
 .edit-card h3 { font-size: 14px; margin: 0 0 8px; }
+@media (max-width: 600px) {
+  header { gap: 10px; }
+  header .tag { display: none; }
+  nav { gap: 12px; margin-left: 4px; }
+  #live { font-size: 0; gap: 0; }
+  #acct button.who { max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #acct .btn { padding: 4px 10px; }
+}
