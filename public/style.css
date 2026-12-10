@@ -132,3 +132,11 @@ form.stack .two { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
   nav { order: 3; width: 100%; margin: 0; gap: 18px; }
   #live { margin-left: auto; }
 }
+
+/* Exact changes */
+.diff { line-height: 1.6; }
+.diff del { color: var(--bad); background: color-mix(in srgb, var(--bad) 12%, transparent); text-decoration: line-through; border-radius: 3px; padding: 0 1px; }
+.diff ins { color: var(--good); background: color-mix(in srgb, var(--good) 14%, transparent); text-decoration: none; border-radius: 3px; padding: 0 1px; }
+.counts { font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.counts .add { color: var(--good); }
+.counts .rem { color: var(--bad); }
