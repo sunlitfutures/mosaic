@@ -191,6 +191,84 @@ function versionCounts(d, h, spec) {
   }).join('<br>');
 }
 
+async function rowAuthors(id, spec, hist, perVersion, upto) {
+  const props = {};
+  await Promise.all([...new Set(hist.map((h) => h.proposal).filter(Boolean))].map(async (n) => { props[n] = await get(`proposal/${n}`).catch(() => null); }));
+  const names = {};
+  for (const h of hist) for (const a of h.authors ?? [h.by]) names[a.person] = a.name;
+  for (const p of Object.values(props)) if (p) for (const x of [p.by, ...p.revisions.map((r) => r.by), ...p.family.map((f) => f.by)]) names[x.person] ??= x.name;
+  // Which change in the proposal made this row, then who wrote this column of it.
+  const colAuthor = (h, col, values) => {
+    const p = h.proposal && props[h.proposal];
+    if (p) {
+      let i = p.raw.findIndex((op) => op.record === id);
+      if (i < 0) {
+        let best = -1, score = -1;
+        p.raw.forEach((op, j) => {
+          if (op.op !== 'put' || op.record !== undefined || specOf(tableSpecs ?? [], op.type)?.name !== spec.name) return;
+          let sc = 0;
+          for (const [k, x] of Object.entries(op.fields ?? {})) if (JSON.stringify(values[k]) === JSON.stringify(x) || (typeof x === 'string' && x.startsWith('$'))) sc++;
+          if (sc > score) { score = sc; best = j; }
+        });
+        i = best;
+      }
+      const w = i >= 0 ? p.credit[`${i}.${col}`] ?? p.credit[String(i)] : null;
+      if (w) return w;
+    }
+    return h.by.person;
+  };
+  const seg = {}, val = {}, people = {};
+  const person = (w) => (people[w] ??= { person: w, name: names[w] ?? w, chars: 0, values: 0, versions: [] });
+  for (const h of [...hist].reverse()) {
+    if (h.version > upto) break;
+    const dd = perVersion[hist.indexOf(h)];
+    if (!dd) continue;
+    const values = Object.fromEntries(dd.changes.map((c) => [c.column, c.to]));
+    for (const c of dd.changes) {
+      const f = spec.fields.find((x) => x.name === c.column);
+      if (!f) continue;
+      const who = colAuthor(h, c.column, values);
+      const d = mosaicDiff.diff(c.from, c.to);
+      person(who).versions.push({ version: h.version, proposal: h.proposal, column: c.column, text: f.datatype === 'text', added: d.added, removed: d.removed });
+      if (f.datatype === 'text' && (typeof c.to === 'string' || c.to == null)) {
+        const old = seg[f.name] ?? [];
+        const out = [];
+        let si = 0, off = 0;
+        const take = (len, keep) => {
+          while (len > 0 && si < old.length) {
+            const [t, w] = old[si];
+            const n = Math.min(t.length - off, len);
+            if (keep) out.push([t.slice(off, off + n), w]);
+            off += n; len -= n;
+            if (off >= t.length) { si++; off = 0; }
+          }
+        };
+        const td = mosaicDiff.diff(typeof c.from === 'string' ? c.from : '', c.to ?? '');
+        for (const [op, t] of td.pieces) { if (op === '=') take(t.length, true); else if (op === '-') take(t.length, false); else out.push([t, who]); }
+        const merged = [];
+        for (const [t, w] of out) { const last = merged[merged.length - 1]; if (last && last[1] === w) last[0] += t; else merged.push([t, w]); }
+        seg[f.name] = merged;
+      } else if (c.to == null) delete val[f.name]; else val[f.name] = who;
+    }
+  }
+  for (const segs of Object.values(seg)) for (const [t, w] of segs) person(w).chars += mosaicDiff.count(t);
+  for (const w of Object.values(val)) person(w).values += 1;
+  const list = Object.values(people).filter((x) => x.chars || x.values).sort((a, b) => b.chars - a.chars || b.values - a.values);
+  return { seg, val, list };
+}
+
+// The row's columns; with an author chosen, what they wrote is highlighted.
+function fieldsHtml(spec, fields, changed, t, who, blame) {
+  return spec.fields.map((f) => {
+    let body = show(f, fields[f.name], t);
+    let mine = false;
+    if (who && f.datatype === 'text' && blame.seg[f.name]) {
+      body = blame.seg[f.name].map(([x, w]) => (w === who ? `<mark>${textHtml(x, t)}</mark>` : textHtml(x, t))).join('');
+    } else if (who && blame.val[f.name] === who) mine = true;
+    return `<dt>${esc(f.name)}</dt><dd class="${changed.has(f.name) && !who ? 'chg' : ''}${mine ? ' mine' : ''}">${body}</dd>`;
+  }).join('');
+}
+
 async function rowPage(id, v) {
   const [r, hist, links, all, pending] = await Promise.all([get(`row/${id}${v ? `?version=${v}` : ''}`), get(`history/${id}`), get(`links/${id}`), specs(), get(`proposals?state=open&touches=${id}`)]);
   const perVersion = await Promise.all(hist.slice(0, 30).map((h) => h.op === 'put' ? get(`diff/${id}?to=${h.version}`).catch(() => null) : null));
@@ -199,6 +277,7 @@ async function rowPage(id, v) {
   const changed = new Set(d ? d.changes.map((c) => c.column) : []);
   const changedIds = (dd) => (dd ? dd.changes.flatMap((c) => pointers(spec, { [c.column]: c.from }).concat(pointers(spec, { [c.column]: c.to }))) : []);
   const t = await titlesFor([...pointers(spec, r.fields), ...links.map((l) => l.record), ...changedIds(d), ...perVersion.flatMap(changedIds)]);
+  const blame = await rowAuthors(id, spec, hist, perVersion, r.version);
   const old = r.version !== r.latest;
   main.innerHTML = `
     <div class="crumbs"><a href="#/">Tables</a> / <a href="#/t/${encodeURIComponent(r.table)}">${esc(r.table)}</a></div>
@@ -213,7 +292,7 @@ async function rowPage(id, v) {
     ${!old && !r.deleted ? `<div class="actions"><a class="btn" href="#/r/${id}/edit">Propose an edit</a><a class="btn danger" href="#/r/${id}/delete">Propose deleting it</a></div>` : ''}
     ${pending.length ? `<div class="box"><h3>${pending.length === 1 ? 'An open proposal would change this row' : `${pending.length} open proposals would change this row`}</h3>
       <ul class="plain">${pending.map((x) => `<li><a href="#/p/${x.num}">#${x.num} ${esc(x.title)}</a> ${checksBadge(x.checks)} <span class="muted small">${esc(x.by.name)}</span></li>`).join('')}</ul></div>` : ''}
-    <dl class="fields">${spec.fields.map((f) => `<dt>${esc(f.name)}</dt><dd class="${changed.has(f.name) ? 'chg' : ''}">${show(f, r.fields[f.name], t)}</dd>`).join('')}</dl>
+    <dl class="fields" id="fields">${fieldsHtml(spec, r.fields, changed, t, null, blame)}</dl>
     <h2>Every version</h2>
     ${hist.map((h, i) => { const dd = perVersion[i]; const by = (h.authors ?? [h.by]).map((a) => esc(a.name)).join(', '); return `<div class="ver${h.version === r.version ? ' here' : ''}">
       <div class="vhead"><a href="#/r/${id}${h.version === r.latest ? '' : `?v=${h.version}`}"><b>Version ${h.version}</b></a>${h.version === r.latest ? ' <span class="kind">now</span>' : ''}${h.version === 1 ? ' <span class="muted small">created</span>' : ''} <span class="muted small">${when(h.at)} · ${by}</span></div>
@@ -221,7 +300,25 @@ async function rowPage(id, v) {
       ${h.op === 'delete' ? '<div class="vwhy deleted">Deleted</div>' : dd && dd.changes.length ? `<table><tbody>${[...dd.changes].sort((a, b) => spec.fields.findIndex((f) => f.name === a.column) - spec.fields.findIndex((f) => f.name === b.column)).map((c) => { const f = spec.fields.find((x) => x.name === c.column) ?? { datatype: 'text' }; return `<tr><td class="col">${esc(c.column)}</td><td>${changeHtml(f, c.from, c.to, t)}</td></tr>`; }).join('')}</tbody></table>` : ''}
     </div>`; }).join('')}
     <h2>What links here</h2>
-    ${links.length ? `<ul class="plain">${links.map((l) => `<li>${rowLink(l.record, t)} <span class="muted small">${esc(l.how === 'mention' ? `mentions it in ${l.field}` : `${l.field}`)}</span></li>`).join('')}</ul>` : '<p class="muted">Nothing links here yet.</p>'}`;
+    ${links.length ? `<ul class="plain">${links.map((l) => `<li>${rowLink(l.record, t)} <span class="muted small">${esc(l.how === 'mention' ? `mentions it in ${l.field}` : `${l.field}`)}</span></li>`).join('')}</ul>` : '<p class="muted">Nothing links here yet.</p>'}
+    <h2>Who wrote this row</h2>
+    <p class="muted small">Most first, by what of theirs is still here${old ? ' in this version' : ''}. Tap a name to see it.</p>
+    <div class="authors">${blame.list.map((a, i) => `<button class="author" data-who="${esc(a.person)}"><b>${esc(a.name)}</b> <span class="muted small">${[a.chars && plural(a.chars, 'character'), a.values && plural(a.values, 'value')].filter(Boolean).join(' · ')}</span></button>`).join('') || '<span class="muted">Nobody yet.</span>'}</div>
+    <div id="theirs"></div>`;
+  // Tapping a name highlights what they wrote above and lists their changes; tapping it again clears it.
+  let who = null;
+  main.querySelector('.authors')?.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-who]');
+    if (!b) return;
+    who = who === b.dataset.who ? null : b.dataset.who;
+    for (const x of main.querySelectorAll('.author')) x.classList.toggle('on', x.dataset.who === who);
+    document.getElementById('fields').innerHTML = fieldsHtml(spec, r.fields, changed, t, who, blame);
+    const a = blame.list.find((x) => x.person === who);
+    document.getElementById('theirs').innerHTML = a ? `<div class="box"><h3>What ${esc(a.name)} wrote</h3>
+      <p class="muted small">Highlighted above. Their changes to this row:</p>
+      <ul class="plain">${a.versions.map((x) => `<li><a href="#/r/${id}?v=${x.version}">Version ${x.version}</a>${x.proposal ? ` · <a href="#/p/${x.proposal}">#${x.proposal}</a>` : ''} · ${esc(x.column)} ${x.text ? counts(x) : ''}</li>`).join('')}</ul></div>` : '';
+    if (a) document.getElementById('fields').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  });
 }
 
 // ---- proposals -----------------------------------------------------------------------------------------------

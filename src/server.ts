@@ -8,6 +8,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import pg from 'pg';
 import { endSession, newSession, sessions, signin, signup, type Account } from './accounts.ts';
 import { MosaicError, bad } from './errors.ts';
+import { logEvent, readerId, type Event } from './events.ts';
 import { ROW_ID } from './ids.ts';
 import * as proposals from './proposals.ts';
 import { diff, history, linksHere, log, row, rows, tables, titles } from './read.ts';
@@ -163,6 +164,51 @@ async function postApi(parts: string[], b: Record<string, unknown>, me: Me, ip: 
   throw new MosaicError(404, 'no such path');
 }
 
+// ---- the log of what happens (sql/04-events.sql) ------------------------------------------------------------
+
+// The page polls these to stay current; they say nothing about what anyone read or did.
+const QUIET = new Set(['head', 'me', 'titles']);
+const WRITES: Record<string, string> = { signup: 'signup', signin: 'signin', switch: 'switch', signout: 'signout', proposals: 'propose' };
+
+// Which app asked: its own name if it gives one (x-mosaic-client), else "browser", else the first word of its
+// user agent (like curl/8.5.0). Never the whole user agent, which could tell people apart.
+function clientOf(req: IncomingMessage): string | null {
+  const own = req.headers['x-mosaic-client'];
+  if (typeof own === 'string' && own.trim()) return own.trim().slice(0, 100);
+  const ua = req.headers['user-agent'] ?? '';
+  if (/Mozilla\//.test(ua)) return 'browser';
+  return ua.split(/\s/)[0]?.slice(0, 60) || null;
+}
+
+function eventOf(req: IncomingMessage, parts: string[], q: URLSearchParams, me: Me, ip: string, out: unknown, status: number, ms: number, err?: MosaicError): Event | null {
+  const [what, id, action] = parts;
+  if (!what) return null;
+  const o = (out ?? {}) as Record<string, any>;
+  const base = { client: clientOf(req), path: `/api/${parts.join('/')}${q.size ? `?${q}` : ''}`, status, ms, ...(err ? { detail: { error: err.message } } : {}) };
+  // Reads carry a reader id that changes daily, never an account; the IP and user agent only feed the hash.
+  const reader = readerId(me.tokens[0] ?? `${ip} ${req.headers['user-agent'] ?? ''}`);
+  if (req.method === 'GET' || req.method === 'HEAD') {
+    if (QUIET.has(what)) return null;
+    const one = id && ROW_ID.test(id) ? [id] : undefined;
+    const ids = what === 'rows' && Array.isArray(o.rows) ? o.rows.map((r: { id: string }) => r.id).filter((x: unknown) => typeof x === 'string') : one;
+    return { kind: `read_${what}`.slice(0, 40).replace(/[^a-z_]/g, '_'), reader, target: id ?? q.get('table') ?? null, ids, ...base };
+  }
+  // Writes name the account that made them, or for a refused sign-in or sign-up, only the reader id.
+  const account = (what === 'signup' || what === 'signin') ? (o.current?.id ?? null) : (me.current?.id ?? null);
+  const kind = what === 'proposal' ? (action ?? 'proposal').replace(/[^a-z_]/g, '_') : WRITES[what] ?? 'unknown';
+  const target = what === 'proposal' ? id : what === 'proposals' ? (o.num != null ? String(o.num) : null) : what === 'switch' ? account : null;
+  const extra: Record<string, unknown> = {};
+  if (what === 'proposals' && o.checks) extra.checks_ok = o.checks.ok;
+  if (action === 'merge' && o.commit) { extra.commit = o.commit.seq; }
+  if (action === 'accept' && o.into) { extra.into = o.into; extra.rev = o.rev; }
+  const ids = action === 'merge' && o.commit ? o.commit.records.map((r: { id: string }) => r.id) : undefined;
+  return { kind, account, reader: account ? null : reader, target, ids, ...base, detail: err ? { error: err.message } : Object.keys(extra).length ? extra : undefined };
+}
+
+function record(e: Event | null) {
+  if (e) logEvent(pool, e).catch((x) => console.error('event log:', x instanceof Error ? x.message : x));
+}
+
 function send(res: ServerResponse, status: number, type: string, payload: string | Buffer, extra: string[] = []) {
   const h: Record<string, string | string[]> = { 'content-type': type, 'cache-control': 'no-store' };
   if (extra.length) h['set-cookie'] = extra;
@@ -175,6 +221,8 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
   if (url.pathname.startsWith('/api/')) {
     const parts = url.pathname.slice(5).split('/').filter(Boolean);
     let me: Me = { tokens: [], accounts: [], current: null, cookies: [] };
+    const started = Date.now();
+    const ip = String(req.headers['x-forwarded-for'] ?? req.socket.remoteAddress ?? '').split(',')[0]!.trim();
     try {
       me = await whoIs(req);
       let out: unknown;
@@ -184,14 +232,18 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
         const origin = req.headers.origin;
         if (origin && new URL(origin).host !== req.headers.host) throw new MosaicError(403, 'requests come from this page only');
         if (!(req.headers['content-type'] ?? '').startsWith('application/json')) throw bad('send JSON');
-        const ip = String(req.headers['x-forwarded-for'] ?? req.socket.remoteAddress ?? '').split(',')[0]!.trim();
         out = await postApi(parts, await body(req), me, ip);
       } else throw new MosaicError(405, 'GET or POST');
-      return send(res, 200, 'application/json', JSON.stringify(out), me.cookies);
+      send(res, 200, 'application/json', JSON.stringify(out), me.cookies);
+      return record(eventOf(req, parts, url.searchParams, me, ip, out, 200, Date.now() - started));
     } catch (e) {
-      if (e instanceof MosaicError) return send(res, e.status, 'application/json', JSON.stringify({ error: e.message, detail: e.detail }), me.cookies);
+      if (e instanceof MosaicError) {
+        send(res, e.status, 'application/json', JSON.stringify({ error: e.message, detail: e.detail }), me.cookies);
+        return record(eventOf(req, parts, url.searchParams, me, ip, null, e.status, Date.now() - started, e));
+      }
       console.error(e);
-      return send(res, 500, 'application/json', JSON.stringify({ error: 'something went wrong' }));
+      send(res, 500, 'application/json', JSON.stringify({ error: 'something went wrong' }));
+      return record(eventOf(req, parts, url.searchParams, me, ip, null, 500, Date.now() - started, new MosaicError(500, 'something went wrong')));
     }
   }
   if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, 'text/plain', 'GET only');

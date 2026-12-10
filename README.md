@@ -33,6 +33,14 @@ Every action is one transaction under the canon's lock, so two merges at once ca
 
 An account is a username, a real name shown with everything it does, and a password stored only as a scrypt hash. A browser can be signed in to several accounts and switch between them. A new account may open one proposal a minute. Emailed sign-in codes replace passwords when accounts are built for real.
 
+## Who wrote a row
+
+Each row's page lists everyone whose words or values are still in it, most first, by what of theirs survives. Tapping a name highlights exactly what they wrote and lists their changes to the row. Text is credited by the characters each person added; other values go to whoever set them. A suggestion accepted into a proposal keeps its own author.
+
+## The event log
+
+Everything that happens is kept in `ev.events`, append-only like the canon, so later features (profiles, credit, how often data is used) can be built from real history. A write (signing up or in, proposing, merging, accepting, rejecting, withdrawing, commenting) names the account that made it, its target, the rows it touched, and the reason if it was refused. A read never names an account: it carries only a reader id, a hash with a salt that changes every day, so readers can be counted without a record of what any one person looked at. No IP address, full user agent or password is stored. An app can name itself in an `x-mosaic-client` header.
+
 ## Try the browse page
 
 `npm install`, then `node scripts/dev.ts`. It starts a throwaway database with a little example data and serves the page at http://localhost:8080. The admin account's password there is `admin-dev-only`. The page checks for new commits every few seconds and redraws, and reloads itself when the page's own code changes.
