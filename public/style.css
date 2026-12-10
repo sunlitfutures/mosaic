@@ -110,3 +110,25 @@ textarea { min-height: 70px; resize: vertical; }
 }
 .msg, .comment { overflow-wrap: anywhere; }
 td { overflow-wrap: break-word; }
+
+/* Polish: labels on one line, changed fields marked, the guide */
+form.stack label .lab { color: var(--ink2); font-size: 13px; }
+form.stack label .lab b { color: var(--ink); font-weight: 600; }
+form.stack label.changed { box-shadow: inset 3px 0 0 var(--accent); padding-left: 10px; }
+form.stack label.check { display: flex; gap: 8px; align-items: center; color: var(--ink); font-size: 14px; }
+form.stack .two { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.linkbtn { font: inherit; background: none; border: 0; color: var(--accent); cursor: pointer; padding: 0 0 0 6px; text-decoration: underline; }
+.guide-banner { display: flex; gap: 6px; flex-wrap: wrap; align-items: baseline; }
+.step { display: grid; grid-template-columns: 32px 1fr; gap: 12px; padding: 16px 0; border-bottom: 1px solid var(--line); }
+.step .num { width: 28px; height: 28px; border-radius: 50%; background: var(--ink); color: var(--bg); display: grid; place-items: center; font-weight: 650; font-size: 14px; }
+.step h3 { margin: 2px 0 4px; font-size: 16px; }
+.step p { margin: 0 0 4px; }
+@media (max-width: 600px) { nav { gap: 10px; } form.stack .two { grid-template-columns: 1fr; } }
+[hidden] { display: none !important; }
+.change details summary { font-size: 12px; color: var(--ink3); }
+.change .pad { padding: 8px 12px; color: var(--ink2); font-size: 14px; border-bottom: 1px solid var(--line); }
+@media (max-width: 600px) {
+  header { flex-wrap: wrap; row-gap: 6px; }
+  nav { order: 3; width: 100%; margin: 0; gap: 18px; }
+  #live { margin-left: auto; }
+}

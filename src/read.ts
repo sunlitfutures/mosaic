@@ -85,8 +85,10 @@ export async function row(q: Q, id: unknown, version?: number) {
 /** Every version of a row, newest first: who, when, why, and which columns each changed. */
 export async function history(q: Q, id: unknown) {
   const rid = rowId(id);
-  const r = await q.query<{ version: number; type: string; op: string; fields_text: string; seq: string; at: Date; person: string; name: string; message: string }>(
-    `SELECT v.version, v.type, v.op, v.fields_text, c.seq, c.at, c.person, c.name, c.message FROM ds.versions v JOIN ds.commits c ON c.seq = v.commit_seq
+  const r = await q.query<{ version: number; type: string; op: string; fields_text: string; seq: string; at: Date; person: string; name: string; message: string; authors: { person: string; name: string }[] | null; proposal: number | null }>(
+    `SELECT v.version, v.type, v.op, v.fields_text, c.seq, c.at, c.person, c.name, c.message, c.header_j->'authors' AS authors,
+            (c.header_j->'proposal'->>'num')::int AS proposal
+       FROM ds.versions v JOIN ds.commits c ON c.seq = v.commit_seq
       WHERE v.record = $1 ORDER BY v.version`, [rid]);
   if (!r.rows.length) throw bad(`no row ${rid}`);
   const all = await specs(q);
@@ -97,7 +99,9 @@ export async function history(q: Q, id: unknown) {
     const now = x.op === 'put' ? (JSON.parse(x.fields_text) as Record<string, string>) : {};
     const changed = [...new Set([...Object.keys(prev), ...Object.keys(now)])].filter((k) => prev[k] !== now[k])
       .map((fid) => spec.fields.find((f) => f.id === fid)?.name ?? fid);
-    out.push({ version: x.version, op: x.op, changed, by: { person: x.person, name: x.name }, at: x.at.toISOString(), why: x.message, commit: Number(x.seq) });
+    // Everyone credited in the merge that made this version (a proposal's author and anyone whose suggestion went in).
+    const authors = x.authors?.length ? x.authors : [{ person: x.person, name: x.name }];
+    out.push({ version: x.version, op: x.op, changed, by: { person: x.person, name: x.name }, authors, proposal: x.proposal, at: x.at.toISOString(), why: x.message, commit: Number(x.seq) });
     prev = now;
   }
   return out.reverse();
