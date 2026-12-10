@@ -19,6 +19,8 @@ export type TestDb = {
   db: pg.Pool;
   /** A superuser connection, for tests that try to break the rules from outside the app. */
   admin: pg.Pool;
+  /** The app's connection string, for code that makes its own pool. */
+  url: string;
   stop: () => Promise<void>;
 };
 
@@ -44,7 +46,7 @@ export async function startDb(): Promise<TestDb> {
   for (const f of readdirSync(dir).filter((n) => n.endsWith('.sql')).sort()) await admin.query(readFileSync(new URL(f, dir), 'utf8'));
   const db = new pg.Pool({ connectionString: url('mosaic', 'mosaic'), max: 4 });
   return {
-    db, admin,
+    db, admin, url: url('mosaic', 'mosaic'),
     stop: async () => {
       await db.end();
       await admin.end();
