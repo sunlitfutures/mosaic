@@ -57,6 +57,18 @@ function show(f, v, t) {
     default: return esc(typeof v === 'string' ? v : JSON.stringify(v));
   }
 }
+// Text as people read it: mentions become links, line breaks stay.
+const textHtml = (v, t) => esc(v).replace(MENTION, (_, id, words) => `<a href="#/r/${id}">${words ? words : esc(t?.[id]?.title ?? id)}</a>`).replace(/\n/g, '<br>');
+const counts = (d) => `<span class="counts"><span class="add">+${d.added.toLocaleString()}</span> <span class="rem">−${d.removed.toLocaleString()}</span></span>`;
+// Exactly what changed in one value: text shows only the words and letters that changed; anything else is one whole value.
+function changeHtml(f, before, after, t) {
+  if (f.datatype === 'text' && (typeof before === 'string' || before == null) && typeof after === 'string') {
+    const d = mosaicDiff.diff(before ?? '', after);
+    const body = d.pieces.map(([op, x]) => op === '=' ? textHtml(x, t) : op === '-' ? `<del>${textHtml(x, t)}</del>` : `<ins>${textHtml(x, t)}</ins>`).join('');
+    return `<div class="diff">${body}</div>${counts(d)}`;
+  }
+  return `<div class="diff">${before == null ? '' : `<del>${show(f, before, t)}</del> → `}<ins>${after == null ? '<span class="muted">nothing</span>' : show(f, after, t)}</ins></div>`;
+}
 const titleOf = (spec, fields, id) => {
   const f = spec.fields.find((f) => f.datatype === 'text' && typeof fields[f.name] === 'string');
   return f ? fields[f.name] : id;
@@ -169,8 +181,19 @@ async function tablePage(name, q) {
   if (q) { box.focus(); box.setSelectionRange(box.value.length, box.value.length); }
 }
 
+// How much each column changed in one version: "summary +35 −0".
+// Only text is counted in characters; a link, number, date or picklist value is one whole value.
+function versionCounts(d, h, spec) {
+  if (!d) return h.changed.map(esc).join(', ');
+  return d.changes.map((c) => {
+    const f = spec.fields.find((x) => x.name === c.column);
+    return f && f.datatype !== 'text' ? esc(c.column) : `${esc(c.column)} ${counts(mosaicDiff.diff(c.from, c.to))}`;
+  }).join('<br>');
+}
+
 async function rowPage(id, v) {
   const [r, hist, links, all, pending] = await Promise.all([get(`row/${id}${v ? `?version=${v}` : ''}`), get(`history/${id}`), get(`links/${id}`), specs(), get(`proposals?state=open&touches=${id}`)]);
+  const perVersion = await Promise.all(hist.slice(0, 30).map((h) => h.op === 'put' ? get(`diff/${id}?to=${h.version}`).catch(() => null) : null));
   const spec = specOf(all, r.table) ?? specOf(await specs(true), r.table);
   const d = r.version > 1 ? await get(`diff/${id}?to=${r.version}`) : null;
   const changed = new Set(d ? d.changes.map((c) => c.column) : []);
@@ -186,13 +209,13 @@ async function rowPage(id, v) {
       <ul class="plain">${pending.map((x) => `<li><a href="#/p/${x.num}">#${x.num} ${esc(x.title)}</a> ${checksBadge(x.checks)} <span class="muted small">${esc(x.by.name)}</span></li>`).join('')}</ul></div>` : ''}
     <dl class="fields">${spec.fields.map((f) => `<dt>${esc(f.name)}</dt><dd class="${changed.has(f.name) ? 'chg' : ''}">${show(f, r.fields[f.name], t)}</dd>`).join('')}</dl>
     ${d && d.changes.length ? `<h2>What version ${r.version} changed</h2>
-      <table><thead><tr><th>Column</th><th>Before</th><th>After</th></tr></thead><tbody>
-      ${d.changes.map((c) => { const f = spec.fields.find((x) => x.name === c.column) ?? { datatype: 'text' }; return `<tr><td>${esc(c.column)}</td><td class="from">${show(f, c.from, t)}</td><td class="to">${show(f, c.to, t)}</td></tr>`; }).join('')}
+      <table><tbody>
+      ${d.changes.map((c) => { const f = spec.fields.find((x) => x.name === c.column) ?? { datatype: 'text' }; return `<tr><td class="col">${esc(c.column)}</td><td>${changeHtml(f, c.from, c.to, t)}</td></tr>`; }).join('')}
       </tbody></table>` : ''}
     <h2>Versions</h2>
     <table><thead><tr><th class="n">v</th><th>Why</th><th>Who</th><th class="hide-narrow">Changed</th><th class="hide-narrow">When</th></tr></thead><tbody>
     ${hist.map((h) => `<tr class="click${h.version === r.version ? ' chg' : ''}" data-href="#/r/${id}?v=${h.version}"><td class="n mono">${h.version}</td><td>${h.proposal ? `<a href="#/p/${h.proposal}">${esc(h.why.split('\n')[0])}</a>` : esc(h.why.split('\n')[0])}${h.op === 'delete' ? ' <span class="deleted">deleted</span>' : ''}</td>
-      <td>${(h.authors ?? [h.by]).map((a) => esc(a.name)).join(', ')}</td><td class="hide-narrow muted">${h.changed.map(esc).join(', ')}</td><td class="hide-narrow muted">${when(h.at)}</td></tr>`).join('')}
+      <td>${(h.authors ?? [h.by]).map((a) => esc(a.name)).join(', ')}</td><td class="hide-narrow muted">${versionCounts(perVersion[hist.indexOf(h)], h, spec)}</td><td class="hide-narrow muted">${when(h.at)}</td></tr>`).join('')}
     </tbody></table>
     <h2>What links here</h2>
     ${links.length ? `<ul class="plain">${links.map((l) => `<li>${rowLink(l.record, t)} <span class="muted small">${esc(l.how === 'mention' ? `mentions it in ${l.field}` : `${l.field}`)}</span></li>`).join('')}</ul>` : '<p class="muted">Nothing links here yet.</p>'}`;
@@ -307,7 +330,7 @@ async function proposalPage(num) {
     <h2>${plural(p.changes.length, 'change')}</h2>
     ${p.changes.map((c) => `<div class="change"><div class="head">${changeHead(c, c.new ? (p.raw[c.index] ? newLabel(p.raw[c.index]) : '') : '')}<span class="credit">by ${esc(names[headBy(c)] ?? p.by.name)}</span></div>
       ${(c.fields ?? []).length ? `<table><tbody>${byOrder(c.table, c.fields).map((fv) => { const f = fieldOf(c.table, fv.column); const cs = commentsFor(c.index, fv.column); return `<tr><td class="col">${esc(fv.column)}</td>
-        <td>${c.new ? '' : `<div class="from">${show(f, fv.before, t)}</div>`}<div class="to">${show(f, fv.after, t)}</div>
+        <td>${c.new ? `<div class="to">${show(f, fv.after, t)}</div>` : changeHtml(f, fv.before, fv.after, t)}
           ${valueBy(c, fv.column)}
           ${cs.map(commentHtml).join('')}
           ${me.current ? `<details><summary>Comment on this</summary><form class="inline-form" data-change="${c.index}" data-col="${esc(fv.column)}"><textarea name="body" required></textarea><div><button class="btn">Comment</button></div></form></details>` : ''}</td></tr>`; }).join('')}</tbody></table>` : ''}
