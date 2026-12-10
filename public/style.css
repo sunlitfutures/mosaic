@@ -108,4 +108,5 @@ textarea { min-height: 70px; resize: vertical; }
   #acct button.who { max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #acct .btn { padding: 4px 10px; }
 }
-.msg, .comment, td { overflow-wrap: anywhere; }
+.msg, .comment { overflow-wrap: anywhere; }
+td { overflow-wrap: break-word; }
