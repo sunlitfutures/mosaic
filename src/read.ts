@@ -133,3 +133,23 @@ export async function log(q: Q, opts: { limit?: number; before?: number } = {}) 
     [opts.before ?? null, Math.min(Math.max(opts.limit ?? 50, 1), 500)]);
   return r.rows.map((x) => ({ seq: Number(x.seq), hash: x.hash, at: x.at.toISOString(), by: { person: x.person, name: x.name }, kind: x.kind, why: x.message, rows: Number(x.rows), tables: Number(x.tables) }));
 }
+
+/** A short title for each row id: its first text column, for showing links by name. */
+export async function titles(q: Q, ids: string[]) {
+  const out: Record<string, { table: string; title: string; deleted: boolean }> = {};
+  if (!ids.length) return out;
+  const all = await specs(q);
+  const r = await q.query<{ record: string; type: string; op: string; fields_text: string }>(
+    `SELECT DISTINCT ON (record) record, type, op, fields_text FROM ds.versions WHERE record = ANY($1) ORDER BY record, version DESC`, [ids]);
+  for (const x of r.rows) {
+    const spec = all.get(x.type)!.spec;
+    let title = x.record;
+    if (x.op === 'put') {
+      const v = await values(q, x.fields_text, spec);
+      const f = spec.fields.find((f) => f.datatype === 'text' && typeof v[f.name] === 'string');
+      if (f) title = String(v[f.name]).slice(0, 120);
+    }
+    out[x.record] = { table: spec.name, title, deleted: x.op === 'delete' };
+  }
+  return out;
+}
