@@ -6,7 +6,7 @@ RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force
 COPY src ./src
 COPY public ./public
 COPY sql ./sql
-COPY scripts/seed-example.ts ./scripts/seed-example.ts
+COPY scripts/seed-example.ts scripts/admin-account.ts ./scripts/
 ENV NODE_ENV=production PORT=8080
 USER node
 EXPOSE 8080
