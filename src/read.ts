@@ -1,0 +1,135 @@
+// Reading the record (README.md, "How the record works"): the tables, a table's rows, one row at any version,
+// its history, what changed between two versions, what links to it, and the log of commits. Values come back
+// by column name, as the table names them now, so a renamed column still reads under its new name.
+import type pg from 'pg';
+import { bad } from './errors.ts';
+import { ROW_ID } from './ids.ts';
+import { pointingAt } from './record.ts';
+import type { TypeSpec } from './schema.ts';
+
+type Q = pg.Pool | pg.PoolClient;
+
+export type Table = { id: string; name: string; description: string; version: number; rows: number; spec: TypeSpec };
+
+async function specs(q: Q): Promise<Map<string, { version: number; spec: TypeSpec }>> {
+  const r = await q.query<{ type: string; version: number; spec: string }>('SELECT DISTINCT ON (type) type, version, spec FROM ds.type_versions ORDER BY type, version DESC');
+  return new Map(r.rows.map((x) => [x.type, { version: x.version, spec: JSON.parse(x.spec) as TypeSpec }]));
+}
+
+async function tableOf(q: Q, key: string): Promise<{ id: string; spec: TypeSpec }> {
+  for (const [id, t] of await specs(q)) if (id === key || t.spec.name === key || t.spec.aliases.includes(key)) return { id, spec: t.spec };
+  throw bad(`no table "${key}"`);
+}
+
+/** Every table with what it means and how many live rows it has. */
+export async function tables(q: Q): Promise<Table[]> {
+  const all = await specs(q);
+  const counts = await q.query<{ type: string; n: string }>(
+    `SELECT type, count(*) AS n FROM (SELECT DISTINCT ON (record) record, type, op FROM ds.versions ORDER BY record, version DESC) h WHERE op = 'put' GROUP BY type`);
+  const n = new Map(counts.rows.map((x) => [x.type, Number(x.n)]));
+  return [...all].map(([id, t]) => ({ id, name: t.spec.name, description: t.spec.description, version: t.version, rows: n.get(id) ?? 0, spec: t.spec }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+async function values(q: Q, fieldsText: string, spec: TypeSpec): Promise<Record<string, unknown>> {
+  const ids = JSON.parse(fieldsText) as Record<string, string>;
+  const hashes = Object.values(ids);
+  const texts = new Map<string, string>();
+  if (hashes.length) {
+    for (const b of (await q.query<{ hash: string; text: string }>('SELECT hash, text FROM ds.blobs WHERE hash = ANY($1)', [hashes])).rows) texts.set(b.hash, b.text);
+  }
+  const out: Record<string, unknown> = {};
+  for (const [fid, h] of Object.entries(ids)) {
+    const name = spec.fields.find((f) => f.id === fid)?.name ?? fid;
+    out[name] = JSON.parse(texts.get(h)!);
+  }
+  return out;
+}
+
+/** Live rows of a table, newest change first. q finds words in any value. */
+export async function rows(q: Q, table: string, opts: { q?: string; limit?: number; offset?: number } = {}) {
+  const t = await tableOf(q, table);
+  const limit = Math.min(Math.max(opts.limit ?? 100, 1), 1000);
+  const r = await q.query<{ record: string; version: number; fields_text: string; at: Date }>(
+    `SELECT h.record, h.version, h.fields_text, c.at FROM (SELECT DISTINCT ON (record) record, version, type, op, fields_text, commit_seq FROM ds.versions
+        WHERE type = $1 ORDER BY record, version DESC) h JOIN ds.commits c ON c.seq = h.commit_seq
+      WHERE h.op = 'put' AND ($2::text IS NULL OR EXISTS (SELECT 1 FROM jsonb_each_text(h.fields_text::jsonb) f JOIN ds.blobs b ON b.hash = f.value WHERE b.text ILIKE '%' || $2 || '%'))
+      ORDER BY c.seq DESC, h.record LIMIT $3 OFFSET $4`, [t.id, opts.q?.trim() || null, limit, opts.offset ?? 0]);
+  const out = [];
+  for (const x of r.rows) out.push({ id: x.record, version: x.version, changed_at: x.at.toISOString(), fields: await values(q, x.fields_text, t.spec) });
+  return { table: t.spec.name, rows: out };
+}
+
+function rowId(id: unknown): string {
+  if (typeof id !== 'string' || !ROW_ID.test(id)) throw bad('a row id is ten characters');
+  return id;
+}
+
+/** One row as it stands, or at an older version, with who made that version, when and why. */
+export async function row(q: Q, id: unknown, version?: number) {
+  const rid = rowId(id);
+  const r = await q.query<{ version: number; type: string; op: string; fields_text: string; seq: string; at: Date; person: string; name: string; message: string }>(
+    `SELECT v.version, v.type, v.op, v.fields_text, c.seq, c.at, c.person, c.name, c.message FROM ds.versions v JOIN ds.commits c ON c.seq = v.commit_seq
+      WHERE v.record = $1 AND ($2::int IS NULL OR v.version = $2) ORDER BY v.version DESC LIMIT 1`, [rid, version ?? null]);
+  const x = r.rows[0];
+  if (!x) throw bad(version ? `row ${rid} has no version ${version}` : `no row ${rid}`);
+  const latest = (await q.query<{ v: number }>('SELECT max(version) AS v FROM ds.versions WHERE record = $1', [rid])).rows[0]!.v;
+  const t = (await specs(q)).get(x.type)!;
+  return {
+    id: rid, table: t.spec.name, version: x.version, latest, deleted: x.op === 'delete',
+    fields: x.op === 'put' ? await values(q, x.fields_text, t.spec) : {},
+    by: { person: x.person, name: x.name }, at: x.at.toISOString(), why: x.message, commit: Number(x.seq),
+  };
+}
+
+/** Every version of a row, newest first: who, when, why, and which columns each changed. */
+export async function history(q: Q, id: unknown) {
+  const rid = rowId(id);
+  const r = await q.query<{ version: number; type: string; op: string; fields_text: string; seq: string; at: Date; person: string; name: string; message: string }>(
+    `SELECT v.version, v.type, v.op, v.fields_text, c.seq, c.at, c.person, c.name, c.message FROM ds.versions v JOIN ds.commits c ON c.seq = v.commit_seq
+      WHERE v.record = $1 ORDER BY v.version`, [rid]);
+  if (!r.rows.length) throw bad(`no row ${rid}`);
+  const all = await specs(q);
+  let prev: Record<string, string> = {};
+  const out = [];
+  for (const x of r.rows) {
+    const spec = all.get(x.type)!.spec;
+    const now = x.op === 'put' ? (JSON.parse(x.fields_text) as Record<string, string>) : {};
+    const changed = [...new Set([...Object.keys(prev), ...Object.keys(now)])].filter((k) => prev[k] !== now[k])
+      .map((fid) => spec.fields.find((f) => f.id === fid)?.name ?? fid);
+    out.push({ version: x.version, op: x.op, changed, by: { person: x.person, name: x.name }, at: x.at.toISOString(), why: x.message, commit: Number(x.seq) });
+    prev = now;
+  }
+  return out.reverse();
+}
+
+/** What changed in a row between two versions (default: the newest against the one before), column by column. */
+export async function diff(q: Q, id: unknown, from?: number, to?: number) {
+  const rid = rowId(id);
+  const b = await row(q, rid, to);
+  const fromV = from ?? b.version - 1;
+  const a = fromV >= 1 ? await row(q, rid, fromV) : null;
+  const before = a?.fields ?? {};
+  const after = b.fields;
+  const changes: { column: string; from: unknown; to: unknown }[] = [];
+  for (const k of new Set([...Object.keys(before), ...Object.keys(after)])) {
+    const x = before[k] ?? null, y = after[k] ?? null;
+    if (JSON.stringify(x) !== JSON.stringify(y)) changes.push({ column: k, from: x, to: y });
+  }
+  return { id: rid, table: b.table, from: a?.version ?? 0, to: b.version, changes };
+}
+
+/** The rows that link to this one or mention it in their text, like a wiki's "what links here". */
+export async function linksHere(q: Q, id: unknown) {
+  return pointingAt(q, rowId(id));
+}
+
+/** The commits, newest first: who, when, why, and how much each wrote. */
+export async function log(q: Q, opts: { limit?: number; before?: number } = {}) {
+  const r = await q.query<{ seq: string; hash: string; at: Date; person: string; name: string; kind: string; message: string; rows: string; tables: string }>(
+    `SELECT seq, hash, at, person, name, kind, message, jsonb_array_length(COALESCE(header_j->'versions', '[]')) AS rows,
+            jsonb_array_length(COALESCE(header_j->'types', '[]')) AS tables
+       FROM ds.commits WHERE ($1::bigint IS NULL OR seq < $1) ORDER BY seq DESC LIMIT $2`,
+    [opts.before ?? null, Math.min(Math.max(opts.limit ?? 50, 1), 500)]);
+  return r.rows.map((x) => ({ seq: Number(x.seq), hash: x.hash, at: x.at.toISOString(), by: { person: x.person, name: x.name }, kind: x.kind, why: x.message, rows: Number(x.rows), tables: Number(x.tables) }));
+}
