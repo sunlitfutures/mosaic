@@ -91,7 +91,7 @@ test('an edit is a new version, and must say which version it was based on', asy
   assert.equal(w.records[0]!.version, 2);
   // Someone who read version 1 cannot overwrite a column changed in version 2 (different columns carry
   // forward; test/proposals.test.ts shows that).
-  await refused(change(t.db, ada, 'stale', [{ op: 'put', record: ids.act, base: 1, fields: { summary: 'Rules for AI.' } }]), 409, /out of date: summary of \w+ changed since version 1 \(it is at version 2 now\)/);
+  await refused(change(t.db, ada, 'stale', [{ op: 'put', record: ids.act, base: 1, fields: { summary: 'Rules for AI.' } }]), 409, /out of date: summary of AI Act changed since version 1 \(it is at version 2 now\)/);
 
   const now = await row(t.db, ids.act);
   assert.equal(now.version, 2);

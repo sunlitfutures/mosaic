@@ -114,7 +114,7 @@ test('different columns carry forward; the same column goes out of date when ano
   const gc = await get(t.db, c.num);
   assert.equal(gc.checks!.ok, false);
   assert.equal(gc.checks!.current, true);
-  assert.match(gc.checks!.problems[0]!.message, /out of date: name of \w+ changed since version 1 \(it is at version 2 now\)/);
+  assert.match(gc.checks!.problems[0]!.message, /out of date: name of United States of America changed since version 1 \(it is at version 2 now\)/);
   await merge(t.db, admin, b.num);
   const us = await row(t.db, ids.us);
   assert.equal(us.version, 3);
