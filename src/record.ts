@@ -239,11 +239,11 @@ async function del(w: Work, op: Op, where: string) {
   r.touched = true;
 }
 
-export async function applyOps(w: Work, ops: unknown) {
+export async function applyOps(w: Work, ops: unknown, numbers?: number[]) {
   if (!Array.isArray(ops) || !ops.length) throw bad('changes is a list of at least one change');
   if (ops.length > MAX_OPS) throw bad(`at most ${MAX_OPS} changes in one commit; split it`);
   for (const [i, raw] of ops.entries()) {
-    const where = `change ${i + 1}`;
+    const where = `change ${(numbers?.[i] ?? i) + 1}`;
     if (!raw || typeof raw !== 'object') throw bad(`${where}: a change is an object with "op"`);
     const op = raw as Op;
     switch (op.op) {
@@ -391,7 +391,11 @@ function kindOf(w: Work): 'schema' | 'change' {
   return w.touchedTypes.size ? 'schema' : 'change';
 }
 
-async function write(w: Work, a: Author, message: unknown): Promise<Written> {
+/** What a merge adds to a commit's header: the proposal and revision it merges, who merged it, and everyone credited. */
+export type MergeOf = { proposal: { num: number; rev: number }; merged_by: Author; authors: Author[] };
+
+/** Write the commit. Only a merge calls this (src/proposals.ts); the database refuses a commit that is not one. */
+export async function write(w: Work, a: Author, message: unknown, merge: MergeOf): Promise<Written> {
   if (typeof message !== 'string' || !message.trim() || message.length > 4000) throw bad('message says what changed and why (up to 4000 characters)');
   if (typeof a.person !== 'string' || !a.person || typeof a.name !== 'string' || !a.name.trim()) throw bad('a commit needs its author (person and name)');
   const c = w.c;
@@ -411,8 +415,10 @@ async function write(w: Work, a: Author, message: unknown): Promise<Written> {
   });
   const kind = kindOf(w);
   const header = canon({
-    v: 1, seq, parent: head?.hash ?? null, at: w.at, kind, message,
+    v: 2, seq, parent: head?.hash ?? null, at: w.at, kind, message,
     author: { person: a.person, name: a.name },
+    proposal: merge.proposal, merged_by: { person: merge.merged_by.person, name: merge.merged_by.name },
+    authors: merge.authors.map((x) => ({ person: x.person, name: x.name })),
     versions: versions.map((v) => ({ record: v.record, version: v.version, type: v.type, type_version: v.typeVersion, op: v.op, data: v.dataHash })),
     types: types.map((t) => ({ type: t.type, version: t.version, spec: t.specHash })),
   });
@@ -435,16 +441,4 @@ async function write(w: Work, a: Author, message: unknown): Promise<Written> {
     tables: types.map((t) => ({ id: t.type, name: t.name, version: t.version })),
     look_alike_tables: w.lookAlike,
   };
-}
-
-/** Make one commit from a list of changes, or refuse it whole. */
-export async function change(p: pg.Pool, author: Author, message: unknown, ops: unknown): Promise<Written> {
-  return tx(p, async (c) => {
-    const w = new Work(c);
-    await w.load();
-    await applyOps(w, ops);
-    await finish(w);
-    if (![...w.recs.values()].some((r) => r.touched) && !w.touchedTypes.size) throw new MosaicError(409, 'nothing new to write', { code: 'nothing_new' });
-    return write(w, author, message);
-  });
 }

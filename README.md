@@ -7,8 +7,8 @@ Mosaic is being built in stages. Each stage is one pull request, reviewed before
 | Stage | What it adds | Status |
 |---|---|---|
 | 1 | The record: tables, rows, links and versions | Done |
-| — | A browse page: tables, rows, versions, what changed, what links here, the log | This pull request |
-| 2 | Edit proposals: every change is proposed, checked, discussed and merged whole or not at all | Next |
+| — | A browse page: tables, rows, versions, what changed, what links here, the log | Done |
+| 2 | Edit proposals: every change is proposed, checked, discussed and merged whole or not at all; suggestions stack on proposals | This pull request (with preview accounts) |
 | 3 | A web API and a `mosaic` command line | |
 | 4 | Stamps: every change signed by its author | |
 | 5 | Accounts and levels | |
@@ -16,11 +16,28 @@ Mosaic is being built in stages. Each stage is one pull request, reviewed before
 | 7 | Files | |
 | 8 | Running it on its own server | |
 
+## Edit proposals
+
+Nothing reaches the canon except as an **edit proposal**: a set of changes (table changes, new rows, edits, deletes) with a message that says what, why and where it comes from. Every proposal is kept, even one whose checks fail.
+
+- **Checks run on the end result.** Table changes apply first, then rows, so the order changes are listed in never matters and one change can make another valid. Checks show pass or fail with the reason, and run again on every open proposal each time anything merges.
+- **Out of date is per column.** A change names the version of the row it was read at. If the row moved on since, the change carries forward when none of the columns it sets were changed, and is out of date otherwise.
+- **Only the admin account merges**, never while checks fail, and the whole proposal lands as one commit or nothing does. It can also reject, with a reason. Authors can withdraw their own.
+- **Suggestions stack.** Anyone can suggest a revision of an open proposal: a proposal of its own, built on that one, with its own checks and comments. The proposal's author or the admin account accepts it, and it becomes the proposal's next revision. Suggestions can stack on suggestions without limit. Each value keeps the person who wrote it.
+- **Comments** go on the whole proposal or on one column of one change.
+- **The database enforces it.** A commit must name the proposal it merges and who merged it, and is refused unless that merge is recorded in the same transaction. Proposals, revisions, outcomes, check runs and comments are append-only like the canon.
+
+Every action is one transaction under the canon's lock, so two merges at once can't both land on the same rows.
+
+## Accounts (preview)
+
+An account is a username, a real name shown with everything it does, and a password stored only as a scrypt hash. A browser can be signed in to several accounts and switch between them. A new account may open one proposal a minute. Emailed sign-in codes replace passwords when accounts are built for real.
+
 ## Try the browse page
 
-`npm install`, then `node scripts/dev.ts`. It starts a throwaway database with a little example data and serves the page at http://localhost:8080. It reads only; nothing on the page can change the record. The page checks for new commits every few seconds and redraws, and reloads itself when the page's own code changes.
+`npm install`, then `node scripts/dev.ts`. It starts a throwaway database with a little example data and serves the page at http://localhost:8080. The admin account's password there is `admin-dev-only`. The page checks for new commits every few seconds and redraws, and reloads itself when the page's own code changes.
 
-To run it against a real database: `DATABASE_URL=postgres://mosaic:...@host/mosaic node src/server.ts`, or build the `Dockerfile`. `scripts/seed-example.ts` fills an empty preview database with the same example data and refuses to touch one that has any commit.
+To run it against a real database: `DATABASE_URL=postgres://mosaic:...@host/mosaic node src/server.ts`, or build the `Dockerfile`. `scripts/admin-account.ts` makes the admin account (password on stdin). `scripts/seed-example.ts` fills an empty preview with example accounts and proposals in every state, and refuses to touch one that has any proposal.
 
 ## How the record works
 

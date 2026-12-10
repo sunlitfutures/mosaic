@@ -1,0 +1,424 @@
+// Edit proposals: the only way into the canon (README.md, "Edit proposals").
+//
+// Anyone signed in proposes a set of changes with a message that says what, why and where it comes from. Every
+// proposal is kept, even one whose checks fail. Checks run on the end result: table changes apply first, then
+// rows, so the order changes are listed in never matters, and one change can make another valid. A change to a
+// row names the version it was read at; if that row moved on since, the change carries forward when none of the
+// columns it sets were changed, and is out of date otherwise.
+//
+// A suggested revision is a proposal stacked on another one: the whole set of changes as the suggester would have
+// it. The proposal's author or the admin account accepts it, and it becomes that proposal's next revision. Only
+// the admin account merges, only a proposal that is not stacked on another, only while its checks pass, and the
+// whole proposal lands as one commit or nothing does. Every action is one transaction under the canon's lock.
+import type pg from 'pg';
+import { canon } from './canon.ts';
+import { MosaicError, bad } from './errors.ts';
+import { applyOps, finish, MAX_OPS, tx, Work, write, type Author, type Written } from './record.ts';
+import { findField, type TypeSpec } from './schema.ts';
+
+export type Actor = Author & { admin?: boolean };
+export type Problem = { status: number; message: string };
+export type State = 'open' | 'merged' | 'accepted' | 'rejected' | 'withdrawn';
+type Op = Record<string, unknown>;
+type Q = pg.Pool | pg.PoolClient;
+
+const SCHEMA_OPS = new Set(['type_add', 'type_edit', 'field_add', 'field_edit']);
+/** How long a new proposal waits after the account's last one, for now (the baseline level). */
+export const PROPOSAL_GAP_MS = 60_000;
+
+function checkActor(a: Actor) {
+  if (!a || typeof a.person !== 'string' || !a.person || typeof a.name !== 'string' || !a.name.trim()) throw new MosaicError(401, 'sign in first');
+}
+
+function checkMessage(m: unknown): string {
+  if (typeof m !== 'string' || !m.trim()) throw bad('say what this changes and why, and where it comes from (links)');
+  if (m.length > 4000) throw bad('a message is at most 4000 characters');
+  return m;
+}
+
+function parseChanges(raw: unknown): Op[] {
+  if (!Array.isArray(raw) || !raw.length) throw bad('changes is a list of at least one change');
+  if (raw.length > MAX_OPS) throw bad(`at most ${MAX_OPS} changes in one proposal; split it`);
+  for (const [i, x] of raw.entries()) if (!x || typeof x !== 'object' || Array.isArray(x)) throw bad(`change ${i + 1}: a change is an object with "op"`);
+  return raw as Op[];
+}
+
+async function head(c: Q): Promise<number> {
+  return Number((await c.query<{ s: string | null }>('SELECT max(seq) AS s FROM ds.commits')).rows[0]!.s ?? 0);
+}
+
+async function specOf(c: Q, type: string): Promise<TypeSpec> {
+  const r = await c.query<{ spec: string }>('SELECT spec FROM ds.type_versions WHERE type = $1 ORDER BY version DESC LIMIT 1', [type]);
+  return JSON.parse(r.rows[0]!.spec) as TypeSpec;
+}
+
+/**
+ * Bring changes to rows read at an older version up to date. A put whose columns were not changed since carries
+ * forward; one whose columns were, or a delete or restore of a row that moved on, is out of date.
+ */
+async function rebase(c: Q, ops: Op[]): Promise<{ ops: Op[]; problems: Problem[] }> {
+  const out: Op[] = [];
+  const problems: Problem[] = [];
+  for (const [i, op] of ops.entries()) {
+    const id = op.record;
+    if (typeof id !== 'string' || id.startsWith('$') || !Number.isSafeInteger(op.base)) { out.push(op); continue; }
+    const base = op.base as number;
+    const latest = (await c.query<{ version: number; type: string; op: string; fields_text: string }>(
+      'SELECT version, type, op, fields_text FROM ds.versions WHERE record = $1 ORDER BY version DESC LIMIT 1', [id])).rows[0];
+    if (!latest || latest.version <= base) { out.push(op); continue; }
+    const was = (await c.query<{ fields_text: string }>('SELECT fields_text FROM ds.versions WHERE record = $1 AND version = $2', [id, base])).rows[0];
+    if (!was) { out.push(op); continue; }
+    const spec = await specOf(c, latest.type);
+    const where = `change ${i + 1}`;
+    if (op.op !== 'put' || latest.op !== 'put' || !op.fields || typeof op.fields !== 'object') {
+      problems.push({ status: 409, message: `${where}: out of date: ${id} changed since version ${base} (it is at version ${latest.version} now). Revise the proposal to build on it.` });
+      out.push({ ...op, base: latest.version });
+      continue;
+    }
+    const a = JSON.parse(was.fields_text) as Record<string, string>;
+    const b = JSON.parse(latest.fields_text) as Record<string, string>;
+    const clash: string[] = [];
+    for (const name of Object.keys(op.fields as Op)) {
+      const f = findField(spec, name);
+      if (f && a[f.id] !== b[f.id]) clash.push(f.name);
+    }
+    if (clash.length) {
+      problems.push({ status: 409, message: `${where}: out of date: ${clash.join(', ')} of ${id} changed since version ${base} (it is at version ${latest.version} now). Revise the proposal to build on it.` });
+    }
+    out.push({ ...op, base: latest.version });
+  }
+  return { ops: out, problems };
+}
+
+/** Table changes first, then rows, each keeping its place in the list for messages. */
+function ordered(ops: Op[]): { ops: Op[]; numbers: number[] } {
+  const idx = ops.map((_, i) => i).sort((x, y) => (SCHEMA_OPS.has(String(ops[x]!.op)) ? 0 : 1) - (SCHEMA_OPS.has(String(ops[y]!.op)) ? 0 : 1) || x - y);
+  return { ops: idx.map((i) => ops[i]!), numbers: idx };
+}
+
+/** Apply changes to the canon as it stands, in a scratch state. Throws the first problem. */
+async function applyAll(c: pg.PoolClient, ops: Op[]): Promise<Work> {
+  const o = ordered(ops);
+  const w = new Work(c);
+  await w.load();
+  await applyOps(w, o.ops, o.numbers);
+  await finish(w);
+  if (![...w.recs.values()].some((r) => r.touched) && !w.touchedTypes.size) throw new MosaicError(409, 'these changes change nothing in the canon as it stands');
+  return w;
+}
+
+/** Run a revision's checks against the canon now. Nothing is written. */
+async function evaluate(c: pg.PoolClient, changes: string): Promise<{ ok: boolean; problems: Problem[]; ops: Op[] }> {
+  let ops: Op[];
+  try { ops = parseChanges(JSON.parse(changes)); } catch (e) { return { ok: false, problems: [{ status: 400, message: (e as Error).message }], ops: [] }; }
+  const r = await rebase(c, ops);
+  const problems = [...r.problems];
+  await c.query('SAVEPOINT checks');
+  try {
+    await applyAll(c, r.ops);
+  } catch (e) {
+    if (!(e instanceof MosaicError)) { await c.query('ROLLBACK TO SAVEPOINT checks'); throw e; }
+    if (!problems.some((p) => p.message === e.message)) problems.push({ status: e.status, message: e.message });
+  }
+  await c.query('ROLLBACK TO SAVEPOINT checks');
+  return { ok: problems.length === 0, problems, ops: r.ops };
+}
+
+async function recordChecks(c: pg.PoolClient, num: number, rev: number, changes: string) {
+  const e = await evaluate(c, changes);
+  await c.query('INSERT INTO ds.check_runs (proposal, rev, canon_seq, ok, problems) VALUES ($1, $2, $3, $4, $5)',
+    [num, rev, await head(c), e.ok, JSON.stringify(e.problems)]);
+  return e;
+}
+
+type PRow = { num: number; person: string; name: string; parent: number | null; parent_rev: number | null; state: State };
+type RevRow = { rev: number; person: string; name: string; message: string; changes: string; credit: string };
+
+async function proposalRow(c: Q, num: unknown): Promise<PRow> {
+  if (!Number.isSafeInteger(num)) throw bad('a proposal is a number');
+  const r = await c.query<PRow>(
+    `SELECT p.num::int AS num, p.person, p.name, p.parent::int AS parent, p.parent_rev, COALESCE(o.kind, 'open') AS state
+       FROM ds.proposals p LEFT JOIN ds.outcomes o ON o.proposal = p.num WHERE p.num = $1`, [num]);
+  if (!r.rows[0]) throw new MosaicError(404, `no proposal #${String(num)}`);
+  return r.rows[0];
+}
+
+async function latestRev(c: Q, num: number): Promise<RevRow> {
+  return (await c.query<RevRow>('SELECT rev, person, name, message, changes, credit FROM ds.revisions WHERE proposal = $1 ORDER BY rev DESC LIMIT 1', [num])).rows[0]!;
+}
+
+function mustBeOpen(p: PRow, what: string) {
+  if (p.state !== 'open') throw new MosaicError(409, `#${p.num} is ${p.state}; it can't be ${what}`);
+}
+
+// ---- credit -------------------------------------------------------------------------------------------------
+
+/** Which earlier change a change continues: the same row, the same new-row key, or the same table change. */
+function identities(ops: Op[]): string[] {
+  const nth = new Map<string, number>();
+  return ops.map((op) => {
+    if (typeof op.record === 'string') return `${String(op.op)}:${op.record}`;
+    if (typeof op.key === 'string') return `${String(op.op)}:$${op.key}`;
+    if (op.op === 'put') {
+      // A new row with no key: the n-th new row of its table.
+      const k = `put:new:${String(op.type)}`;
+      const n = (nth.get(k) ?? 0) + 1;
+      nth.set(k, n);
+      return `${k}:${n}`;
+    }
+    return canon(op);
+  });
+}
+
+/**
+ * Who wrote each part of a set of changes, given the set it was built on: a change or a column value that stayed
+ * the same keeps its earlier author; anything new or different is the new author's.
+ */
+export function creditFor(ops: Op[], person: string, before?: { ops: Op[]; credit: Record<string, string> }): Record<string, string> {
+  const out: Record<string, string> = {};
+  const prev = new Map<string, number>();
+  if (before) identities(before.ops).forEach((k, j) => prev.set(k, j));
+  const mine = identities(ops);
+  for (const [i, op] of ops.entries()) {
+    const j = prev.get(mine[i]!);
+    const old = j === undefined ? undefined : before!.ops[j]!;
+    const oldBy = j === undefined ? undefined : before!.credit[String(j)];
+    // The change as a whole is the new author's if they changed anything in it; each value keeps its own author.
+    out[String(i)] = old && oldBy && canon(old) === canon(op) ? oldBy : person;
+    if (op.fields && typeof op.fields === 'object') {
+      for (const [col, v] of Object.entries(op.fields as Op)) {
+        const was = old?.fields && typeof old.fields === 'object' ? (old.fields as Op)[col] : undefined;
+        const wasBy = j === undefined ? undefined : before!.credit[`${j}.${col}`] ?? oldBy;
+        out[`${i}.${col}`] = was !== undefined && canon(was) === canon(v) && wasBy ? wasBy : person;
+      }
+    }
+  }
+  return out;
+}
+
+// ---- actions ------------------------------------------------------------------------------------------------
+
+/** Open a proposal, or a suggested revision of one (parent). Kept even when its checks fail. */
+export async function open(p: pg.Pool, a: Actor, input: { message?: unknown; changes?: unknown; parent?: unknown }, opts: { noWait?: boolean } = {}) {
+  checkActor(a);
+  const message = checkMessage(input.message);
+  const ops = parseChanges(input.changes);
+  return tx(p, async (c) => {
+    if (!a.admin && !opts.noWait) {
+      const last = (await c.query<{ at: Date }>('SELECT max(at) AS at FROM ds.proposals WHERE person = $1', [a.person])).rows[0]?.at;
+      if (last && Date.now() - last.getTime() < PROPOSAL_GAP_MS) {
+        const s = Math.ceil((PROPOSAL_GAP_MS - (Date.now() - last.getTime())) / 1000);
+        throw new MosaicError(429, `one proposal a minute for now; try again in ${s} seconds`);
+      }
+    }
+    let parent: PRow | null = null;
+    let before: { ops: Op[]; credit: Record<string, string> } | undefined;
+    let parentRev: number | null = null;
+    if (input.parent !== undefined && input.parent !== null) {
+      parent = await proposalRow(c, input.parent);
+      mustBeOpen(parent, 'revised');
+      const pr = await latestRev(c, parent.num);
+      parentRev = pr.rev;
+      before = { ops: JSON.parse(pr.changes) as Op[], credit: JSON.parse(pr.credit) as Record<string, string> };
+    }
+    const num = Number((await c.query<{ n: string | null }>('SELECT max(num) AS n FROM ds.proposals')).rows[0]!.n ?? 0) + 1;
+    const changes = canon(ops);
+    await c.query('INSERT INTO ds.proposals (num, person, name, parent, parent_rev) VALUES ($1, $2, $3, $4, $5)', [num, a.person, a.name, parent?.num ?? null, parentRev]);
+    await c.query('INSERT INTO ds.revisions (proposal, rev, person, name, message, changes, base_seq, credit) VALUES ($1, 1, $2, $3, $4, $5, $6, $7)',
+      [num, a.person, a.name, message, changes, await head(c), JSON.stringify(creditFor(ops, a.person, before))]);
+    const e = await recordChecks(c, num, 1, changes);
+    return { num, checks: { ok: e.ok, problems: e.problems } };
+  });
+}
+
+/** Merge a proposal into the canon: the admin account only, never while its checks fail, all of it or nothing. */
+export async function merge(p: pg.Pool, a: Actor, num: unknown): Promise<{ num: number; commit: Written }> {
+  checkActor(a);
+  if (!a.admin) throw new MosaicError(403, 'only the admin account merges');
+  return tx(p, async (c) => {
+    const pr = await proposalRow(c, num);
+    mustBeOpen(pr, 'merged');
+    if (pr.parent !== null) throw new MosaicError(409, `#${pr.num} is a suggestion for #${pr.parent}; it goes into that proposal, not the canon`);
+    const rev = await latestRev(c, pr.num);
+    const e = await evaluate(c, rev.changes);
+    if (!e.ok) {
+      await c.query('INSERT INTO ds.check_runs (proposal, rev, canon_seq, ok, problems) VALUES ($1, $2, $3, false, $4)', [pr.num, rev.rev, await head(c), JSON.stringify(e.problems)]);
+      throw new MosaicError(409, `checks are failing, so #${pr.num} can't merge: ${e.problems[0]!.message}`, { problems: e.problems });
+    }
+    const w = await applyAll(c, e.ops);
+    const credit = JSON.parse(rev.credit) as Record<string, string>;
+    const people = [...new Set([pr.person, ...Object.values(credit)])];
+    const named = new Map<string, string>([[pr.person, pr.name], [rev.person, rev.name]]);
+    if (people.some((x) => !named.has(x))) {
+      for (const x of (await c.query<{ person: string; name: string }>('SELECT DISTINCT ON (person) person, name FROM ds.revisions WHERE person = ANY($1) ORDER BY person, at DESC', [people])).rows) named.set(x.person, x.name);
+    }
+    const authors = people.map((x) => ({ person: x, name: named.get(x) ?? x }));
+    const commit = await write(w, { person: pr.person, name: pr.name }, rev.message, { proposal: { num: pr.num, rev: rev.rev }, merged_by: a, authors });
+    await c.query("INSERT INTO ds.outcomes (proposal, rev, kind, person, name, commit_seq) VALUES ($1, $2, 'merged', $3, $4, $5)", [pr.num, rev.rev, a.person, a.name, commit.seq]);
+    // The canon moved: every open proposal's checks run again, in this same transaction.
+    const open = await c.query<{ num: number }>('SELECT p.num::int AS num FROM ds.proposals p WHERE NOT EXISTS (SELECT 1 FROM ds.outcomes o WHERE o.proposal = p.num) ORDER BY p.num');
+    for (const o of open.rows) { const r = await latestRev(c, o.num); await recordChecks(c, o.num, r.rev, r.changes); }
+    return { num: pr.num, commit };
+  });
+}
+
+/** Accept a suggestion into the proposal it is stacked on: that proposal's author or the admin account. */
+export async function accept(p: pg.Pool, a: Actor, num: unknown): Promise<{ num: number; into: number; rev: number }> {
+  checkActor(a);
+  return tx(p, async (c) => {
+    const s = await proposalRow(c, num);
+    if (s.parent === null) throw new MosaicError(409, `#${s.num} is not a suggestion for another proposal`);
+    mustBeOpen(s, 'accepted');
+    const parent = await proposalRow(c, s.parent);
+    mustBeOpen(parent, 'changed');
+    if (!a.admin && a.person !== parent.person) throw new MosaicError(403, `only #${parent.num}'s author or the admin account can accept suggestions into it`);
+    const prev = await latestRev(c, parent.num);
+    if (prev.rev !== s.parent_rev) throw new MosaicError(409, `#${parent.num} has a newer revision than the one #${s.num} was built on; #${s.num} needs a revision on it first`);
+    const sr = await latestRev(c, s.num);
+    const rev = prev.rev + 1;
+    await c.query('INSERT INTO ds.revisions (proposal, rev, person, name, message, changes, base_seq, credit, from_proposal) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)',
+      [parent.num, rev, sr.person, sr.name, sr.message, sr.changes, await head(c), sr.credit, s.num]);
+    await c.query("INSERT INTO ds.outcomes (proposal, rev, kind, person, name, into_rev) VALUES ($1, $2, 'accepted', $3, $4, $5)", [s.num, sr.rev, a.person, a.name, rev]);
+    await recordChecks(c, parent.num, rev, sr.changes);
+    return { num: s.num, into: parent.num, rev };
+  });
+}
+
+export async function reject(p: pg.Pool, a: Actor, num: unknown, reason: unknown) {
+  checkActor(a);
+  if (!a.admin) throw new MosaicError(403, 'only the admin account rejects');
+  if (typeof reason !== 'string' || reason.trim().length < 3) throw bad('say why it is rejected');
+  return tx(p, async (c) => {
+    const pr = await proposalRow(c, num);
+    mustBeOpen(pr, 'rejected');
+    const rev = await latestRev(c, pr.num);
+    await c.query("INSERT INTO ds.outcomes (proposal, rev, kind, person, name, reason) VALUES ($1, $2, 'rejected', $3, $4, $5)", [pr.num, rev.rev, a.person, a.name, reason.trim()]);
+    return { num: pr.num };
+  });
+}
+
+export async function withdraw(p: pg.Pool, a: Actor, num: unknown) {
+  checkActor(a);
+  return tx(p, async (c) => {
+    const pr = await proposalRow(c, num);
+    mustBeOpen(pr, 'withdrawn');
+    if (a.person !== pr.person) throw new MosaicError(403, `only #${pr.num}'s author can withdraw it`);
+    const rev = await latestRev(c, pr.num);
+    await c.query("INSERT INTO ds.outcomes (proposal, rev, kind, person, name) VALUES ($1, $2, 'withdrawn', $3, $4)", [pr.num, rev.rev, a.person, a.name]);
+    return { num: pr.num };
+  });
+}
+
+export async function comment(p: pg.Pool, a: Actor, num: unknown, input: { body?: unknown; change?: unknown; column?: unknown }) {
+  checkActor(a);
+  const body = typeof input.body === 'string' ? input.body.trim() : '';
+  if (!body || body.length > 4000) throw bad('a comment is 1 to 4000 characters');
+  const change = input.change === undefined || input.change === null ? null : Number(input.change);
+  if (change !== null && !(Number.isSafeInteger(change) && change >= 0)) throw bad('change is the index of one change');
+  const col = typeof input.column === 'string' && input.column ? input.column : null;
+  return tx(p, async (c) => {
+    const pr = await proposalRow(c, num);
+    const recent = Number((await c.query<{ n: string }>("SELECT count(*) AS n FROM ds.comments WHERE person = $1 AND at > now() - interval '1 minute'", [a.person])).rows[0]!.n);
+    if (!a.admin && recent >= 10) throw new MosaicError(429, 'ten comments a minute at most; wait a moment');
+    const rev = await latestRev(c, pr.num);
+    const r = await c.query<{ id: string }>('INSERT INTO ds.comments (proposal, rev, change, col, person, name, body) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id',
+      [pr.num, rev.rev, change, col, a.person, a.name, body]);
+    return { id: Number(r.rows[0]!.id) };
+  });
+}
+
+// ---- reading ------------------------------------------------------------------------------------------------
+
+const title = (m: string) => (m.split('\n').find((l) => l.trim()) ?? '').trim().slice(0, 140);
+
+/** Proposals, newest first, with their state and whether their checks pass. */
+export async function list(q: Q, opts: { state?: string; person?: string; limit?: number } = {}) {
+  const r = await q.query<{ num: number; person: string; name: string; at: Date; parent: number | null; state: State; message: string; revs: number; ok: boolean | null; problems: string | null; kids: number; changes: string }>(
+    `SELECT p.num::int AS num, p.person, p.name, p.at, p.parent::int AS parent, COALESCE(o.kind, 'open') AS state, r.message, r.rev AS revs, r.changes,
+            cr.ok, cr.problems, (SELECT count(*)::int FROM ds.proposals k WHERE k.parent = p.num) AS kids
+       FROM ds.proposals p
+       LEFT JOIN ds.outcomes o ON o.proposal = p.num
+       JOIN LATERAL (SELECT rev, message, changes FROM ds.revisions WHERE proposal = p.num ORDER BY rev DESC LIMIT 1) r ON true
+       LEFT JOIN LATERAL (SELECT ok, problems FROM ds.check_runs WHERE proposal = p.num ORDER BY id DESC LIMIT 1) cr ON true
+      WHERE ($1::text IS NULL OR COALESCE(o.kind, 'open') = $1) AND ($2::text IS NULL OR p.person = $2)
+      ORDER BY p.num DESC LIMIT $3`, [opts.state || null, opts.person || null, Math.min(Math.max(opts.limit ?? 200, 1), 500)]);
+  return r.rows.map((x) => ({
+    num: x.num, title: title(x.message), by: { person: x.person, name: x.name }, at: x.at.toISOString(), parent: x.parent, state: x.state,
+    revisions: x.revs, changes: (JSON.parse(x.changes) as unknown[]).length, suggestions: x.kids,
+    checks: x.ok === null ? null : { ok: x.ok, problems: (JSON.parse(x.problems!) as Problem[]).length },
+  }));
+}
+
+async function describe(q: Q, ops: Op[]) {
+  const out = [];
+  for (const [i, op] of ops.entries()) {
+    const base = { index: i, op: String(op.op) };
+    if (op.op === 'put' || op.op === 'delete' || op.op === 'restore') {
+      if (typeof op.record === 'string' && !op.record.startsWith('$')) {
+        const v = (await q.query<{ type: string; fields_text: string; op: string }>(
+          'SELECT type, fields_text, op FROM ds.versions WHERE record = $1 AND ($2::int IS NULL OR version = $2) ORDER BY version DESC LIMIT 1',
+          [op.record, Number.isSafeInteger(op.base) ? op.base : null])).rows[0];
+        if (!v) { out.push({ ...base, record: op.record, missing: true, raw: op }); continue; }
+        const spec = await specOf(q, v.type);
+        const had = JSON.parse(v.fields_text) as Record<string, string>;
+        const blobs = new Map<string, unknown>();
+        const hs = Object.values(had);
+        if (hs.length) for (const b of (await q.query<{ hash: string; text: string }>('SELECT hash, text FROM ds.blobs WHERE hash = ANY($1)', [hs])).rows) blobs.set(b.hash, JSON.parse(b.text));
+        const before = (name: string) => { const f = findField(spec, name); return f && had[f.id] ? blobs.get(had[f.id]!) ?? null : null; };
+        const textCol = spec.fields.find((f) => f.datatype === 'text' && had[f.id]);
+        const rowTitle = textCol ? String(blobs.get(had[textCol.id]!) ?? op.record) : op.record;
+        const fields = op.fields && typeof op.fields === 'object'
+          ? Object.entries(op.fields as Op).map(([col, after]) => ({ column: findField(spec, col)?.name ?? col, before: before(col), after }))
+          : [];
+        out.push({ ...base, record: op.record, base: op.base ?? null, table: spec.name, title: rowTitle, fields, version: op.version ?? null });
+      } else {
+        const fields = op.fields && typeof op.fields === 'object' ? Object.entries(op.fields as Op).map(([col, after]) => ({ column: col, before: null, after })) : [];
+        out.push({ ...base, new: true, key: op.key ?? op.record ?? null, table: op.type ?? null, fields });
+      }
+    } else {
+      out.push({ ...base, table: op.type ?? op.name ?? null, raw: op });
+    }
+  }
+  return out;
+}
+
+/** One proposal whole: every revision, its checks, what happened to it, comments, and its family of suggestions. */
+export async function get(q: Q, num: unknown) {
+  const pr = await proposalRow(q, num);
+  const revs = (await q.query<RevRow & { at: Date; base_seq: string; from_proposal: string | null }>(
+    'SELECT rev, person, name, message, changes, credit, at, base_seq, from_proposal FROM ds.revisions WHERE proposal = $1 ORDER BY rev', [pr.num])).rows;
+  const latest = revs[revs.length - 1]!;
+  const ops = JSON.parse(latest.changes) as Op[];
+  const outcome = (await q.query<{ kind: State; rev: number; at: Date; person: string; name: string; reason: string | null; commit_seq: string | null; into_rev: number | null }>(
+    'SELECT kind, rev, at, person, name, reason, commit_seq, into_rev FROM ds.outcomes WHERE proposal = $1', [pr.num])).rows[0];
+  const runs = (await q.query<{ rev: number; canon_seq: string; at: Date; ok: boolean; problems: string }>(
+    'SELECT rev, canon_seq, at, ok, problems FROM ds.check_runs WHERE proposal = $1 ORDER BY id DESC LIMIT 20', [pr.num])).rows;
+  const comments = (await q.query<{ id: string; rev: number; change: number | null; col: string | null; at: Date; person: string; name: string; body: string }>(
+    'SELECT id, rev, change, col, at, person, name, body FROM ds.comments WHERE proposal = $1 ORDER BY id', [pr.num])).rows;
+  // The whole family: up to the first proposal, then everything stacked under it.
+  let root = pr.num;
+  for (let up: number | null = pr.parent; up !== null;) { root = up; up = (await q.query<{ parent: number | null }>('SELECT parent::int AS parent FROM ds.proposals WHERE num = $1', [up])).rows[0]!.parent; }
+  const fam = (await q.query<{ num: number; parent: number | null; parent_rev: number | null; person: string; name: string; state: State; message: string; rev: number; ok: boolean | null }>(
+    `WITH RECURSIVE f AS (SELECT num FROM ds.proposals WHERE num = $1 UNION ALL SELECT p.num FROM ds.proposals p JOIN f ON p.parent = f.num)
+     SELECT p.num::int AS num, p.parent::int AS parent, p.parent_rev, p.person, p.name, COALESCE(o.kind, 'open') AS state, r.message, r.rev, cr.ok
+       FROM f JOIN ds.proposals p ON p.num = f.num LEFT JOIN ds.outcomes o ON o.proposal = p.num
+       JOIN LATERAL (SELECT rev, message FROM ds.revisions WHERE proposal = p.num ORDER BY rev DESC LIMIT 1) r ON true
+       LEFT JOIN LATERAL (SELECT ok FROM ds.check_runs WHERE proposal = p.num ORDER BY id DESC LIMIT 1) cr ON true
+      ORDER BY p.num`, [root])).rows;
+  const parentRow = pr.parent === null ? null : fam.find((x) => x.num === pr.parent) ?? null;
+  const now = await head(q);
+  return {
+    num: pr.num, title: title(latest.message), by: { person: pr.person, name: pr.name }, state: pr.state,
+    parent: pr.parent, parent_rev: pr.parent_rev,
+    parent_state: parentRow?.state ?? null,
+    stale: parentRow ? parentRow.rev !== pr.parent_rev : false,
+    message: latest.message, rev: latest.rev,
+    changes: await describe(q, ops), raw: ops, credit: JSON.parse(latest.credit) as Record<string, string>,
+    revisions: revs.map((r) => ({ rev: r.rev, by: { person: r.person, name: r.name }, at: r.at.toISOString(), message: r.message, base_seq: Number(r.base_seq), from: r.from_proposal === null ? null : Number(r.from_proposal), changes: (JSON.parse(r.changes) as unknown[]).length })),
+    checks: runs[0] ? { ok: runs[0].ok, problems: JSON.parse(runs[0].problems) as Problem[], canon_seq: Number(runs[0].canon_seq), current: Number(runs[0].canon_seq) === now, at: runs[0].at.toISOString(), rev: runs[0].rev } : null,
+    check_history: runs.map((r) => ({ rev: r.rev, canon_seq: Number(r.canon_seq), at: r.at.toISOString(), ok: r.ok, problems: (JSON.parse(r.problems) as Problem[]).length })),
+    outcome: outcome ? { kind: outcome.kind, rev: outcome.rev, at: outcome.at.toISOString(), by: { person: outcome.person, name: outcome.name }, reason: outcome.reason, commit: outcome.commit_seq === null ? null : Number(outcome.commit_seq), into_rev: outcome.into_rev } : null,
+    comments: comments.map((x) => ({ id: Number(x.id), rev: x.rev, change: x.change, column: x.col, at: x.at.toISOString(), by: { person: x.person, name: x.name }, body: x.body })),
+    family: fam.map((x) => ({ num: x.num, parent: x.parent, parent_rev: x.parent_rev, by: { person: x.person, name: x.name }, state: x.state, title: title(x.message), rev: x.rev, ok: x.ok })),
+  };
+}
