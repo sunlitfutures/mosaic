@@ -140,3 +140,14 @@ form.stack .two { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .counts { font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .counts .add { color: var(--good); }
 .counts .rem { color: var(--bad); }
+
+/* Every version of a row */
+.stepper { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin: 12px 0; }
+.ver { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; margin: 10px 0; overflow: hidden; }
+.ver.here { border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); box-shadow: inset 3px 0 0 var(--accent); }
+.ver .vhead { padding: 10px 12px 2px; display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; }
+.ver .vhead a { color: var(--ink); text-decoration: none; }
+.ver .vwhy { padding: 2px 12px 10px; font-size: 14px; }
+.ver table { border: 0; border-top: 1px solid var(--line); border-radius: 0; }
+.stepper .btn { white-space: nowrap; }
+.stepper > span.muted { text-align: center; }
