@@ -77,17 +77,27 @@ async function rebase(c: Q, ops: Op[]): Promise<{ ops: Op[]; problems: Problem[]
     }
     const a = JSON.parse(was.fields_text) as Record<string, string>;
     const b = JSON.parse(latest.fields_text) as Record<string, string>;
+    const name = await rowTitle(c, spec, b, id);
     const clash: string[] = [];
     for (const name of Object.keys(op.fields as Op)) {
       const f = findField(spec, name);
       if (f && a[f.id] !== b[f.id]) clash.push(f.name);
     }
     if (clash.length) {
-      problems.push({ status: 409, message: `${where}: out of date: ${clash.join(', ')} of ${id} changed since version ${base} (it is at version ${latest.version} now). Revise the proposal to build on it.` });
+      problems.push({ status: 409, message: `${where}: out of date: ${clash.join(', ')} of ${name} changed since version ${base} (it is at version ${latest.version} now). Revise the proposal to build on it.` });
     }
     out.push({ ...op, base: latest.version });
   }
   return { ops: out, problems };
+}
+
+/** A row's first text value, to name it in messages people read. */
+async function rowTitle(c: Q, spec: TypeSpec, fields: Record<string, string>, id: string): Promise<string> {
+  const f = spec.fields.find((x) => x.datatype === 'text' && fields[x.id]);
+  if (!f) return id;
+  const r = await c.query<{ text: string }>('SELECT text FROM ds.blobs WHERE hash = $1', [fields[f.id]]);
+  const v = r.rows[0] ? JSON.parse(r.rows[0].text) : null;
+  return typeof v === 'string' ? v.slice(0, 80) : id;
 }
 
 /** Table changes first, then rows, each keeping its place in the list for messages. */
@@ -332,7 +342,7 @@ export async function comment(p: pg.Pool, a: Actor, num: unknown, input: { body?
 const title = (m: string) => (m.split('\n').find((l) => l.trim()) ?? '').trim().slice(0, 140);
 
 /** Proposals, newest first, with their state and whether their checks pass. */
-export async function list(q: Q, opts: { state?: string; person?: string; limit?: number } = {}) {
+export async function list(q: Q, opts: { state?: string; person?: string; touches?: string; limit?: number } = {}) {
   const r = await q.query<{ num: number; person: string; name: string; at: Date; parent: number | null; state: State; message: string; revs: number; ok: boolean | null; problems: string | null; kids: number; changes: string }>(
     `SELECT p.num::int AS num, p.person, p.name, p.at, p.parent::int AS parent, COALESCE(o.kind, 'open') AS state, r.message, r.rev AS revs, r.changes,
             cr.ok, cr.problems, (SELECT count(*)::int FROM ds.proposals k WHERE k.parent = p.num) AS kids
@@ -341,7 +351,8 @@ export async function list(q: Q, opts: { state?: string; person?: string; limit?
        JOIN LATERAL (SELECT rev, message, changes FROM ds.revisions WHERE proposal = p.num ORDER BY rev DESC LIMIT 1) r ON true
        LEFT JOIN LATERAL (SELECT ok, problems FROM ds.check_runs WHERE proposal = p.num ORDER BY id DESC LIMIT 1) cr ON true
       WHERE ($1::text IS NULL OR COALESCE(o.kind, 'open') = $1) AND ($2::text IS NULL OR p.person = $2)
-      ORDER BY p.num DESC LIMIT $3`, [opts.state || null, opts.person || null, Math.min(Math.max(opts.limit ?? 200, 1), 500)]);
+        AND ($4::text IS NULL OR strpos(r.changes, '"record":"' || $4 || '"') > 0)
+      ORDER BY p.num DESC LIMIT $3`, [opts.state || null, opts.person || null, Math.min(Math.max(opts.limit ?? 200, 1), 500), opts.touches && /^[0-9a-hjkmnp-tv-z]{10}$/.test(opts.touches) ? opts.touches : null]);
   return r.rows.map((x) => ({
     num: x.num, title: title(x.message), by: { person: x.person, name: x.name }, at: x.at.toISOString(), parent: x.parent, state: x.state,
     revisions: x.revs, changes: (JSON.parse(x.changes) as unknown[]).length, suggestions: x.kids,

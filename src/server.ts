@@ -109,7 +109,7 @@ async function getApi(parts: string[], u: URLSearchParams, me: Me): Promise<unkn
     case 'links': return linksHere(pool, id);
     case 'log': return log(pool, { limit: int(u.get('limit')), before: int(u.get('before')) });
     case 'titles': return titles(pool, (u.get('ids') ?? '').split(',').filter((x) => ROW_ID.test(x)).slice(0, 200));
-    case 'proposals': return proposals.list(pool, { state: u.get('state') ?? undefined, person: u.get('person') ?? undefined });
+    case 'proposals': return proposals.list(pool, { state: u.get('state') ?? undefined, person: u.get('person') ?? undefined, touches: u.get('touches') ?? undefined });
     case 'proposal': return proposals.get(pool, int(id ?? null));
     default: throw new MosaicError(404, 'no such path');
   }
