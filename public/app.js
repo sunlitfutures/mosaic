@@ -197,26 +197,29 @@ async function rowPage(id, v) {
   const spec = specOf(all, r.table) ?? specOf(await specs(true), r.table);
   const d = r.version > 1 ? await get(`diff/${id}?to=${r.version}`) : null;
   const changed = new Set(d ? d.changes.map((c) => c.column) : []);
-  const t = await titlesFor([...pointers(spec, r.fields), ...links.map((l) => l.record), ...(d ? d.changes.flatMap((c) => pointers(spec, { [c.column]: c.from }).concat(pointers(spec, { [c.column]: c.to }))) : [])]);
+  const changedIds = (dd) => (dd ? dd.changes.flatMap((c) => pointers(spec, { [c.column]: c.from }).concat(pointers(spec, { [c.column]: c.to }))) : []);
+  const t = await titlesFor([...pointers(spec, r.fields), ...links.map((l) => l.record), ...changedIds(d), ...perVersion.flatMap(changedIds)]);
   const old = r.version !== r.latest;
   main.innerHTML = `
     <div class="crumbs"><a href="#/">Tables</a> / <a href="#/t/${encodeURIComponent(r.table)}">${esc(r.table)}</a></div>
     <h1>${esc(titleOf(spec, r.fields, id))}</h1>
     <div class="muted small"><span class="mono">${id}</span> · version ${r.version} of ${r.latest}${r.deleted ? ' · <span class="deleted">deleted</span>' : ''}</div>
+    ${r.latest > 1 ? `<div class="stepper">
+      ${r.version > 1 ? `<a class="btn" href="#/r/${id}?v=${r.version - 1}">‹ Version ${r.version - 1}</a>` : '<span></span>'}
+      <span class="muted small">${old ? `As it was ${when(hist.find((h) => h.version === r.version)?.at ?? r.at)}` : 'As it is now'}</span>
+      ${old ? `<a class="btn" href="#/r/${id}${r.version + 1 === r.latest ? '' : `?v=${r.version + 1}`}">Version ${r.version + 1} ›</a>` : '<span></span>'}
+    </div>` : ''}
     ${old ? `<div class="note">You're reading an older version. <a href="#/r/${id}">See it as it is now</a>.</div>` : ''}
     ${!old && !r.deleted ? `<div class="actions"><a class="btn" href="#/r/${id}/edit">Propose an edit</a><a class="btn danger" href="#/r/${id}/delete">Propose deleting it</a></div>` : ''}
     ${pending.length ? `<div class="box"><h3>${pending.length === 1 ? 'An open proposal would change this row' : `${pending.length} open proposals would change this row`}</h3>
       <ul class="plain">${pending.map((x) => `<li><a href="#/p/${x.num}">#${x.num} ${esc(x.title)}</a> ${checksBadge(x.checks)} <span class="muted small">${esc(x.by.name)}</span></li>`).join('')}</ul></div>` : ''}
     <dl class="fields">${spec.fields.map((f) => `<dt>${esc(f.name)}</dt><dd class="${changed.has(f.name) ? 'chg' : ''}">${show(f, r.fields[f.name], t)}</dd>`).join('')}</dl>
-    ${d && d.changes.length ? `<h2>What version ${r.version} changed</h2>
-      <table><tbody>
-      ${d.changes.map((c) => { const f = spec.fields.find((x) => x.name === c.column) ?? { datatype: 'text' }; return `<tr><td class="col">${esc(c.column)}</td><td>${changeHtml(f, c.from, c.to, t)}</td></tr>`; }).join('')}
-      </tbody></table>` : ''}
-    <h2>Versions</h2>
-    <table><thead><tr><th class="n">v</th><th>Why</th><th>Who</th><th class="hide-narrow">Changed</th><th class="hide-narrow">When</th></tr></thead><tbody>
-    ${hist.map((h) => `<tr class="click${h.version === r.version ? ' chg' : ''}" data-href="#/r/${id}?v=${h.version}"><td class="n mono">${h.version}</td><td>${h.proposal ? `<a href="#/p/${h.proposal}">${esc(h.why.split('\n')[0])}</a>` : esc(h.why.split('\n')[0])}${h.op === 'delete' ? ' <span class="deleted">deleted</span>' : ''}</td>
-      <td>${(h.authors ?? [h.by]).map((a) => esc(a.name)).join(', ')}</td><td class="hide-narrow muted">${versionCounts(perVersion[hist.indexOf(h)], h, spec)}</td><td class="hide-narrow muted">${when(h.at)}</td></tr>`).join('')}
-    </tbody></table>
+    <h2>Every version</h2>
+    ${hist.map((h, i) => { const dd = perVersion[i]; const by = (h.authors ?? [h.by]).map((a) => esc(a.name)).join(', '); return `<div class="ver${h.version === r.version ? ' here' : ''}">
+      <div class="vhead"><a href="#/r/${id}${h.version === r.latest ? '' : `?v=${h.version}`}"><b>Version ${h.version}</b></a>${h.version === r.latest ? ' <span class="kind">now</span>' : ''}${h.version === 1 ? ' <span class="muted small">created</span>' : ''} <span class="muted small">${when(h.at)} · ${by}</span></div>
+      <div class="vwhy">${h.proposal ? `<a href="#/p/${h.proposal}">#${h.proposal}</a> ` : ''}${esc(h.why.split('\n')[0])}</div>
+      ${h.op === 'delete' ? '<div class="vwhy deleted">Deleted</div>' : dd && dd.changes.length ? `<table><tbody>${[...dd.changes].sort((a, b) => spec.fields.findIndex((f) => f.name === a.column) - spec.fields.findIndex((f) => f.name === b.column)).map((c) => { const f = spec.fields.find((x) => x.name === c.column) ?? { datatype: 'text' }; return `<tr><td class="col">${esc(c.column)}</td><td>${changeHtml(f, c.from, c.to, t)}</td></tr>`; }).join('')}</tbody></table>` : ''}
+    </div>`; }).join('')}
     <h2>What links here</h2>
     ${links.length ? `<ul class="plain">${links.map((l) => `<li>${rowLink(l.record, t)} <span class="muted small">${esc(l.how === 'mention' ? `mentions it in ${l.field}` : `${l.field}`)}</span></li>`).join('')}</ul>` : '<p class="muted">Nothing links here yet.</p>'}`;
 }
