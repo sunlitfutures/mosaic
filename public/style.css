@@ -151,3 +151,10 @@ form.stack .two { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .ver table { border: 0; border-top: 1px solid var(--line); border-radius: 0; }
 .stepper .btn { white-space: nowrap; }
 .stepper > span.muted { text-align: center; }
+
+/* Who wrote this row */
+.authors { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
+.author { font: inherit; font-size: 14px; background: var(--surface); color: var(--ink); border: 1px solid var(--line); border-radius: 999px; padding: 6px 12px; cursor: pointer; text-align: left; }
+.author.on { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+dl.fields mark { background: color-mix(in srgb, var(--accent) 22%, transparent); color: inherit; border-radius: 3px; padding: 0 1px; }
+dl.fields dd.mine { background: color-mix(in srgb, var(--accent) 14%, var(--surface)); }
