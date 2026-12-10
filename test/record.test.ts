@@ -2,7 +2,8 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { startDb, type TestDb } from './db.ts';
-import { change, type Author } from '../src/record.ts';
+import type { Author } from '../src/record.ts';
+import { land as change } from './land.ts';
 import { diff, history, linksHere, log, row, rows, tables } from '../src/read.ts';
 import { MosaicError } from '../src/errors.ts';
 import { canon, sha } from '../src/canon.ts';
@@ -88,8 +89,9 @@ test('an edit is a new version, and must say which version it was based on', asy
   const w = await change(t.db, ben, 'It entered into force in 2024; the summary was thin', [
     { op: 'put', record: ids.act, base: 1, fields: { summary: 'Risk-based rules for AI systems sold or used in the EU.' } }]);
   assert.equal(w.records[0]!.version, 2);
-  // Someone who read version 1 cannot overwrite version 2.
-  await refused(change(t.db, ada, 'stale', [{ op: 'put', record: ids.act, base: 1, fields: { year: 2023 } }]), 409, /changed since you read it: it is at version 2 now/);
+  // Someone who read version 1 cannot overwrite a column changed in version 2 (different columns carry
+  // forward; test/proposals.test.ts shows that).
+  await refused(change(t.db, ada, 'stale', [{ op: 'put', record: ids.act, base: 1, fields: { summary: 'Rules for AI.' } }]), 409, /out of date: summary of \w+ changed since version 1 \(it is at version 2 now\)/);
 
   const now = await row(t.db, ids.act);
   assert.equal(now.version, 2);
