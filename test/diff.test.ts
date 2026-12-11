@@ -15,10 +15,23 @@ test('an added sentence is only that sentence', () => {
   assert.equal(show(d), 'Gives people in California rights over the personal information businesses collect about them. {+It took effect on January 1, 2020. +}Often compared with [[dcaq2hn8dy|the EU\'s GDPR]].');
 });
 
-test('a typo fix is only the letters that changed', () => {
-  const d = diff('They recieve it.', 'They receive it.');
-  assert.ok(d.added <= 2 && d.removed <= 2, show(d));
-  assert.ok(show(d).startsWith('They rec'), show(d));
+test('a changed word shows whole: the old word struck, the new word added', () => {
+  assert.equal(show(diff('They recieve it.', 'They receive it.')), 'They [-recieve-]{+receive+} it.');
+  const d = diff('Big changes came in big ways.', 'Big changes came in big amendments.');
+  assert.equal(show(d), 'Big changes came in big [-ways-]{+amendments+}.');
+  assert.equal(d.removed, 4);
+  assert.equal(d.added, 10);
+});
+
+test('no piece ever starts or ends inside a word', () => {
+  const d = diff('A federal law, passed in 1963, to control air pollution.', 'A federal statute, first passed in 1963, that limits smog.');
+  const text = d.pieces.map(([, t]) => t);
+  for (const [i, [op, t]] of d.pieces.entries()) {
+    if (op === '=') continue;
+    const before = d.pieces.slice(0, i).filter(([o]) => o !== (op === '-' ? '+' : '-')).map(([, x]) => x).join('');
+    assert.ok(!/[\p{L}\p{N}]$/u.test(before) || !/^[\p{L}\p{N}]/u.test(t), `cut before ${JSON.stringify(t)} in ${show(d)}`);
+  }
+  assert.ok(text.length > 0);
 });
 
 test('a rewritten phrase reads as one rewrite, not scattered words', () => {
