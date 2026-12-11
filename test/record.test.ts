@@ -17,6 +17,9 @@ before(async () => { t = await startDb(); });
 after(async () => { await t.stop(); });
 
 /** The error a change is refused with. */
+/** The version a table is at now: a table change names it, like a row edit names the row's version. */
+async function tv(name: string): Promise<number> { return (await tables(t.db)).find((x) => x.name === name)!.version; }
+
 async function refused(p: Promise<unknown>, status: number, words: RegExp) {
   await assert.rejects(p, (e: unknown) => {
     assert.ok(e instanceof MosaicError, `not a MosaicError: ${String(e)}`);
@@ -65,7 +68,7 @@ test('places and laws: the law links to a real place, never loose text', async (
     { op: 'put', type: 'laws', key: 'act', fields: { name: 'AI Act', where: ids.eu, kind: 'regulation', year: 2024, summary: 'Risk-based rules for AI systems.' } }]);
   ids.act = law.records[0]!.id;
 
-  await refused(change(t.db, ben, 'loose text', [{ op: 'put', type: 'laws', fields: { name: 'X', where: 'INDONESIA', kind: 'statute' } }]), 400, /where must be a row id/);
+  await refused(change(t.db, ben, 'loose text', [{ op: 'put', type: 'laws', fields: { name: 'X', where: 'INDONESIA', kind: 'statute' } }]), 400, /where must be a link to one row/);
   await refused(change(t.db, ben, 'no such row', [{ op: 'put', type: 'laws', fields: { name: 'X', where: 'abcdefghjk', kind: 'statute' } }]), 400, /not a row/);
   await refused(change(t.db, ben, 'wrong table', [{ op: 'put', type: 'laws', fields: { name: 'X', where: ids.act, kind: 'statute' } }]), 400, /must point at a row of places, not laws/);
 });
@@ -73,7 +76,7 @@ test('places and laws: the law links to a real place, never loose text', async (
 test('a picklist takes only the values on its list', async () => {
   await refused(change(t.db, ben, 'odd kind', [{ op: 'put', type: 'laws', fields: { name: 'X', where: ids.id, kind: 'US_FEDERAL_LAW' } }]), 400, /kind must be one of: statute, regulation/);
   // A reviewer adds a value to the list, then it works.
-  await change(t.db, ada, 'Court rulings count as laws here', [{ op: 'field_edit', type: 'laws', field: 'kind', options: ['statute', 'regulation', 'executive_order', 'treaty', 'court_ruling'] }]);
+  await change(t.db, ada, 'Court rulings count as laws here', [{ op: 'field_edit', type: 'laws', base: await tv('laws'), field: 'kind', options: ['statute', 'regulation', 'executive_order', 'treaty', 'court_ruling'] }]);
   const w = await change(t.db, ben, 'A ruling', [{ op: 'put', type: 'laws', fields: { name: 'A ruling', where: ids.id, kind: 'court_ruling' } }]);
   ids.ruling = w.records[0]!.id;
 });
@@ -122,7 +125,7 @@ test('text can mention a row as [[id|words]], checked like a link', async () => 
 test('a links column holds several links, each to a real row of its table', async () => {
   await change(t.db, ada, 'Laws can also apply in more places', [
     { op: 'field_add', type: 'laws', name: 'also_in', datatype: 'links', to: 'places', description: 'Other places it applies in' }]);
-  await refused(change(t.db, ben, 'dupes', [{ op: 'put', record: ids.ruling, base: 1, fields: { also_in: [ids.us, ids.us] } }]), 400, /different row ids/);
+  await refused(change(t.db, ben, 'dupes', [{ op: 'put', record: ids.ruling, base: 1, fields: { also_in: [ids.us, ids.us] } }]), 400, /links to different rows/);
   await refused(change(t.db, ben, 'wrong table', [{ op: 'put', record: ids.ruling, base: 1, fields: { also_in: [ids.us, ids.act] } }]), 400, /must point at a row of places/);
   await change(t.db, ben, 'Applies in two more', [{ op: 'put', record: ids.ruling, base: 1, fields: { also_in: [ids.us, ids.ca] } }]);
   assert.deepEqual((await linksHere(t.db, ids.ca)).map((x) => x.how), ['link']);
@@ -151,14 +154,14 @@ test('a delete is a version, and restore brings an older version back', async ()
 });
 
 test('renaming a column keeps the old name working, and values follow', async () => {
-  await change(t.db, ada, 'Call it title', [{ op: 'field_edit', type: 'laws', field: 'name', name: 'title' }]);
+  await change(t.db, ada, 'Call it title', [{ op: 'field_edit', type: 'laws', base: await tv('laws'), field: 'name', name: 'title' }]);
   assert.equal((await row(t.db, ids.act)).fields.title, 'AI Act');
   await change(t.db, ben, 'Old name still works', [{ op: 'put', record: ids.act, base: 4, fields: { name: 'Artificial Intelligence Act' } }]);
   assert.equal((await row(t.db, ids.act)).fields.title, 'Artificial Intelligence Act');
 });
 
 test('a table change that would break rows already there is refused', async () => {
-  await refused(change(t.db, ada, 'year required', [{ op: 'field_edit', type: 'laws', field: 'year', required: true }]), 400, /would break rows already there/);
+  await refused(change(t.db, ada, 'year required', [{ op: 'field_edit', type: 'laws', base: await tv('laws'), field: 'year', required: true }]), 400, /would break rows already there/);
 });
 
 test('a commit is all or nothing', async () => {

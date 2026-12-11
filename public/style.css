@@ -158,3 +158,43 @@ form.stack .two { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .author.on { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
 dl.fields mark { background: color-mix(in srgb, var(--accent) 22%, transparent); color: inherit; border-radius: 3px; padding: 0 1px; }
 dl.fields dd.mine { background: color-mix(in srgb, var(--accent) 14%, var(--surface)); }
+
+/* Review fixes: states, problems, drafts, the stale bar, forms */
+.lede { margin: 0 0 16px; color: var(--ink2); }
+a.quiet { color: inherit; text-decoration: none; }
+.b-declined { color: #fff; background: #9a5b13; }
+.b-closed { color: var(--ink2); border-color: var(--line); background: var(--bg); }
+ul.problems { margin: 4px 0 8px; padding-left: 20px; color: var(--bad); font-size: 14px; }
+ul.problems li { padding: 2px 0; }
+ul.problems a, .err a { color: inherit; text-decoration: underline; }
+.change .pad.err { border-bottom: 1px solid var(--line); }
+.linkbtn { font-size: inherit; }
+.note.warn { background: color-mix(in srgb, var(--bad) 8%, transparent); }
+.note.warn ul.plain li { padding: 2px 0; }
+#stale { position: sticky; top: var(--hdr, 49px); z-index: 1; display: flex; gap: 12px; align-items: center; justify-content: center; padding: 8px 16px; background: color-mix(in srgb, var(--accent) 12%, var(--bg)); border-bottom: 1px solid var(--line); font-size: 14px; }
+.small-btn { font-size: 13px; padding: 4px 12px; }
+form.stack label.bad, form.stack .bad { box-shadow: inset 3px 0 0 var(--bad); padding-left: 10px; }
+.ferr { display: block; }
+form.stack .colrow { display: grid; gap: 10px; }
+.colcard { border-top: 1px dashed var(--line); padding-top: 10px; margin-top: 10px; display: grid; gap: 8px; }
+.cols > .colcard:first-child { border-top: 0; margin-top: 0; padding-top: 0; }
+
+.colhead { display: flex; gap: 8px; align-items: baseline; font-size: 14px; color: var(--ink); }
+.card-head { display: flex; gap: 8px; align-items: baseline; justify-content: space-between; flex-wrap: wrap; }
+.card-head h3 { margin: 0; }
+[data-left-out] .when-out { display: none; }
+[data-left-out].out .when-out { display: block; }
+[data-left-out].out .when-in { display: none; }
+[data-left-out]:not(.out) .when-in { display: inline; }
+[data-left-out].out h3 { text-decoration: line-through; color: var(--ink3); }
+[data-left-out].out .note { display: none; }
+tr.here td { background: color-mix(in srgb, var(--accent) 6%, var(--surface)); }
+#fields { scroll-margin-top: 80px; }
+#live .seq { color: var(--ink3); }
+@media (max-width: 600px) {
+  #live { font-size: 13px; gap: 6px; }
+  #live .seq { display: none; }
+  #fields { scroll-margin-top: 120px; }
+}
+.change .pad.err { color: var(--bad); }
+form.stack .two { align-items: start; }

@@ -8,7 +8,7 @@ Mosaic is being built in stages. Each stage is one pull request, reviewed before
 |---|---|---|
 | 1 | The record: tables, rows, links and versions | Done |
 | — | A browse page: tables, rows, versions, what changed, what links here, the log | Done |
-| 2 | Edit proposals: every change is proposed, checked, discussed and merged whole or not at all; suggestions stack on proposals | This pull request (with preview accounts) |
+| 2 | Edit proposals: every change is proposed, checked, discussed and merged whole or not at all; suggestions stack on proposals | Done (with preview accounts) |
 | 3 | A web API and a `mosaic` command line | |
 | 4 | Stamps: every change signed by its author | |
 | 5 | Accounts and levels | |
@@ -18,14 +18,17 @@ Mosaic is being built in stages. Each stage is one pull request, reviewed before
 
 ## Edit proposals
 
-Nothing reaches the canon except as an **edit proposal**: a set of changes (table changes, new rows, edits, deletes) with a message that says what, why and where it comes from. Every proposal is kept, even one whose checks fail.
+Nothing reaches the canon (the merged data everyone reads) except as an **edit proposal**: a set of changes (table changes, new rows, edits, deletes) with a message that says what, why and where it comes from. Every proposal is kept, even one whose checks fail.
 
-- **Checks run on the end result.** Table changes apply first, then rows, so the order changes are listed in never matters and one change can make another valid. Checks show pass or fail with the reason, and run again on every open proposal each time anything merges.
-- **Out of date is per column.** A change names the version of the row it was read at. If the row moved on since, the change carries forward when none of the columns it sets were changed, and is out of date otherwise.
-- **Only the admin account merges**, never while checks fail, and the whole proposal lands as one commit or nothing does. It can also reject, with a reason. Authors can withdraw their own.
-- **Suggestions stack.** Anyone can suggest a revision of an open proposal: a proposal of its own, built on that one, with its own checks and comments. The proposal's author or the admin account accepts it, and it becomes the proposal's next revision. Suggestions can stack on suggestions without limit. Each value keeps the person who wrote it.
+- **Checks run on the end result.** Table changes apply first, then rows, so the order changes are listed in never matters and one change can make another valid. Checks list every problem at once, each pointing at the change it is about, and run again on every open proposal each time anything merges.
+- **Out of date is per column.** A change names the version of the row it was read at. If the row moved on since, the change carries forward when none of the columns it sets were changed, and is out of date otherwise. Table changes work the same way: an edit to a table names the table's version, and is out of date only if the same part of the table (a column's options, its name) changed since.
+- **Authors edit their own.** The author of an open proposal can edit it, which adds its next revision; every revision stays readable. Authors can also withdraw their own.
+- **Only an admin account merges**, never while checks fail, and the whole proposal lands as one commit or nothing does. It can also reject, with a reason.
+- **Suggestions stack.** Anyone can suggest a revision of an open proposal: a proposal of its own, built on that one, with its own checks and comments. The proposal's author or an admin account accepts it, and it becomes the proposal's next revision, or declines it with a reason. A suggestion left behind when its proposal gets a new revision can be brought up to date by its author. When a proposal closes, the suggestions still open on it close too, with the reason. Suggestions can stack on suggestions without limit. Each value keeps the person who wrote it.
 - **Comments** go on the whole proposal or on one column of one change.
-- **The database enforces it.** A commit must name the proposal it merges and who merged it, and is refused unless that merge is recorded in the same transaction. Proposals, revisions, outcomes, check runs and comments are append-only like the canon.
+- **The database enforces the shape of it.** A commit must name the proposal it merges and who merged it, and is refused unless that merge is recorded in the same transaction, by an account marked admin, on a revision whose checks were recorded as passing against the canon exactly as it stood before the commit. Who may reject, withdraw, decline and close is checked there too. Proposals, revisions, outcomes, check runs and comments are append-only like the canon.
+- **What the database does not check.** It does not apply a proposal's changes again to prove the commit matches them; the app does that inside the same transaction. And the app's own database role can mark accounts admin and record check runs, so these rules catch mistakes in the code, not someone who controls the app. Signed changes (stage 4) are what close that gap.
+- **Limits.** One proposal holds at most 2,000 changes, its message at most 4,000 characters, and a request at most 2 MB, so a single mistake or abuse can't swamp the canon. A big change goes in several proposals. Stacks have no depth limit.
 
 Every action is one transaction under the canon's lock, so two merges at once can't both land on the same rows.
 
@@ -36,6 +39,10 @@ An account is a username, a real name shown with everything it does, and a passw
 ## Who wrote a row
 
 Each row's page lists everyone whose words or values are still in it, most first, by what of theirs survives. Tapping a name highlights exactly what they wrote and lists their changes to the row. Text is credited by the characters each person added; other values go to whoever set them. A suggestion accepted into a proposal keeps its own author.
+
+## Reading a commit
+
+`GET /api/commit/<seq>` returns one commit whole: its message, the proposal and revision it merged, who merged it, everyone credited, and every row and table it changed. The log lists every author of each commit, not only who opened the proposal.
 
 ## The event log
 
@@ -65,6 +72,7 @@ A dataset like this rots when its tables and values stop meaning anything: a col
 
 - **Every table and every column must say what it means**, in plain words, or it is refused.
 - **Links point at real rows.** A law's `where` column holds the id of a row in the `places` table, never loose text. Mosaic checks that the row exists and is in the right table. A `links` column holds several, like a bill's co-sponsors.
+- **Columns can refuse silly values.** A number or date column may set a smallest and largest value (`min`, `max`), and a text or list column a longest (`max_length`), like a year between 1000 and 2100 or a summary of at most 600 characters.
 - **Picklists take only the values on their list.** A column like `kind` (statute, regulation, executive order, treaty) refuses anything else until the value is added to the list.
 - **Text can mention a row** as `[[id|words]]`, like `[[k3j9p2m7qx|Indonesia]]`. The id is checked on save, and every row can list what links to it or mentions it. Mentions use the id, not the name, so renaming a row never breaks them.
 - **Nothing can point at a deleted row.** A row that others link to or mention can't be deleted until they change.

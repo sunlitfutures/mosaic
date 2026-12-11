@@ -47,7 +47,7 @@ test('a failing proposal is kept, with its reasons, and cannot merge, even by th
   const p = await open(t.db, ben, { message: 'Add Brazil as part of nowhere', changes: [
     { op: 'put', type: 'places', fields: { name: 'Brazil', part_of: 'Somewhere' } }] }, fast);
   assert.equal(p.checks.ok, false);
-  assert.match(p.checks.problems[0]!.message, /part_of must be a row id/);
+  assert.match(p.checks.problems[0]!.message, /part_of must be a link to one row/);
   const l = await list(t.db);
   assert.equal(l.find((x) => x.num === p.num)!.state, 'open');
   assert.equal(l.find((x) => x.num === p.num)!.checks!.ok, false);

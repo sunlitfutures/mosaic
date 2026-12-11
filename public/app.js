@@ -21,6 +21,69 @@ const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
 const MENTION = /\[\[([0-9a-hjkmnp-tv-z]{10})(?:\|([^\]\n]{1,200}))?\]\]/g;
 const linkify = (s) => esc(s).replace(/https?:\/\/[^\s<]+/g, (u) => `<a href="${u}" target="_blank" rel="noopener noreferrer">${u}</a>`);
 
+// Words people read: no "canon", no op names.
+const OP_WORDS = { type_add: 'New table', type_edit: 'Change table', field_add: 'New column', field_edit: 'Change column', put: 'Edit', delete: 'Delete', restore: 'Restore' };
+const plainWords = (s) => String(s)
+  .replace(/\bthe canon\b/gi, 'Mosaic').replace(/\bcanon\b/gi, 'Mosaic')
+  .replace(/\b(type_add|type_edit|field_add|field_edit)\b/g, (m) => OP_WORDS[m].toLowerCase())
+  .replace(/"(put|delete|restore)"/g, (_, m) => `"${OP_WORDS[m].toLowerCase()}"`);
+const ROW_ID_IN_TEXT = /\b[0-9a-hjkmnp-tv-z]{10}\b/g;
+// Error and problem text as HTML: plain words, and every bare row id that is a real row becomes a link with its title.
+async function richText(msg) {
+  const s = plainWords(msg);
+  const ids = [...new Set(s.match(ROW_ID_IN_TEXT) ?? [])];
+  let t = {};
+  if (ids.length) t = await titlesFor(ids).catch(() => ({}));
+  return esc(s).replace(ROW_ID_IN_TEXT, (id) => t[id] ? `<a href="#/r/${id}">${esc(t[id].title)}</a> <span class="muted small">(${esc(t[id].table)})</span>` : id);
+}
+// Show an error right where it happened, and bring it into view on a small screen.
+async function showError(el, msg) {
+  if (!el) return;
+  el.innerHTML = msg ? await richText(msg) : '';
+  el.hidden = !msg;
+  if (msg) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
+const headerHeight = () => document.querySelector('header')?.getBoundingClientRect().height ?? 0;
+// Scroll so an element's top sits just under the sticky header.
+function scrollUnderHeader(el) {
+  const top = el.getBoundingClientRect().top + window.scrollY - headerHeight() - 12;
+  window.scrollTo({ top, behavior: 'smooth' });
+}
+
+// ---- drafts: half-filled forms survive leaving the page, Back, and a refresh --------------------------------------
+
+const draftKey = (form) => `mosaic.draft:${location.hash.split('?')[0]}:${form.dataset.draft}`;
+function readDraft(form) { try { return JSON.parse(sessionStorage.getItem(draftKey(form)) ?? 'null'); } catch { return null; } }
+function saveDraft(form) {
+  const d = {};
+  let any = false;
+  for (const el of form.elements) {
+    if (!el.name || el.type === 'submit' || el.type === 'button') continue;
+    if (el.type === 'checkbox' || el.type === 'radio') { d[`${el.name}\u0000${el.value}`] = el.checked; any = true; }
+    else { d[el.name] = el.value; any = true; }
+  }
+  for (const x of form.querySelectorAll('[data-left-out]')) d[`left-out\u0000${x.dataset.leftOut}`] = x.classList.contains('out');
+  if (any) sessionStorage.setItem(draftKey(form), JSON.stringify(d));
+}
+function clearDraft(form) { sessionStorage.removeItem(draftKey(form)); }
+// Put a saved draft back. Selects fire change so whatever depends on them redraws before later fields are filled.
+function restoreDraft(form, d = readDraft(form)) {
+  if (!d) return false;
+  for (const el of [...form.elements]) {
+    if (!el.name) continue;
+    if (el.type === 'checkbox' || el.type === 'radio') { const k = `${el.name}\u0000${el.value}`; if (k in d) el.checked = d[k]; }
+    else if (el.name in d && el.value !== d[el.name]) { el.value = d[el.name]; if (el.tagName === 'SELECT') el.dispatchEvent(new Event('change', { bubbles: true })); }
+  }
+  for (const x of form.querySelectorAll('[data-left-out]')) { const k = `left-out\u0000${x.dataset.leftOut}`; if (k in d) x.classList.toggle('out', d[k]); }
+  form.dispatchEvent(new Event('input', { bubbles: true }));
+  return true;
+}
+function keepDrafts(form, name) {
+  form.dataset.draft = name;
+  form.addEventListener('input', () => saveDraft(form));
+  form.addEventListener('change', () => saveDraft(form));
+}
+
 async function specs(fresh) {
   if (!tableSpecs || fresh) tableSpecs = await get('tables');
   return tableSpecs;
@@ -73,7 +136,8 @@ const titleOf = (spec, fields, id) => {
   const f = spec.fields.find((f) => f.datatype === 'text' && typeof fields[f.name] === 'string');
   return f ? fields[f.name] : id;
 };
-const stateBadge = (s) => `<span class="badge b-${s}">${{ open: 'Open', merged: 'Merged', accepted: 'Accepted', rejected: 'Rejected', withdrawn: 'Withdrawn' }[s] || esc(s)}</span>`;
+const STATES = { open: 'Open', merged: 'Merged', accepted: 'Accepted', rejected: 'Rejected', withdrawn: 'Withdrawn', declined: 'Declined', closed: 'Closed' };
+const stateBadge = (s) => `<span class="badge b-${esc(s)}">${STATES[s] || esc(s)}</span>`;
 const checksBadge = (c) => c == null ? '' : c.ok ? '<span class="badge b-pass">Checks pass</span>' : `<span class="badge b-fail">Checks fail${c.problems > 1 ? ` (${c.problems})` : ''}</span>`;
 const needSignIn = () => `<div class="box">To propose, suggest or comment, <a href="#/signin">sign in</a> or <a href="#/signup">make an account</a>.</div>`;
 
@@ -106,15 +170,16 @@ function authPage(kind) {
       <label>Username<input type="text" name="username" autocomplete="username" required></label>
       ${up ? '<label>Your real name<input type="text" name="name" autocomplete="name" required></label>' : ''}
       <label>Password${up ? ' <span class="hint">at least 8 characters</span>' : ''}<input type="password" name="password" autocomplete="${up ? 'new-password' : 'current-password'}" required></label>
-      <div><button class="btn primary">${up ? 'Make the account' : 'Sign in'}</button> <span class="err" id="e"></span></div>
+      <div><button class="btn primary">${up ? 'Make the account' : 'Sign in'}</button></div>
+      <div class="err" id="e" hidden></div>
     </form>
     <p class="small">${up ? 'Have one? <a href="#/signin">Sign in</a>' : 'New here? <a href="#/signup">Make an account</a>'}</p>`;
   const f = document.getElementById('f');
   f.onsubmit = async (e) => {
     e.preventDefault();
     const d = Object.fromEntries(new FormData(f));
-    try { me = await api(kind, d); drawAcct(); location.hash = '#/proposals'; }
-    catch (err) { document.getElementById('e').textContent = err.message; }
+    try { me = await api(kind, d); drawAcct(); location.hash = sessionStorage.getItem('mosaic.back') || '#/'; }
+    catch (err) { showError(document.getElementById('e'), err.message); }
   };
 }
 
@@ -124,6 +189,7 @@ const guideSeen = () => localStorage.getItem('mosaic.guide') === '1';
 async function home() {
   const [all, commits, props] = await Promise.all([specs(true), get('log?limit=6'), get('proposals?state=open')]);
   main.innerHTML = `
+    <p class="lede">Mosaic is an open set of facts, kept in tables. Anyone can propose a change, nothing changes until it is merged, and nothing is ever erased. ${guideSeen() ? '<a href="#/guide">How it works</a>' : ''}</p>
     ${guideSeen() ? '' : '<div class="box guide-banner"><b>New here?</b> The <a href="#/guide">guide</a> shows everything in about two minutes, using the example data. <button class="linkbtn" id="hideGuide">Hide</button></div>'}
     <h1>Tables</h1>
     <p class="muted">Each table holds one kind of thing. Every column says what it means. Nothing changes here except through an edit proposal.</p>
@@ -141,14 +207,32 @@ async function home() {
 function commitTable(commits) {
   if (!commits.length) return '<p class="muted">Nothing yet.</p>';
   return `<table><thead><tr><th class="n">#</th><th>Why</th><th>Who</th><th class="hide-narrow">When</th></tr></thead><tbody>
-    ${commits.map((c) => `<tr><td class="n mono">${c.seq}</td><td>${esc(c.why.split('\n')[0])}${c.kind === 'schema' ? ' <span class="kind">tables</span>' : ''}</td><td>${esc(c.by.name)}</td>
+    ${commits.map((c) => `<tr class="click" data-href="#/commit/${c.seq}"><td class="n mono"><a href="#/commit/${c.seq}">${c.seq}</a></td><td><a class="quiet" href="#/commit/${c.seq}">${esc(c.why.split('\n')[0])}</a>${c.kind === 'schema' ? ' <span class="kind">tables</span>' : ''}</td>
+      <td>${(c.authors ?? [c.by]).map((a) => esc(a.name)).join(', ')}</td>
       <td class="hide-narrow muted">${when(c.at)}</td></tr>`).join('')}
     </tbody></table>`;
 }
 
+async function commitPage(seq) {
+  const c = await get(`commit/${seq}`);
+  const ops = { put: 'changed', delete: 'deleted', restore: 'restored' };
+  const byTable = {};
+  for (const r of c.records) (byTable[r.table] ??= []).push(r);
+  const [title, ...rest] = c.message.split('\n');
+  main.innerHTML = `<div class="crumbs"><a href="#/log">Log</a></div>
+    <h1>${esc(title)} <span class="muted">commit #${c.seq}</span></h1>
+    <div class="muted small">${when(c.at)}${c.merged_by ? ` · merged by ${esc(c.merged_by.name)}` : ''}${c.proposal ? ` · from <a href="#/p/${c.proposal.num}?rev=${c.proposal.rev}">proposal #${c.proposal.num}</a>, revision ${c.proposal.rev}` : ''}</div>
+    ${rest.join('\n').trim() ? `<div class="box msg">${linkify(rest.join('\n').trim())}</div>` : ''}
+    <h2>Written by</h2><p>${c.authors.map((a) => esc(a.name)).join(', ')}</p>
+    ${c.records.length ? `<h2>${plural(c.records.length, 'row')} it changed</h2>
+      ${Object.entries(byTable).map(([t, rs]) => `<h3 class="small muted">${esc(t)}</h3><ul class="plain">${rs.map((r) => `<li><a href="#/r/${r.id}?v=${r.version}">${esc(r.title)}</a> <span class="muted small">version ${r.version}${r.op !== 'put' ? `, ${ops[r.op] ?? esc(r.op)}` : r.version === 1 ? ', new' : ''}</span></li>`).join('')}</ul>`).join('')}` : ''}
+    ${c.tables.length ? `<h2>${plural(c.tables.length, 'table')} it changed</h2><ul class="plain">${c.tables.map((t) => `<li><a href="#/t/${encodeURIComponent(t.name)}">${esc(t.name)}</a> <span class="muted small">version ${t.version}${t.version === 1 ? ', new' : ''}</span></li>`).join('')}</ul>` : ''}
+    <details><summary>Fingerprint</summary><div class="mono small">${esc(c.hash)}</div>${c.parent ? `<div class="mono small muted">after ${esc(c.parent)}</div>` : ''}</details>`;
+}
+
 async function logPage() {
   const commits = await get('log?limit=200');
-  main.innerHTML = `<h1>Log</h1><p class="muted">Every commit, newest first. Each is the merge of one edit proposal, and records the fingerprint of the commit before it, so the history can't be quietly changed.</p>
+  main.innerHTML = `<h1>Log</h1><p class="muted">Every commit, newest first. Each is the merge of one edit proposal, and records the fingerprint of the commit before it, so the history can't be quietly changed. Open one to see every row it changed.</p>
     ${commitTable(commits)}
     <details><summary>Fingerprints</summary><ul class="plain mono small">${commits.map((c) => `<li>#${c.seq} ${esc(c.hash)}</li>`).join('')}</ul></details>`;
 }
@@ -177,7 +261,8 @@ async function tablePage(name, q) {
     </tbody></table>`;
   const box = document.getElementById('q');
   let timer;
-  box.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(() => { location.hash = `#/t/${encodeURIComponent(name)}${box.value ? `?q=${encodeURIComponent(box.value)}` : ''}`; }, 250); });
+  // Searching replaces this page's place in history, so Back leaves the table instead of stepping through each pause.
+  box.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(() => { history.replaceState(history.state, '', `#/t/${encodeURIComponent(name)}${box.value ? `?q=${encodeURIComponent(box.value)}` : ''}`); route(); }, 250); });
   if (q) { box.focus(); box.setSelectionRange(box.value.length, box.value.length); }
 }
 
@@ -217,13 +302,16 @@ async function rowAuthors(id, spec, hist, perVersion, upto) {
     }
     return h.by.person;
   };
-  const seg = {}, val = {}, people = {};
+  const seg = {}, val = {}, people = {}, byVersion = {};
   const person = (w) => (people[w] ??= { person: w, name: names[w] ?? w, chars: 0, values: 0, versions: [] });
   for (const h of [...hist].reverse()) {
-    if (h.version > upto) break;
     const dd = perVersion[hist.indexOf(h)];
     if (!dd) continue;
     const values = Object.fromEntries(dd.changes.map((c) => [c.column, c.to]));
+    // Who wrote this version's values: credited per version on the versions list, whatever version is shown.
+    const wrote = byVersion[h.version] = [];
+    for (const c of dd.changes) { const w = colAuthor(h, c.column, values); if (!wrote.some((x) => x.person === w)) wrote.push({ person: w, name: names[w] ?? w }); }
+    if (h.version > upto) continue;
     for (const c of dd.changes) {
       const f = spec.fields.find((x) => x.name === c.column);
       if (!f) continue;
@@ -254,7 +342,7 @@ async function rowAuthors(id, spec, hist, perVersion, upto) {
   for (const segs of Object.values(seg)) for (const [t, w] of segs) person(w).chars += mosaicDiff.count(t);
   for (const w of Object.values(val)) person(w).values += 1;
   const list = Object.values(people).filter((x) => x.chars || x.values).sort((a, b) => b.chars - a.chars || b.values - a.values);
-  return { seg, val, list };
+  return { seg, val, list, byVersion };
 }
 
 // The row's columns; with an author chosen, what they wrote is highlighted.
@@ -294,7 +382,7 @@ async function rowPage(id, v) {
       <ul class="plain">${pending.map((x) => `<li><a href="#/p/${x.num}">#${x.num} ${esc(x.title)}</a> ${checksBadge(x.checks)} <span class="muted small">${esc(x.by.name)}</span></li>`).join('')}</ul></div>` : ''}
     <dl class="fields" id="fields">${fieldsHtml(spec, r.fields, changed, t, null, blame)}</dl>
     <h2>Every version</h2>
-    ${hist.map((h, i) => { const dd = perVersion[i]; const by = (h.authors ?? [h.by]).map((a) => esc(a.name)).join(', '); return `<div class="ver${h.version === r.version ? ' here' : ''}">
+    ${hist.map((h, i) => { const dd = perVersion[i]; const by = (blame.byVersion[h.version]?.length ? blame.byVersion[h.version] : [h.by]).map((a) => esc(a.name)).join(', '); return `<div class="ver${h.version === r.version ? ' here' : ''}">
       <div class="vhead"><a href="#/r/${id}${h.version === r.latest ? '' : `?v=${h.version}`}"><b>Version ${h.version}</b></a>${h.version === r.latest ? ' <span class="kind">now</span>' : ''}${h.version === 1 ? ' <span class="muted small">created</span>' : ''} <span class="muted small">${when(h.at)} · ${by}</span></div>
       <div class="vwhy">${h.proposal ? `<a href="#/p/${h.proposal}">#${h.proposal}</a> ` : ''}${esc(h.why.split('\n')[0])}</div>
       ${h.op === 'delete' ? '<div class="vwhy deleted">Deleted</div>' : dd && dd.changes.length ? `<table><tbody>${[...dd.changes].sort((a, b) => spec.fields.findIndex((f) => f.name === a.column) - spec.fields.findIndex((f) => f.name === b.column)).map((c) => { const f = spec.fields.find((x) => x.name === c.column) ?? { datatype: 'text' }; return `<tr><td class="col">${esc(c.column)}</td><td>${changeHtml(f, c.from, c.to, t)}</td></tr>`; }).join('')}</tbody></table>` : ''}
@@ -317,7 +405,8 @@ async function rowPage(id, v) {
     document.getElementById('theirs').innerHTML = a ? `<div class="box"><h3>What ${esc(a.name)} wrote</h3>
       <p class="muted small">Highlighted above. Their changes to this row:</p>
       <ul class="plain">${a.versions.map((x) => `<li><a href="#/r/${id}?v=${x.version}">Version ${x.version}</a>${x.proposal ? ` · <a href="#/p/${x.proposal}">#${x.proposal}</a>` : ''} · ${esc(x.column)} ${x.text ? counts(x) : ''}</li>`).join('')}</ul></div>` : '';
-    if (a) document.getElementById('fields').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    const fl = document.getElementById('fields');
+    if (a && fl.getBoundingClientRect().top < headerHeight()) scrollUnderHeader(fl);
   });
 }
 
@@ -341,7 +430,7 @@ async function proposalsPage(state, person) {
   const tab = (s, label) => `<a href="#/proposals${s ? `?state=${s}` : ''}${person ? `${s ? '&' : '?'}person=${person}` : ''}" class="${(state || '') === s ? 'on' : ''}">${label}</a>`;
   main.innerHTML = `<h1>${person ? (person === me.current?.id ? 'My proposals' : 'Proposals by one person') : 'Edit proposals'}</h1>
     <p class="muted">Every change starts here, and stays here whatever happens to it. <a href="#/guide">How proposals work</a></p>
-    <div class="tabs">${tab('open', 'Open')}${tab('merged', 'Merged')}${tab('accepted', 'Accepted')}${tab('rejected', 'Rejected')}${tab('withdrawn', 'Withdrawn')}${tab('', 'All')}</div>
+    <div class="tabs">${tab('', 'All')}${Object.entries(STATES).map(([k, v]) => tab(k, v)).join('')}</div>
     ${me.current ? '<div class="actions"><a class="btn" href="#/propose">Propose table changes</a><span class="muted small">To change a row, open it and choose Propose an edit.</span></div>' : needSignIn()}
     ${proposalTable(list)}`;
 }
@@ -355,20 +444,30 @@ function treeHtml(family, here) {
 }
 
 const KIND_WORDS = { text: 'text', integer: 'whole number', number: 'number', boolean: 'yes or no', date: 'date', datetime: 'date and time', url: 'web address', enum: 'picklist', list: 'list of text', link: 'link', links: 'links' };
-const kindWords = (f, all) => `${KIND_WORDS[f.datatype] ?? f.datatype}${f.to ? ` to ${esc(all.find((t) => t.id === f.to)?.name ?? f.to)}` : ''}`;
+const kindWords = (f, all) => `${KIND_WORDS[f.datatype] ?? f.datatype}${f.to ? ` to ${esc(all.find((t) => t.id === f.to || t.name === f.to)?.name ?? f.to)}` : ''}`;
+// A column's limits in words: "between 1000 and 2100", "at most 280 characters".
+function limitWords(f) {
+  const out = [];
+  if (f.min !== undefined && f.max !== undefined) out.push(`between ${f.min} and ${f.max}`);
+  else if (f.min !== undefined) out.push(`${f.min} or more`);
+  else if (f.max !== undefined) out.push(`${f.max} or less`);
+  if (f.max_length !== undefined) out.push(`at most ${Number(f.max_length).toLocaleString()} ${f.datatype === 'text' ? 'characters' : 'items'}`);
+  return out.join(', ');
+}
 // A table change, in words: a new table and its columns, a new column, or what a rename or new description changes.
 function schemaChange(op, all) {
   const cols = (fields) => `<table><thead><tr><th>Column</th><th>Kind</th><th>What it means</th></tr></thead><tbody>${fields.map((f) => `<tr><td>${esc(f.name ?? '')}${f.required ? ' <span class="muted small">required</span>' : ''}</td>
-    <td><span class="kind">${kindWords(f, all)}</span></td><td class="muted">${esc(f.description ?? '')}${f.options ? `<div class="small">${f.options.map(esc).join(' · ')}</div>` : ''}</td></tr>`).join('')}</tbody></table>`;
+    <td><span class="kind">${kindWords(f, all)}</span>${limitWords(f) ? `<div class="small muted">${esc(limitWords(f))}</div>` : ''}</td><td class="muted">${esc(f.description ?? '')}${f.options ? `<div class="small">${f.options.map(esc).join(' · ')}</div>` : ''}</td></tr>`).join('')}</tbody></table>`;
   if (op.op === 'type_add') return `<div class="pad">${esc(op.description ?? '')}</div>${cols(op.fields ?? [])}`;
   if (op.op === 'field_add') return cols([op]);
   const t = specOf(all, op.type);
   const was = op.op === 'field_edit' ? t?.fields.find((f) => f.name === op.field || (f.aliases || []).includes(op.field)) : t;
+  const word = (k, v) => v === undefined || v === null || v === '' ? '—' : k === 'datatype' ? KIND_WORDS[v] ?? v : k === 'to' ? all.find((x) => x.id === v || x.name === v)?.name ?? v
+    : k === 'required' ? (v ? 'Yes' : 'No') : Array.isArray(v) ? v.join(', ') : String(v);
+  const LABELS = { name: 'name', description: 'what it means', datatype: 'kind', required: 'every row must have it', options: 'choices', to: 'points at', min: 'smallest', max: 'largest', max_length: 'longest' };
   const rows = [];
-  if (op.name !== undefined) rows.push(['name', was?.name ?? op.field ?? op.type, op.name]);
-  if (op.description !== undefined) rows.push(['what it means', was?.description ?? '', op.description]);
-  for (const k of ['datatype', 'required', 'options', 'to']) if (op[k] !== undefined) rows.push([k, was?.[k] ?? '', op[k]]);
-  return `<table><tbody>${rows.map(([k, a, b]) => `<tr><td class="col">${esc(k)}</td><td><div class="from">${esc(typeof a === 'string' ? a : JSON.stringify(a))}</div><div class="to">${esc(typeof b === 'string' ? b : JSON.stringify(b))}</div></td></tr>`).join('')}</tbody></table>`;
+  for (const k of Object.keys(LABELS)) if (op[k] !== undefined) rows.push([LABELS[k], word(k, k === 'name' ? was?.name ?? op.field ?? op.type : was?.[k]), word(k, op[k])]);
+  return `<table><tbody>${rows.map(([k, a, b]) => `<tr><td class="col">${esc(k)}</td><td><div class="from">${esc(a)}</div><div class="to">${esc(b)}</div></td></tr>`).join('')}</tbody></table>`;
 }
 
 function changeHead(c, label) {
@@ -376,12 +475,12 @@ function changeHead(c, label) {
   if (c.op === 'put') return `<b>Edit</b> <a href="#/r/${c.record}">${esc(c.title)}</a> <span class="kind">${esc(c.table)}</span> <span class="muted small">from version ${c.base ?? '?'}</span>`;
   if (c.op === 'delete') return `<b>Delete</b> <a href="#/r/${c.record}">${esc(c.title ?? c.record)}</a> <span class="kind">${esc(c.table ?? '')}</span>`;
   if (c.op === 'restore') return `<b>Restore</b> <a href="#/r/${c.record}">${esc(c.title ?? c.record)}</a> to version ${c.version}`;
-  const what = { type_add: 'New table', field_add: 'New column in', type_edit: 'Change table', field_edit: `Change column ${esc(c.raw?.field ?? '')} in` }[c.op] ?? c.op;
+  const what = { type_add: 'New table', field_add: 'New column in', type_edit: 'Change table', field_edit: `Change column ${esc(c.raw?.field ?? '')} in` }[c.op] ?? 'Change';
   return `<b>${what}</b> <span class="kind">${esc(c.table ?? '')}</span>`;
 }
 
-async function proposalPage(num) {
-  const [p, all] = await Promise.all([get(`proposal/${num}`), specs(true)]);
+async function proposalPage(num, viewRev) {
+  const [p, all] = await Promise.all([get(`proposal/${num}${viewRev ? `?rev=${viewRev}` : ''}`), specs(true)]);
   const names = {};
   for (const x of [...p.revisions.map((r) => r.by), p.by, ...p.family.map((f) => f.by)]) names[x.person] = x.name;
   const byOrder = (table, fields) => { const sp = specOf(all, table); const at = (n) => { const i = sp ? sp.fields.findIndex((f) => f.name === n || (f.aliases || []).includes(n)) : -1; return i < 0 ? 999 : i; }; return [...fields].sort((a, b) => at(a.column) - at(b.column)); };
@@ -395,81 +494,139 @@ async function proposalPage(num) {
   // A name shows on a value only when someone other than the change's author wrote it.
   const headBy = (c) => p.credit[String(c.index)] ?? p.by.person;
   const valueBy = (c, col) => { const w = p.credit[`${c.index}.${col}`]; return w && w !== headBy(c) ? `<div class="credit">by ${esc(names[w] ?? w)}</div>` : ''; };
+  const old = p.viewing_rev !== p.latest_rev;
   const mine = me.current && me.current.id === p.by.person;
   const admin = me.current?.admin;
   const parent = p.family.find((x) => x.num === p.parent);
+  const parentsAuthor = me.current && parent && me.current.id === parent.by.person;
   const isOpen = p.state === 'open';
+  const live = isOpen && !old;
+  const canMerge = live && admin && p.parent === null;
+  const canAccept = live && p.parent !== null && parent?.state === 'open' && !p.stale && (admin || parentsAuthor);
+  const canDecline = live && p.parent !== null && parent?.state === 'open' && (admin || parentsAuthor);
+  const canUpdate = live && mine && p.parent !== null && p.stale && parent?.state === 'open';
+  const canEdit = live && mine && !canUpdate;
   const commentsFor = (i, col) => p.comments.filter((c) => c.change === i && c.column === col);
-  const commentHtml = (c) => `<div class="comment"><div class="who">${esc(c.by.name)} · ${when(c.at)}${c.rev !== p.rev ? ` · on revision ${c.rev}` : ''}</div><div class="msg">${linkify(c.body)}</div></div>`;
-  const canMerge = admin && isOpen && p.parent === null;
-  const canAccept = isOpen && p.parent !== null && parent?.state === 'open' && !p.stale && me.current && (admin || me.current.id === parent?.by.person);
+  const commentHtml = (c) => `<div class="comment"><div class="who">${esc(c.by.name)} · ${when(c.at)}${c.rev !== p.latest_rev ? ` · on revision ${c.rev}` : ''}</div><div class="msg">${linkify(c.body)}</div></div>`;
+  // Every problem, in plain words with rows linked; the ones about one change also show on that change.
+  const checks = p.checks && (!old || p.checks.rev === p.viewing_rev) ? p.checks : null;
+  const problems = checks ? await Promise.all(checks.problems.map(async (x) => ({ ...x, html: await richText(Number.isInteger(x.change) ? x.message.replace(/^change \d+:\s*/, '') : x.message) }))) : [];
+  const changeLabel = (i) => `<button type="button" class="linkbtn" data-goto="change-${i}">Change ${i + 1}</button>`;
+  const outcomeHead = (o) => ({
+    merged: `Merged into Mosaic by ${esc(o.by.name)} as <a href="#/commit/${o.commit}">commit #${o.commit}</a>`,
+    accepted: `Accepted into #${p.parent} as its revision ${o.into_rev}, by ${esc(o.by.name)}`,
+    rejected: `Rejected by ${esc(o.by.name)}`,
+    withdrawn: `Withdrawn by ${esc(o.by.name)}`,
+    declined: `Declined by ${esc(o.by.name)}`,
+    closed: 'Closed',
+  }[o.kind] ?? esc(o.kind));
+  const outcomeClass = (k) => ({ merged: 'good', accepted: 'good', rejected: 'badbox', declined: 'badbox' }[k] ?? '');
+  const title = old ? (p.message.split('\n').find((l) => l.trim()) ?? p.title) : p.title;
   main.innerHTML = `
     <div class="crumbs"><a href="#/proposals">Proposals</a>${p.parent ? ` / <a href="#/p/${p.parent}">#${p.parent}</a>` : ''}</div>
-    <h1>${esc(p.title)} <span class="muted">#${p.num}</span></h1>
-    <div>${stateBadge(p.state)} ${isOpen ? checksBadge(p.checks && { ok: p.checks.ok, problems: p.checks.problems.length }) : ''}
-      <span class="muted small">${esc(p.by.name)} proposed this ${when(p.revisions[0].at)}${p.rev > 1 ? ` · revision ${p.rev}` : ''}</span></div>
-    ${p.parent ? `<div class="note">A suggested revision of <a href="#/p/${p.parent}">#${p.parent}</a>, built on its revision ${p.parent_rev}.
-      ${p.parent_state && p.parent_state !== 'open' ? ` #${p.parent} is ${esc(p.parent_state)}, so this can't go into it.` : p.stale ? ` #${p.parent} has a newer revision since; this needs a revision on top of it before it can be accepted.` : ` If accepted, it becomes #${p.parent}'s next revision.`}</div>` : ''}
-    ${p.outcome ? `<div class="box ${p.outcome.kind === 'rejected' ? 'badbox' : 'good'}"><h3>${{ merged: `Merged into the canon by ${esc(p.outcome.by.name)} as commit #${p.outcome.commit}`, accepted: `Accepted into #${p.parent} as its revision ${p.outcome.into_rev}, by ${esc(p.outcome.by.name)}`, rejected: `Rejected by ${esc(p.outcome.by.name)}`, withdrawn: `Withdrawn by ${esc(p.outcome.by.name)}` }[p.outcome.kind]}</h3>
+    <h1>${esc(title)} <span class="muted">#${p.num}</span></h1>
+    <div>${stateBadge(p.state)} ${live ? checksBadge(p.checks && { ok: p.checks.ok, problems: p.checks.problems.length }) : ''}
+      <span class="muted small">${esc(p.by.name)} proposed this ${when(p.revisions[0].at)}${p.latest_rev > 1 ? ` · revision ${p.viewing_rev} of ${p.latest_rev}` : ''}</span></div>
+    ${old ? `<div class="note">You’re reading revision ${p.viewing_rev}, an older one. <a href="#/p/${p.num}">See the newest, revision ${p.latest_rev}</a>.</div>` : ''}
+    ${p.parent ? `<div class="note">A suggested revision of <a href="#/p/${p.parent}">#${p.parent}</a>${parent ? ` (${esc(parent.title)})` : ''}, built on its revision ${p.parent_rev}.
+      ${isOpen && p.stale ? ` #${p.parent} has a newer revision since. ${canUpdate ? 'Bring this up to date to build on it.' : `${esc(p.by.name)} can bring it up to date; until then it can’t be accepted.`}` : isOpen ? ` If accepted, it becomes #${p.parent}’s next revision.` : ''}</div>` : ''}
+    ${p.outcome ? `<div class="box ${outcomeClass(p.outcome.kind)}"><h3>${outcomeHead(p.outcome)}</h3>
       ${p.outcome.reason ? `<div class="msg">${linkify(p.outcome.reason)}</div>` : ''}<div class="muted small">${when(p.outcome.at)}</div></div>` : ''}
     <div class="actions">
-      ${canMerge ? `<button class="btn primary" id="merge" ${p.checks?.ok ? '' : 'disabled'}>Merge into the canon</button>${p.checks?.ok ? '' : '<span class="muted small">Can’t merge while checks fail.</span>'}` : ''}
+      ${canMerge ? `<button class="btn primary" id="merge" ${p.checks?.ok ? '' : 'disabled'}>Merge into Mosaic</button>${p.checks?.ok ? '' : '<span class="muted small">Can’t merge while checks fail.</span>'}` : ''}
       ${canAccept ? `<button class="btn primary" id="accept">Accept into #${p.parent}</button>` : ''}
-      ${isOpen && me.current ? `<a class="btn" href="#/p/${p.num}/suggest" title="Change anything in it. Your version stacks on this one until it is accepted.">Suggest a revision</a>` : ''}
-      ${isOpen && admin ? `<button class="btn danger" id="reject">Reject…</button>` : ''}
-      ${isOpen && mine ? `<button class="btn" id="withdraw">Withdraw</button>` : ''}
-      <span class="err" id="e"></span>
+      ${canUpdate ? `<a class="btn primary" href="#/p/${p.num}/update">Bring it up to date</a>` : ''}
+      ${canEdit ? `<a class="btn" href="#/p/${p.num}/edit">Edit</a>` : ''}
+      ${live && me.current ? `<a class="btn" href="#/p/${p.num}/suggest" title="Change anything in it. Your version stacks on this one until it is accepted.">Suggest a revision</a>` : ''}
+      ${canDecline ? `<button class="btn danger" id="decline">Decline…</button>` : ''}
+      ${live && admin ? `<button class="btn danger" id="reject">Reject…</button>` : ''}
+      ${live && mine ? `<button class="btn" id="withdraw">Withdraw</button>` : ''}
     </div>
     <div id="panel"></div>
+    <div class="err" id="e" hidden></div>
     ${!me.current && isOpen ? needSignIn() : ''}
     ${p.family.length > 1 ? `<h2>Stack</h2><div class="box">${treeHtml(p.family, p.num)}</div>` : ''}
     <h2>Message</h2><div class="box msg">${linkify(p.message)}</div>
-    ${p.checks ? `<div class="box ${p.checks.ok ? 'good' : 'badbox'}"><h3>${p.checks.ok ? 'Checks pass' : 'Checks fail'}</h3>
-      ${p.checks.problems.map((x) => `<div class="err">${esc(x.message)}</div>`).join('')}
-      <div class="muted small">Run on revision ${p.checks.rev} against the canon at commit #${p.checks.canon_seq}${p.checks.current ? ', as it stands now' : ''}. ${p.checks.ok ? '' : isOpen ? 'It can’t merge until they pass. A revision can fix it.' : ''}</div></div>` : ''}
+    ${checks ? `<div class="box ${checks.ok ? 'good' : 'badbox'}"><h3>${checks.ok ? 'Checks pass' : `Checks fail: ${plural(problems.length, 'problem')}`}</h3>
+      ${problems.length ? `<ul class="problems">${problems.map((x) => `<li>${Number.isInteger(x.change) ? `${changeLabel(x.change)}: ` : ''}${x.html}</li>`).join('')}</ul>` : ''}
+      <div class="muted small">Run on revision ${checks.rev} against Mosaic ${checks.current ? 'as it stands now' : `as it stood at commit #${checks.canon_seq}`}. ${checks.ok ? '' : live ? `It can’t merge until they pass. ${mine ? 'Edit it to fix them, or anyone can suggest a revision.' : 'A suggested revision can fix it.'}` : ''}</div></div>` : ''}
     <h2>${plural(p.changes.length, 'change')}</h2>
-    ${p.changes.map((c) => `<div class="change"><div class="head">${changeHead(c, c.new ? (p.raw[c.index] ? newLabel(p.raw[c.index]) : '') : '')}<span class="credit">by ${esc(names[headBy(c)] ?? p.by.name)}</span></div>
+    ${p.changes.map((c) => `<div class="change" id="change-${c.index}"><div class="head"><span class="muted small">${c.index + 1}.</span> ${changeHead(c, c.new ? (p.raw[c.index] ? newLabel(p.raw[c.index]) : '') : '')}<span class="credit">by ${esc(names[headBy(c)] ?? p.by.name)}</span></div>
+      ${problems.filter((x) => x.change === c.index).map((x) => `<div class="pad err">${x.html}</div>`).join('')}
       ${(c.fields ?? []).length ? `<table><tbody>${byOrder(c.table, c.fields).map((fv) => { const f = fieldOf(c.table, fv.column); const cs = commentsFor(c.index, fv.column); return `<tr><td class="col">${esc(fv.column)}</td>
         <td>${c.new ? `<div class="to">${show(f, fv.after, t)}</div>` : changeHtml(f, fv.before, fv.after, t)}
           ${valueBy(c, fv.column)}
           ${cs.map(commentHtml).join('')}
-          ${me.current ? `<details><summary>Comment on this</summary><form class="inline-form" data-change="${c.index}" data-col="${esc(fv.column)}"><textarea name="body" required></textarea><div><button class="btn">Comment</button></div></form></details>` : ''}</td></tr>`; }).join('')}</tbody></table>` : ''}
+          ${me.current && !old ? `<details><summary>Comment on this</summary><form class="inline-form" data-change="${c.index}" data-col="${esc(fv.column)}"><textarea name="body"></textarea><div><button class="btn">Comment</button></div><div class="err" hidden></div></form></details>` : ''}</td></tr>`; }).join('')}</tbody></table>` : ''}
       ${c.raw && !c.fields ? schemaChange(c.raw, all) : ''}
     </div>`).join('')}
     <h2>Conversation</h2>
     ${p.comments.filter((c) => c.change === null).map(commentHtml).join('') || '<p class="muted">No comments yet.</p>'}
-    ${me.current ? `<form class="inline-form" data-change="" data-col=""><textarea name="body" placeholder="Comment on the whole proposal" required></textarea><div><button class="btn">Comment as ${esc(me.current.name)}</button></div></form>` : ''}
+    ${me.current ? `<form class="inline-form" data-change="" data-col=""><textarea name="body" placeholder="Comment on the whole proposal"></textarea><div><button class="btn">Comment as ${esc(me.current.name)}</button></div><div class="err" hidden></div></form>` : ''}
     <h2>Revisions</h2>
-    <table><thead><tr><th class="n">Rev</th><th>By</th><th class="hide-narrow">From</th><th>When</th></tr></thead><tbody>
-    ${p.revisions.map((r) => `<tr><td class="n mono">${r.rev}</td><td>${esc(r.by.name)}</td><td class="hide-narrow">${r.from ? `<a href="#/p/${r.from}">suggestion #${r.from}</a>` : 'opened'}</td><td class="muted">${when(r.at)}</td></tr>`).join('')}
+    <p class="muted small">Open any revision to read it as it was.</p>
+    <table><thead><tr><th class="n">Rev</th><th>By</th><th class="hide-narrow">How</th><th>When</th></tr></thead><tbody>
+    ${p.revisions.map((r) => `<tr class="click${r.rev === p.viewing_rev ? ' here' : ''}" data-href="#/p/${p.num}${r.rev === p.latest_rev ? '' : `?rev=${r.rev}`}"><td class="n mono"><a href="#/p/${p.num}${r.rev === p.latest_rev ? '' : `?rev=${r.rev}`}">${r.rev}</a></td><td>${esc(r.by.name)}${r.rev === p.viewing_rev ? ' <span class="kind">shown</span>' : ''}</td>
+      <td class="hide-narrow">${r.from ? `accepted <a href="#/p/${r.from}">suggestion #${r.from}</a>` : r.rev === 1 ? 'opened' : 'edited'}${p.parent && r.parent_rev ? ` <span class="muted small">on #${p.parent} revision ${r.parent_rev}</span>` : ''}</td><td class="muted">${when(r.at)}</td></tr>`).join('')}
     </tbody></table>`;
-  const err = (m) => { document.getElementById('e').textContent = m; };
-  const act = async (path, body) => { try { await api(path, body ?? {}); await route(); } catch (x) { err(x.message); } };
-  document.getElementById('merge')?.addEventListener('click', () => act(`proposal/${p.num}/merge`));
-  document.getElementById('accept')?.addEventListener('click', () => act(`proposal/${p.num}/accept`));
-  // Reject and withdraw ask on the page, under the buttons, never in a browser popup.
+  const errEl = document.getElementById('e');
   const panel = document.getElementById('panel');
-  const ask = (html, go) => {
-    panel.innerHTML = html;
-    panel.querySelector('[data-cancel]').onclick = () => { panel.innerHTML = ''; };
-    panel.querySelector('[data-go]').onclick = go;
-    panel.querySelector('textarea')?.focus();
+  const act = async (path, body, form) => {
+    try { await api(path, body ?? {}); if (form) clearDraft(form); await route(); }
+    catch (x) { showError(form?.querySelector('.err') ?? errEl, x.message); }
   };
-  document.getElementById('withdraw')?.addEventListener('click', () => ask(
-    `<div class="box"><h3>Withdraw #${p.num}?</h3><p class="muted small">It closes, and stays visible with everything said on it. You can’t reopen it, but you can open a new one.</p>
-     <div class="actions"><button class="btn" data-go>Withdraw it</button><button class="btn" data-cancel>Keep it open</button></div></div>`,
-    () => act(`proposal/${p.num}/withdraw`)));
-  document.getElementById('reject')?.addEventListener('click', () => ask(
-    `<div class="box badbox"><h3>Reject #${p.num}</h3><p class="muted small">Say why. The reason shows on the proposal for good, so write it for the author and anyone who reads it later.</p>
-     <textarea id="why" rows="3"></textarea>
-     <div class="actions"><button class="btn danger" data-go>Reject #${p.num}</button><button class="btn" data-cancel>Cancel</button></div></div>`,
-    () => { const reason = document.getElementById('why').value.trim(); if (reason.length < 3) return err('Say why it is rejected.'); act(`proposal/${p.num}/reject`, { reason }); }));
+  main.querySelectorAll('[data-goto]').forEach((b) => b.addEventListener('click', () => { const el = document.getElementById(b.dataset.goto); if (el) scrollUnderHeader(el); }));
+  document.getElementById('accept')?.addEventListener('click', () => act(`proposal/${p.num}/accept`));
+  // Merge, reject, decline and withdraw ask on the page, under the buttons, never in a browser popup.
+  const ask = (name, html, go) => {
+    panel.innerHTML = `<form class="box${name === 'reject' || name === 'decline' ? ' badbox' : ''}" id="askf">${html}<div class="err" hidden></div></form>`;
+    const f = panel.querySelector('form');
+    keepDrafts(f, name);
+    f.querySelector('[data-cancel]').onclick = () => { clearDraft(f); panel.innerHTML = ''; };
+    f.onsubmit = (e) => { e.preventDefault(); go(f); };
+    restoreDraft(f);
+    (f.querySelector('textarea') ?? f.querySelector('[data-go]'))?.focus({ preventScroll: true });
+    f.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  };
+  const needReason = (f, what) => {
+    const reason = f.elements.why.value.trim();
+    if (reason.length < 3) { showError(f.querySelector('.err'), `Say why it is ${what}.`); return null; }
+    return reason;
+  };
+  const panels = {
+    merge: () => ask('merge', `<h3>Merge #${p.num} into Mosaic?</h3><p class="muted small">This can’t be undone. Every change in it lands at once, as one commit.</p>
+      <div class="actions"><button class="btn primary" data-go>Merge</button><button type="button" class="btn" data-cancel>Cancel</button></div>`,
+      (f) => act(`proposal/${p.num}/merge`, {}, f)),
+    withdraw: () => ask('withdraw', `<h3>Withdraw #${p.num}?</h3><p class="muted small">It closes, and stays visible with everything said on it. You can’t reopen it, but you can open a new one.</p>
+      <div class="actions"><button class="btn" data-go>Withdraw it</button><button type="button" class="btn" data-cancel>Keep it open</button></div>`,
+      (f) => act(`proposal/${p.num}/withdraw`, {}, f)),
+    reject: () => ask('reject', `<h3>Reject #${p.num}</h3><p class="muted small">Say why. The reason shows on the proposal for good, so write it for the author and anyone who reads it later.</p>
+      <textarea name="why" rows="3"></textarea>
+      <div class="actions"><button class="btn danger" data-go>Reject #${p.num}</button><button type="button" class="btn" data-cancel>Cancel</button></div>`,
+      (f) => { const reason = needReason(f, 'rejected'); if (reason) act(`proposal/${p.num}/reject`, { reason }, f); }),
+    decline: () => ask('decline', `<h3>Decline suggestion #${p.num}</h3><p class="muted small">Say why, so ${esc(p.by.name)} knows. #${p.parent} stays as it is, and the reason stays on this suggestion for good.</p>
+      <textarea name="why" rows="3"></textarea>
+      <div class="actions"><button class="btn danger" data-go>Decline #${p.num}</button><button type="button" class="btn" data-cancel>Cancel</button></div>`,
+      (f) => { const reason = needReason(f, 'declined'); if (reason) act(`proposal/${p.num}/decline`, { reason }, f); }),
+  };
+  for (const k of Object.keys(panels)) document.getElementById(k)?.addEventListener('click', panels[k]);
+  // A reason someone was writing comes back with its panel open.
+  for (const k of ['reject', 'decline']) {
+    if (!document.getElementById(k)) continue;
+    const d = (() => { try { return JSON.parse(sessionStorage.getItem(`mosaic.draft:${location.hash.split('?')[0]}:${k}`) ?? 'null'); } catch { return null; } })();
+    if (d?.why?.trim()) { panels[k](); break; }
+  }
   for (const f of main.querySelectorAll('form.inline-form')) {
+    keepDrafts(f, `comment.${f.dataset.change}.${f.dataset.col}`);
+    if (restoreDraft(f) && f.elements.body.value.trim()) f.closest('details')?.setAttribute('open', '');
     f.onsubmit = async (e) => {
       e.preventDefault();
-      const body = new FormData(f).get('body');
+      const body = f.elements.body.value.trim();
+      if (!body) return showError(f.querySelector('.err'), 'Write a comment first.');
+      if (body.length > 4000) return showError(f.querySelector('.err'), `A comment is at most 4,000 characters; this is ${body.length.toLocaleString()}.`);
       const change = f.dataset.change === '' ? undefined : Number(f.dataset.change);
-      try { await api(`proposal/${p.num}/comment`, { body, change, column: f.dataset.col || undefined }); await route(); } catch (x) { err(x.message); }
+      try { await api(`proposal/${p.num}/comment`, { body, change, column: f.dataset.col || undefined }); clearDraft(f); await route(); }
+      catch (x) { showError(f.querySelector('.err'), x.message); }
     };
   }
 }
@@ -488,12 +645,13 @@ async function linkOptions(all, f, newRows) {
 
 function inputFor(f, v, opts, name) {
   const val = v == null ? '' : v;
+  const range = `${f.min !== undefined ? ` min="${esc(f.min)}"` : ''}${f.max !== undefined ? ` max="${esc(f.max)}"` : ''}`;
   switch (f.datatype) {
     case 'text': return `<textarea name="${name}" rows="${String(val).length > 120 ? 4 : 2}">${esc(val)}</textarea>`;
     case 'enum': return `<select name="${name}"><option value="">—</option>${f.options.map((o) => `<option ${o === val ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select>`;
-    case 'integer': return `<input type="number" step="1" name="${name}" value="${esc(val)}">`;
-    case 'number': return `<input type="number" step="any" name="${name}" value="${esc(val)}">`;
-    case 'date': return `<input type="date" name="${name}" value="${esc(val)}">`;
+    case 'integer': return `<input type="number" step="1" name="${name}" value="${esc(val)}"${range}>`;
+    case 'number': return `<input type="number" step="any" name="${name}" value="${esc(val)}"${range}>`;
+    case 'date': return `<input type="date" name="${name}" value="${esc(val)}"${range}>`;
     case 'url': return `<input type="url" name="${name}" value="${esc(val)}">`;
     case 'boolean': return `<select name="${name}"><option value="">—</option><option value="true" ${val === true ? 'selected' : ''}>Yes</option><option value="false" ${val === false ? 'selected' : ''}>No</option></select>`;
     case 'list': return `<textarea name="${name}" rows="3" placeholder="One per line">${esc(Array.isArray(val) ? val.join('\n') : val)}</textarea>`;
@@ -515,90 +673,315 @@ function readInput(form, f, name) {
   }
 }
 const same = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null) || (Array.isArray(a) && !a.length && b == null) || (Array.isArray(b) && !b.length && a == null);
+const empty = (v) => v == null || v === '' || (Array.isArray(v) && !v.length);
 
-// One editable card per change: a put shows every column; a delete can be kept or dropped; anything else stays as is.
+// Why a value does not fit its column, in plain words, or null. The server checks the same; this says it sooner.
+function valueIssue(f, v) {
+  if (empty(v)) return null;
+  if ((f.datatype === 'integer' || f.datatype === 'number') && !Number.isFinite(v)) return 'must be a number';
+  if (f.datatype === 'integer' && !Number.isSafeInteger(v)) return 'must be a whole number';
+  if (['integer', 'number', 'date', 'datetime'].includes(f.datatype)) {
+    if (f.min !== undefined && f.max !== undefined && (v < f.min || v > f.max)) return `must be between ${f.min} and ${f.max}`;
+    if (f.min !== undefined && v < f.min) return `must be ${f.min} or more`;
+    if (f.max !== undefined && v > f.max) return `must be ${f.max} or less`;
+  }
+  if (f.max_length !== undefined) {
+    if (typeof v === 'string' && [...v].length > f.max_length) return `can be at most ${f.max_length.toLocaleString()} characters; this is ${[...v].length.toLocaleString()}`;
+    if (Array.isArray(v) && v.length > f.max_length) return `can have at most ${f.max_length} items; this has ${v.length}`;
+  }
+  return null;
+}
+
+// One column of a table, as form fields. prefix names its inputs; col fills them in.
+const KINDS = [['text', 'Text'], ['integer', 'Whole number'], ['number', 'Number'], ['boolean', 'Yes or no'], ['date', 'Date'], ['datetime', 'Date and time'], ['url', 'Web address'], ['enum', 'Picklist'], ['list', 'List of text'], ['link', 'Link to a row'], ['links', 'Links to rows']];
+function columnForm(prefix, tables, col = {}, all = []) {
+  const to = col.to ? all.find((t) => t.id === col.to)?.name ?? col.to : '';
+  return `<div class="colrow" data-prefix="${prefix}">
+    <div class="two"><label data-part><span class="lab"><b>Column name</b></span><input type="text" name="${prefix}.cn" placeholder="like capital" value="${esc(col.name ?? '')}"><span class="ferr err small" hidden></span></label>
+      <label data-part><span class="lab"><b>Kind</b></span><select name="${prefix}.ck">${KINDS.map(([v, l]) => `<option value="${v}" ${col.datatype === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label></div>
+    <label data-part><span class="lab"><b>What it means</b> · plain words, so anyone can fill it in right</span><input type="text" name="${prefix}.cd" placeholder="like Its capital city" value="${esc(col.description ?? '')}"><span class="ferr err small" hidden></span></label>
+    <label data-part data-for="enum" hidden><span class="lab"><b>Choices</b> · separated by commas</span><input type="text" name="${prefix}.co" placeholder="like country, state, city" value="${esc((col.options ?? []).join(', '))}"><span class="ferr err small" hidden></span></label>
+    <label data-part data-for="link" hidden><span class="lab"><b>Points at rows of</b></span><select name="${prefix}.ct"><option value="">Pick a table</option>${tables.map((t) => `<option ${t === to ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select><span class="ferr err small" hidden></span></label>
+    <div class="two" data-for="range" hidden><label data-part><span class="lab"><b>Smallest</b> · optional</span><input type="text" name="${prefix}.cmin" value="${esc(col.min ?? '')}"><span class="ferr err small" hidden></span></label>
+      <label data-part><span class="lab"><b>Largest</b> · optional</span><input type="text" name="${prefix}.cmax" value="${esc(col.max ?? '')}"><span class="ferr err small" hidden></span></label></div>
+    <label data-part data-for="len" hidden><span class="lab"><b>Longest</b> · optional, in characters for text or items for a list</span><input type="number" min="1" step="1" name="${prefix}.cml" value="${esc(col.max_length ?? '')}"><span class="ferr err small" hidden></span></label>
+    <label class="check" data-part><input type="checkbox" name="${prefix}.cr" ${col.required ? 'checked' : ''}> Every row must have this</label>
+  </div>`;
+}
+// Show only the parts of each column form its kind uses.
+function showColumnParts(root) {
+  for (const row of root.querySelectorAll('.colrow')) {
+    const k = row.querySelector('select[name$=".ck"]').value;
+    row.querySelector('[data-for="enum"]').hidden = k !== 'enum';
+    row.querySelector('[data-for="link"]').hidden = !(k === 'link' || k === 'links');
+    const range = row.querySelector('[data-for="range"]');
+    range.hidden = !['integer', 'number', 'date', 'datetime'].includes(k);
+    for (const i of range.querySelectorAll('input')) i.placeholder = k === 'date' || k === 'datetime' ? 'like 1900-01-01' : 'like 0';
+    row.querySelector('[data-for="len"]').hidden = !['text', 'list', 'links'].includes(k);
+  }
+  for (const box of root.querySelectorAll('.cols')) [...box.querySelectorAll('.colhead b')].forEach((b, j) => { b.textContent = `Column ${j + 1}`; });
+}
+// Read one column form. Problems go in problems as {el, msg}.
+function readColumn(form, prefix, problems, newTable) {
+  const el = (k) => form.elements[`${prefix}.${k}`];
+  const part = (k) => el(k)?.closest('[data-part]');
+  const kind = el('ck').value;
+  const col = { name: el('cn').value.trim(), datatype: kind, description: el('cd').value.trim() };
+  if (!col.name) problems.push({ el: part('cn'), msg: 'Give the column a name.' });
+  if (!col.description) problems.push({ el: part('cd'), msg: 'Say what the column means.' });
+  if (el('cr').checked) col.required = true;
+  if (kind === 'enum') {
+    col.options = el('co').value.split(',').map((x) => x.trim()).filter(Boolean);
+    if (!col.options.length) problems.push({ el: part('co'), msg: 'A picklist needs at least one choice.' });
+    else if (new Set(col.options).size !== col.options.length) problems.push({ el: part('co'), msg: 'Each choice can be there only once.' });
+  }
+  if (kind === 'link' || kind === 'links') {
+    col.to = el('ct').value === '(this new table)' ? newTable : el('ct').value;
+    if (!col.to) problems.push({ el: part('ct'), msg: 'Pick the table it points at.' });
+  }
+  if (['integer', 'number', 'date', 'datetime'].includes(kind)) {
+    const isDate = kind === 'date' || kind === 'datetime';
+    for (const [k, key] of [['cmin', 'min'], ['cmax', 'max']]) {
+      const raw = el(k).value.trim();
+      if (!raw) continue;
+      if (isDate) { if (!/^\d{4}-\d{2}-\d{2}/.test(raw) || Number.isNaN(Date.parse(raw))) problems.push({ el: part(k), msg: 'Write a date like 1900-01-01.' }); else col[key] = raw; }
+      else if (!Number.isFinite(Number(raw))) problems.push({ el: part(k), msg: 'Write a number.' });
+      else col[key] = Number(raw);
+    }
+    if (col.min !== undefined && col.max !== undefined && col.min > col.max) problems.push({ el: part('cmax'), msg: 'The largest is smaller than the smallest.' });
+  }
+  if (['text', 'list', 'links'].includes(kind) && el('cml').value.trim()) {
+    const n = Number(el('cml').value);
+    if (!Number.isSafeInteger(n) || n < 1) problems.push({ el: part('cml'), msg: 'Write a whole number, 1 or more.' }); else col.max_length = n;
+  }
+  return col;
+}
+
+// Mark the parts of a form that need fixing, each with its reason, and bring the first into view.
+async function showProblems(form, problems, summary) {
+  for (const x of form.querySelectorAll('.bad')) x.classList.remove('bad');
+  for (const x of form.querySelectorAll('.ferr')) { x.hidden = true; x.textContent = ''; }
+  if (!problems.length) { await showError(summary, ''); return false; }
+  for (const p of problems) {
+    if (!p.el) continue;
+    p.el.classList.add('bad');
+    const fe = p.el.querySelector(':scope > .ferr') ?? p.el.querySelector('.ferr');
+    if (fe && !fe.textContent) { fe.textContent = p.msg; fe.hidden = false; }
+  }
+  const first = problems.find((p) => p.el)?.el;
+  summary.textContent = problems.length === 1 ? problems[0].msg : `Fix the ${problems.length} marked parts first.`;
+  summary.hidden = false;
+  if (first) scrollUnderHeader(first); else summary.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  return true;
+}
+
+const leaveOut = (i) => `<button type="button" class="btn small-btn" data-toggle-out><span class="when-in">Leave this out</span><span class="when-out">Put it back</span></button>`;
+
+// One editable card per change, with real form fields for every kind of change.
 async function editorCards(all, ops) {
   const newRows = [];
   for (const op of ops) if (op.op === 'put' && op.record === undefined) {
     const sp = specOf(all, op.type);
-    newRows.push({ table: sp?.name ?? op.type, key: op.key, label: sp ? titleOf(sp, Object.fromEntries(Object.entries(op.fields ?? {})), op.key ?? 'new row') : 'new row' });
+    newRows.push({ table: sp?.name ?? op.type, key: op.key, label: sp ? titleOf(sp, Object.fromEntries(Object.entries(op.fields ?? {})), 'a new row') : 'a new row' });
   }
+  const names = all.map((t) => t.name);
   const cards = [];
   for (const [i, op] of ops.entries()) {
+    const n = ops.length > 1 ? `<span class="muted">${i + 1}.</span> ` : '';
     if (op.op === 'put') {
       let spec, base = {}, label;
       if (op.record !== undefined && !String(op.record).startsWith('$')) {
-        const r = await get(`row/${op.record}?version=${op.base}`);
-        spec = specOf(all, r.table); base = r.fields; label = `Edit ${titleOf(spec, r.fields, op.record)} (${r.table}, from version ${op.base})`;
-      } else { spec = specOf(all, op.type); label = `New row in ${spec?.name ?? op.type}${op.key ? ` (key ${op.key})` : ''}`; }
-      if (!spec) { cards.push({ i, op, html: `<div class="edit-card"><h3>Change ${i + 1}</h3><pre class="mono small">${esc(JSON.stringify(op, null, 2))}</pre></div>` }); continue; }
+        const r = await get(`row/${op.record}${op.base ? `?version=${op.base}` : ''}`);
+        spec = specOf(all, r.table); base = r.fields; label = `Edit <a href="#/r/${op.record}">${esc(titleOf(spec, r.fields, op.record))}</a> <span class="kind">${esc(r.table)}</span> <span class="muted small">from version ${r.version}</span>`;
+      } else { spec = specOf(all, op.type); label = `New row in <span class="kind">${esc(spec?.name ?? op.type)}</span>`; }
+      if (!spec) { cards.push({ i, op, html: `<div class="edit-card"><h3>${n}A change to a table that no longer exists</h3><p class="muted small">It stays in as it is.</p></div>` }); continue; }
       const cur = { ...base };
       for (const [k, v] of Object.entries(op.fields ?? {})) { const f = spec.fields.find((x) => x.name === k || (x.aliases || []).includes(k)); if (f) cur[f.name] = v; }
       let inner = '';
       for (const f of spec.fields) {
         const opts = f.datatype === 'link' || f.datatype === 'links' ? await linkOptions(all, f, newRows) : [];
-        inner += `<label data-card="${i}" data-f="${esc(f.name)}"><span class="lab"><b>${esc(f.name)}</b>${f.required ? ' · required' : ''} · ${esc(f.description)}</span>${inputFor(f, cur[f.name], opts, `c${i}.${f.name}`)}</label>`;
+        const lim = limitWords(f);
+        inner += `<label data-part data-card="${i}" data-f="${esc(f.name)}"><span class="lab"><b>${esc(f.name)}</b>${f.required ? ' · required' : ''} · ${esc(f.description)}${lim ? ` <span class="hint">(${esc(lim)})</span>` : ''}</span>${inputFor(f, cur[f.name], opts, `c${i}.${f.name}`)}<span class="ferr err small" hidden></span></label>`;
       }
-      cards.push({ i, op, spec, base, orig: { ...cur }, html: `<div class="edit-card"><h3>${esc(label)}</h3><div class="stack" style="display:grid;gap:10px">${inner}</div></div>` });
-    } else if (op.op === 'delete') {
-      cards.push({ i, op, html: `<div class="edit-card"><h3>Delete ${esc(op.record)}</h3><label><input type="checkbox" name="c${i}.keep" checked> Keep this delete in the proposal</label></div>` });
-    } else cards.push({ i, op, html: `<div class="edit-card"><h3>Change ${i + 1}: ${esc(op.op)}</h3><pre class="mono small" style="white-space:pre-wrap">${esc(JSON.stringify(op, null, 2))}</pre></div>` });
+      cards.push({ i, op, spec, base, isNew: op.record === undefined || String(op.record).startsWith('$'), html: `<div class="edit-card"><h3>${n}${label}</h3><div class="stack" style="display:grid;gap:10px">${inner}</div></div>` });
+    } else if (op.op === 'delete' || op.op === 'restore') {
+      const [r, links] = await Promise.all([get(`row/${op.record}`).catch(() => null), op.op === 'delete' ? get(`links/${op.record}`).catch(() => []) : []]);
+      const spec = r && specOf(all, r.table);
+      const name = r ? titleOf(spec, r.fields, op.record) : 'a row';
+      const lt = await titlesFor(links.map((l) => l.record));
+      const linkNote = links.length ? `<div class="note warn"><b>${plural(links.length, 'row')} ${links.length === 1 ? 'links to' : 'link to'} or ${links.length === 1 ? 'mentions' : 'mention'} ${esc(name)}.</b> This delete can’t merge until ${links.length === 1 ? 'it no longer does' : 'none of them do'}:
+        <ul class="plain">${links.map((l) => `<li>${rowLink(l.record, lt)} <span class="muted small">${esc(l.how === 'mention' ? `mentions it in ${l.field}` : `in ${l.field}`)}</span></li>`).join('')}</ul></div>` : '';
+      const head = op.op === 'delete' ? `Delete <a href="#/r/${op.record}">${esc(name)}</a>${r ? ` <span class="kind">${esc(r.table)}</span>` : ''}`
+        : `Restore <a href="#/r/${op.record}">${esc(name)}</a>${r ? ` <span class="kind">${esc(r.table)}</span>` : ''} to version ${op.version}`;
+      cards.push({ i, op, html: `<div class="edit-card" data-left-out="${i}"><div class="card-head"><h3>${n}${head}</h3>${ops.length > 1 ? leaveOut(i) : ''}</div><p class="when-out muted small">Left out of this proposal.</p>${linkNote}</div>` });
+    } else if (op.op === 'type_add') {
+      const cols = op.fields ?? [];
+      const tables = ['(this new table)', ...names];
+      cards.push({ i, op, tables, html: `<div class="edit-card" data-type-add="${i}"><h3>${n}New table</h3><div class="stack" style="display:grid;gap:10px">
+        <label data-part><span class="lab"><b>Table name</b> · what one row is, plural, like courts</span><input type="text" name="c${i}.tn" value="${esc(op.name ?? '')}"><span class="ferr err small" hidden></span></label>
+        <label data-part><span class="lab"><b>What it holds</b> · one row is one of these</span><input type="text" name="c${i}.td" placeholder="like A court that hears cases" value="${esc(op.description ?? '')}"><span class="ferr err small" hidden></span></label>
+        <div class="cols">${(cols.length ? cols : [{}]).map((c, j) => `<div class="colcard"><div class="colhead"><b>Column ${j + 1}</b></div>${columnForm(`c${i}.k${j}`, tables, c.to === op.name ? { ...c, to: '(this new table)' } : c, all)}</div>`).join('')}</div>
+        <div><button type="button" class="btn" data-addcol="${i}">Add another column</button></div></div></div>` });
+    } else if (op.op === 'field_add') {
+      cards.push({ i, op, html: `<div class="edit-card"><h3>${n}New column</h3><div class="stack" style="display:grid;gap:10px">
+        <label data-part><span class="lab"><b>Add a column to</b></span><select name="c${i}.tt">${names.map((t) => `<option ${specOf(all, op.type)?.name === t ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select></label>
+        ${columnForm(`c${i}.k0`, names, op, all)}</div></div>` });
+    } else if (op.op === 'type_edit' || op.op === 'field_edit') {
+      const t = all.find((x) => x.name === op.type || x.id === op.type || (x.spec.aliases || []).includes(op.type));
+      const f = op.op === 'field_edit' ? t?.spec.fields.find((x) => x.name === op.field || (x.aliases || []).includes(op.field)) : null;
+      if (!t || (op.op === 'field_edit' && !f)) { cards.push({ i, op, html: `<div class="edit-card"><h3>${n}A change to a table or column that no longer exists</h3><p class="muted small">It stays in as it is.</p></div>` }); continue; }
+      const was = f ?? t.spec;
+      cards.push({ i, op, t, f, html: `<div class="edit-card"><h3>${n}${f ? `Change column ${esc(f.name)} in` : 'Change table'} <span class="kind">${esc(t.name)}</span></h3><div class="stack" style="display:grid;gap:10px">
+        <label data-part><span class="lab"><b>Name</b></span><input type="text" name="c${i}.rn" value="${esc(op.name ?? was.name)}"><span class="ferr err small" hidden></span></label>
+        <label data-part><span class="lab"><b>What it means</b></span><input type="text" name="c${i}.rd" value="${esc(op.description ?? was.description)}"><span class="ferr err small" hidden></span></label></div></div>` });
+    } else cards.push({ i, op, html: `<div class="edit-card"><h3>${n}${esc(OP_WORDS[op.op] ?? 'A change')}</h3><p class="muted small">This kind of change can’t be edited here. It stays in as it is.</p></div>` });
   }
   return cards;
 }
 
+// The changes the form now says, and anything that must be fixed first.
 function readCards(form, cards) {
   const out = [];
+  const problems = [];
   for (const c of cards) {
+    const part = (name) => form.elements[name]?.closest('[data-part]') ?? form.querySelector(`[name="${CSS.escape(name)}"]`)?.closest('[data-part]');
     if (c.op.op === 'put' && c.spec) {
       const fields = {};
       for (const f of c.spec.fields) {
-        const v = readInput(form, f, `c${c.i}.${f.name}`);
-        if (c.op.record !== undefined && !String(c.op.record).startsWith('$')) { if (!same(v, c.base[f.name])) fields[f.name] = v; }
-        else if (v !== null && !(Array.isArray(v) && !v.length)) fields[f.name] = v;
+        const name = `c${c.i}.${f.name}`;
+        const v = readInput(form, f, name);
+        const issue = valueIssue(f, v);
+        if (issue) problems.push({ el: part(name), msg: `${f.name} ${issue}.` });
+        if (!c.isNew) { if (!same(v, c.base[f.name])) fields[f.name] = v; if (f.required && empty(v) && !empty(c.base[f.name])) problems.push({ el: part(name), msg: `${f.name} is required; it can’t be left empty.` }); }
+        else { if (!empty(v)) fields[f.name] = v; else if (f.required) problems.push({ el: part(name), msg: `${f.name} is required.` }); }
       }
       const { fields: _old, ...rest } = c.op;
-      out.push({ ...rest, fields });
-    } else if (c.op.op === 'delete') { if (form.elements[`c${c.i}.keep`]?.checked) out.push(c.op); }
-    else out.push(c.op);
+      if (c.isNew || Object.keys(fields).length) out.push({ ...rest, fields });
+    } else if (c.op.op === 'delete' || c.op.op === 'restore') {
+      if (!form.querySelector(`[data-left-out="${c.i}"]`)?.classList.contains('out')) out.push(c.op);
+    } else if (c.op.op === 'type_add') {
+      const name = form.elements[`c${c.i}.tn`].value.trim();
+      const description = form.elements[`c${c.i}.td`].value.trim();
+      if (!name) problems.push({ el: part(`c${c.i}.tn`), msg: 'Give the table a name.' });
+      if (!description) problems.push({ el: part(`c${c.i}.td`), msg: 'Say what one row of it is.' });
+      const fields = [...form.querySelectorAll(`[data-type-add="${c.i}"] .colrow`)].map((r) => readColumn(form, r.dataset.prefix, problems, name));
+      if (!fields.length) problems.push({ el: form.querySelector(`[data-type-add="${c.i}"]`), msg: 'A table needs at least one column.' });
+      out.push({ op: 'type_add', name, description, fields });
+    } else if (c.op.op === 'field_add') {
+      const col = readColumn(form, `c${c.i}.k0`, problems);
+      out.push({ op: 'field_add', type: form.elements[`c${c.i}.tt`].value, ...col });
+    } else if ((c.op.op === 'type_edit' || c.op.op === 'field_edit') && c.t) {
+      const was = c.f ?? c.t.spec;
+      const op = { op: c.op.op, type: c.t.name, ...(c.f ? { field: c.f.name } : {}), base: c.op.base ?? c.t.version };
+      const nm = form.elements[`c${c.i}.rn`].value.trim();
+      const ds = form.elements[`c${c.i}.rd`].value.trim();
+      if (!nm) problems.push({ el: part(`c${c.i}.rn`), msg: 'A name can’t be empty.' });
+      if (!ds) problems.push({ el: part(`c${c.i}.rd`), msg: 'Say what it means.' });
+      if (nm !== was.name) op.name = nm;
+      if (ds !== was.description) op.description = ds;
+      // Anything else the change set (like a column's kind) is kept as it was.
+      for (const k of ['datatype', 'required', 'options', 'to', 'min', 'max', 'max_length']) if (c.op[k] !== undefined) op[k] = c.op[k];
+      if (Object.keys(op).length > (c.f ? 4 : 3)) out.push(op);
+    } else out.push(c.op);
   }
-  return out;
+  return { changes: out, problems };
 }
 
-async function proposeForm({ heading, intro, ops, message, parent, back }) {
-  if (!me.current) { main.innerHTML = `<h1>${esc(heading)}</h1>${needSignIn()}`; return; }
-  const all = await specs(true);
-  const cards = await editorCards(all, ops);
-  main.innerHTML = `<div class="crumbs">${back}</div><h1>${esc(heading)}</h1><p class="muted">${intro}</p>
-    <form class="stack" id="f">
-      ${cards.map((c) => c.html).join('')}
-      <label>Message <span class="hint">What this changes and why, and where it comes from: paste links to your sources. The first line is its title.</span>
-        <textarea name="message" rows="4" required>${esc(message ?? '')}</textarea></label>
-      <details><summary>Edit the changes as JSON instead</summary>
-        <label class="small">Used instead of the form above when you change it.<textarea name="json" rows="10" class="mono">${esc(JSON.stringify(ops, null, 2))}</textarea></label></details>
-      <div><button class="btn primary">${parent ? `Suggest this revision of #${parent}` : 'Open the proposal'}</button> <span class="muted small">as ${esc(me.current.name)}</span> <span class="err" id="e"></span></div>
-    </form>`;
-  const form = document.getElementById('f');
-  const json0 = form.elements.json.value;
+// Wire up a form's column lists: add a column, and show each column's parts for its kind.
+function wireColumns(form, all) {
+  const refresh = () => showColumnParts(form);
+  form.addEventListener('change', (e) => { if (e.target.matches?.('select[name$=".ck"]')) refresh(); });
+  form.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-addcol]');
+    if (!b) return;
+    addColumn(form, b.dataset.addcol, all);
+    saveDraft(form);
+  });
+  refresh();
+}
+function addColumn(form, i, all, j) {
+  const box = form.querySelector(`[data-type-add="${i}"] .cols`);
+  if (j === undefined) j = Math.max(-1, ...[...box.querySelectorAll('.colrow')].map((r) => Number(r.dataset.prefix.split('.k').pop()))) + 1;
+  const tables = ['(this new table)', ...all.map((t) => t.name)];
+  box.insertAdjacentHTML('beforeend', `<div class="colcard"><div class="colhead"><b>Column</b> <button type="button" class="linkbtn" data-dropcol>Remove</button></div>${columnForm(`c${i}.k${j}`, tables, {}, all)}</div>`);
+  showColumnParts(form);
+}
+// A draft may have more columns than the form starts with: add them before filling it in.
+function growForDraft(form, all) {
+  const d = readDraft(form);
+  if (!d) return;
+  for (const box of form.querySelectorAll('[data-type-add]')) {
+    const i = box.dataset.typeAdd;
+    const have = new Set([...box.querySelectorAll('.colrow')].map((r) => r.dataset.prefix));
+    for (const k of Object.keys(d)) { const m = k.match(new RegExp(`^c${i}\\.k(\\d+)\\.cn$`)); if (m && !have.has(`c${i}.k${m[1]}`)) { addColumn(form, i, all, Number(m[1])); have.add(`c${i}.k${m[1]}`); } }
+  }
+}
+
+// Which parts someone changed from what the form started with: marked in blue, and counted by the button.
+function trackChanges(form) {
+  const valueOf = (part) => [...part.querySelectorAll('input, select, textarea')].map((x) => (x.type === 'checkbox' ? x.checked : x.value)).join('\u0000');
+  const start = new Map([...form.querySelectorAll('[data-part]')].map((p) => [p, valueOf(p)]));
   const mark = () => {
-    for (const c of cards) if (c.spec) for (const f of c.spec.fields) {
-      const el = form.querySelector(`label[data-card="${c.i}"][data-f="${CSS.escape(f.name)}"]`);
-      if (el) el.classList.toggle('changed', !same(readInput(form, f, `c${c.i}.${f.name}`), c.orig[f.name]));
+    let n = 0;
+    for (const p of form.querySelectorAll('[data-part]')) {
+      const ch = start.has(p) ? start.get(p) !== valueOf(p) : !!valueOf(p).replace(/\u0000|false/g, '');
+      p.classList.toggle('changed', ch);
+      if (ch) n++;
     }
+    for (const x of form.querySelectorAll('[data-left-out]')) if (x.classList.contains('out')) n++;
+    const c = form.querySelector('#changedCount');
+    if (c) c.textContent = n ? `You changed ${plural(n, 'part')}, marked in blue.` : 'Nothing changed yet.';
   };
   form.addEventListener('input', mark);
   form.addEventListener('change', mark);
+  return mark;
+}
+
+// The one form for proposing, suggesting and editing: a card per change, a message, then one POST once it all holds.
+async function proposeForm({ heading, intro, ops, message, parent, revise, back, note, placeholder, button }) {
+  if (!me.current) { main.innerHTML = `<h1>${esc(heading)}</h1>${needSignIn()}`; return; }
+  const all = await specs(true);
+  const cards = await editorCards(all, ops);
+  const showCount = parent || revise;
+  main.innerHTML = `<div class="crumbs">${back}</div><h1>${esc(heading)}</h1><p class="muted">${intro}</p>
+    ${note ?? ''}
+    <form class="stack" id="f" novalidate>
+      ${cards.map((c) => c.html).join('')}
+      <label data-msg><span class="lab"><b>Message</b> · ${parent ? 'say what you changed and why' : 'what this changes and why, and where it comes from: paste links to your sources'}. The first line is its title.</span>
+        <textarea name="message" rows="4" placeholder="${esc(placeholder ?? '')}">${esc(message ?? '')}</textarea><span class="ferr err small" hidden></span></label>
+      ${showCount ? '<div class="muted small" id="changedCount">Nothing changed yet.</div>' : ''}
+      <div><button class="btn primary">${esc(button ?? (parent ? `Suggest this revision of #${parent}` : 'Open the proposal'))}</button> <span class="muted small">as ${esc(me.current.name)}</span></div>
+      <div class="err" id="e" hidden></div>
+    </form>`;
+  const form = document.getElementById('f');
+  wireColumns(form, all);
+  form.addEventListener('click', (e) => {
+    const t = e.target.closest('[data-toggle-out]');
+    if (t) { t.closest('[data-left-out]').classList.toggle('out'); form.dispatchEvent(new Event('change', { bubbles: true })); return; }
+    const d = e.target.closest('[data-dropcol]');
+    if (d) { d.closest('.colcard').remove(); form.dispatchEvent(new Event('change', { bubbles: true })); }
+  });
+  const mark = trackChanges(form);
+  keepDrafts(form, 'main');
+  growForDraft(form, all);
+  restoreDraft(form);
+  showColumnParts(form);
+  mark();
   form.onsubmit = async (e) => {
     e.preventDefault();
-    const err = (m) => { document.getElementById('e').textContent = m; };
-    let changes;
-    try { changes = form.elements.json.value !== json0 ? JSON.parse(form.elements.json.value) : readCards(form, cards); } catch { return err('That JSON does not read.'); }
-    if (changes.some((c) => c.op === 'put' && c.record !== undefined && c.fields && !Object.keys(c.fields).length)) changes = changes.filter((c) => !(c.op === 'put' && c.record !== undefined && !Object.keys(c.fields).length));
-    if (!changes.length) return err('Nothing is changed yet.');
+    const summary = document.getElementById('e');
+    const { changes, problems } = readCards(form, cards);
+    const msg = form.elements.message.value;
+    if (!msg.trim()) problems.push({ el: form.querySelector('[data-msg]'), msg: parent ? 'Say what you changed and why.' : 'Write a message: what this changes and why.' });
+    if (await showProblems(form, problems, summary)) return;
+    if (!changes.length) return showError(summary, 'Nothing is changed yet.');
+    const btn = form.querySelector('button.primary');
+    btn.disabled = true;
     try {
-      const r = await api('proposals', { message: form.elements.message.value, changes, parent: parent ?? undefined });
+      const r = revise ? await api(`proposal/${revise}/revise`, { message: msg, changes }) : await api('proposals', { message: msg, changes, parent: parent ?? undefined });
+      clearDraft(form);
       location.hash = `#/p/${r.num}`;
-    } catch (x) { err(x.message); }
+    } catch (x) { btn.disabled = false; showError(summary, x.message); }
   };
 }
 
@@ -607,71 +990,107 @@ async function editRowPage(id, del) {
   const all = await specs(true);
   const spec = specOf(all, r.table);
   const back = `<a href="#/t/${encodeURIComponent(r.table)}">${esc(r.table)}</a> / <a href="#/r/${id}">${esc(titleOf(spec, r.fields, id))}</a>`;
-  if (del) return proposeForm({ heading: `Propose deleting ${titleOf(spec, r.fields, id)}`, intro: 'A delete is a new version marked deleted; the row’s history stays, and it can be restored. A row that something links to or mentions can’t be deleted.', ops: [{ op: 'delete', record: id, base: r.version }], message: '', back });
-  return proposeForm({ heading: `Propose an edit to ${titleOf(spec, r.fields, id)}`, intro: `Change any column. Only the columns you change go in the proposal, and they turn blue as you change them.`, ops: [{ op: 'put', record: id, base: r.version, fields: {} }], message: '', back });
+  if (del) return proposeForm({ heading: `Propose deleting ${titleOf(spec, r.fields, id)}`, intro: 'A delete is a new version marked deleted; the row’s history stays, and it can be restored.', ops: [{ op: 'delete', record: id, base: r.version }], message: '', back, button: 'Propose deleting it' });
+  return proposeForm({ heading: `Propose an edit to ${titleOf(spec, r.fields, id)}`, intro: 'Change any column. Only the columns you change go in the proposal, and they turn blue as you change them.', ops: [{ op: 'put', record: id, base: r.version, fields: {} }], message: '', back });
 }
 
 async function newRowPage(table) {
-  return proposeForm({ heading: `Propose a new row in ${table}`, intro: 'Fill in what you know. Required columns must be there for the checks to pass.', ops: [{ op: 'put', type: table, fields: {} }], message: '', back: `<a href="#/t/${encodeURIComponent(table)}">${esc(table)}</a>` });
+  const all = await specs(true);
+  if (!specOf(all, table)) throw new Error(`No table named “${table}”.`);
+  return proposeForm({ heading: `Propose a new row in ${table}`, intro: 'Fill in what you know. Required columns must be filled in.', ops: [{ op: 'put', type: table, fields: {} }], message: '', back: `<a href="#/t/${encodeURIComponent(table)}">${esc(table)}</a>` });
 }
 
 async function suggestPage(num) {
   const p = await get(`proposal/${num}`);
-  return proposeForm({ heading: `Suggest a revision of #${num}`, intro: `Change anything in ${esc(p.by.name)}’s proposal. Your suggestion stacks on it; ${esc(p.by.name)} or the admin account can accept it, and then it becomes #${num}’s next revision with your changes credited to you.`, ops: p.raw, message: p.message, parent: num, back: `<a href="#/p/${num}">#${num}</a>` });
+  if (p.state !== 'open') throw new Error(`#${num} is ${STATES[p.state]?.toLowerCase() ?? p.state}, so it takes no more suggestions.`);
+  return proposeForm({ heading: `Suggest a revision of #${num}`, intro: `Change anything in ${esc(p.by.name)}’s proposal. What you change turns blue. Your suggestion stacks on it; ${esc(p.by.name)} or the admin account can accept it, and then it becomes #${num}’s next revision with your changes credited to you.`, ops: p.raw, message: '', placeholder: 'Say what you changed and why', parent: num, back: `<a href="#/p/${num}">#${num} ${esc(p.title)}</a>` });
 }
 
-const KINDS = [['text', 'Text'], ['integer', 'Whole number'], ['number', 'Number'], ['boolean', 'Yes or no'], ['date', 'Date'], ['datetime', 'Date and time'], ['url', 'Web address'], ['enum', 'Picklist'], ['list', 'List of text'], ['link', 'Link to a row'], ['links', 'Links to rows']];
-
-function columnForm(n, tables) {
-  return `<div class="edit-card colrow" data-n="${n}">
-    <div class="two"><label><span class="lab"><b>Column name</b></span><input type="text" name="cn${n}" placeholder="like capital"></label>
-      <label><span class="lab"><b>Kind</b></span><select name="ck${n}">${KINDS.map(([v, l]) => `<option value="${v}">${l}</option>`).join('')}</select></label></div>
-    <label><span class="lab"><b>What it means</b> · plain words, so anyone can fill it in right</span><input type="text" name="cd${n}" placeholder="like Its capital city"></label>
-    <label data-for="enum" hidden><span class="lab"><b>Choices</b> · separated by commas</span><input type="text" name="co${n}" placeholder="like country, state, city"></label>
-    <label data-for="link" hidden><span class="lab"><b>Points at rows of</b></span><select name="ct${n}">${tables.map((t) => `<option>${esc(t)}</option>`).join('')}</select></label>
-    <label class="check"><input type="checkbox" name="cr${n}"> Every row must have this</label>
-  </div>`;
+// The author edits their own open proposal or suggestion: the same form, filled in with its newest revision.
+async function editProposalPage(num) {
+  const p = await get(`proposal/${num}`);
+  if (p.state !== 'open') throw new Error(`#${num} is ${STATES[p.state]?.toLowerCase() ?? p.state}, so it can’t be edited.`);
+  if (me.current && me.current.id !== p.by.person) throw new Error(`Only ${p.by.name} can edit #${num}. You can suggest a revision instead.`);
+  return proposeForm({ heading: `Edit #${num}`, intro: `Change anything, then save. It becomes revision ${p.latest_rev + 1}; the earlier ones stay readable.`, ops: p.raw, message: p.message, revise: num, back: `<a href="#/p/${num}">#${num} ${esc(p.title)}</a>`, button: `Save as revision ${p.latest_rev + 1}` });
 }
 
-function readColumn(form, n) {
-  const kind = form.elements[`ck${n}`].value;
-  const col = { name: form.elements[`cn${n}`].value.trim(), datatype: kind, description: form.elements[`cd${n}`].value.trim() };
-  if (form.elements[`cr${n}`].checked) col.required = true;
-  if (kind === 'enum') col.options = form.elements[`co${n}`].value.split(',').map((x) => x.trim()).filter(Boolean);
-  if (kind === 'link' || kind === 'links') col.to = form.elements[`ct${n}`].value;
-  return col;
+// A change's identity across revisions, so the same change can be found in each.
+const opKey = (op, i) => op.op === 'put' ? (op.record !== undefined ? `put:${op.record}` : `new:${op.key ?? `#${i}`}`)
+  : op.op === 'delete' || op.op === 'restore' ? `${op.op}:${op.record}`
+  : op.op === 'type_add' ? `type_add:${op.name}` : op.op === 'field_add' ? `field_add:${op.type}.${op.name}`
+  : op.op === 'type_edit' ? `type_edit:${op.type}` : op.op === 'field_edit' ? `field_edit:${op.type}.${op.field}` : `other:${i}`;
+const J = (x) => JSON.stringify(x ?? null);
+
+/**
+ * A stale suggestion rebuilt on the newest revision of what it stacks on: start from that newest revision, then
+ * carry over every difference the suggestion made from the revision it was built on, except where the newest
+ * revision changed the same thing too. Those clashes keep the newest revision's version and are listed.
+ */
+function rebuild(was, now, mine) {
+  const index = (ops) => new Map(ops.map((op, i) => [opKey(op, i), op]));
+  const W = index(was), N = index(now), S = index(mine);
+  const out = now.map((op) => JSON.parse(J(op)));
+  const at = (k) => out.findIndex((op, i) => opKey(op, i) === k);
+  const clashes = [];
+  for (const [k, s] of S) {
+    const w = W.get(k), n = N.get(k);
+    if (!w) { if (!n) out.push(s); else if (J(n) !== J(s)) clashes.push(k); continue; }
+    if (J(w) === J(s)) continue;
+    if (!n) { clashes.push(k); continue; }
+    if (s.op === 'put' && w.op === 'put' && n.op === 'put') {
+      const o = out[at(k)];
+      const cols = new Set([...Object.keys(w.fields ?? {}), ...Object.keys(s.fields ?? {})]);
+      for (const col of cols) {
+        const sv = s.fields?.[col], wv = w.fields?.[col], nv = n.fields?.[col];
+        if (J(sv) === J(wv)) continue;
+        if (J(nv) === J(wv) || J(nv) === J(sv)) { o.fields ??= {}; if (sv === undefined) delete o.fields[col]; else o.fields[col] = sv; }
+        else clashes.push(`${k}.${col}`);
+      }
+    } else if (J(n) === J(w)) out[at(k)] = JSON.parse(J(s));
+    else if (J(n) !== J(s)) clashes.push(k);
+  }
+  for (const [k, w] of W) if (!S.has(k) && N.has(k) && J(N.get(k)) === J(w)) out.splice(at(k), 1);
+  return { ops: out, clashes };
+}
+
+async function updateSuggestionPage(num) {
+  const s = await get(`proposal/${num}`);
+  if (s.parent === null || s.state !== 'open') throw new Error(`#${num} is not an open suggestion.`);
+  if (!s.stale) { location.replace(`#/p/${num}/edit`); return; }
+  const [now, was] = await Promise.all([get(`proposal/${s.parent}`), get(`proposal/${s.parent}?rev=${s.parent_rev}`)]);
+  const { ops, clashes } = rebuild(was.raw, now.raw, s.raw);
+  const note = `<div class="note">This starts from #${s.parent}’s newest revision (${now.latest_rev}) with your changes from #${num} carried over.${clashes.length ? ` <b>${plural(clashes.length, 'part')} changed in both</b>; #${s.parent}’s newest version of ${clashes.length === 1 ? 'it is' : 'them is'} kept, so check ${clashes.length === 1 ? 'it' : 'them'} and put your change back if it still matters.` : ' Nothing clashed.'}</div>`;
+  return proposeForm({ heading: `Bring #${num} up to date`, intro: `#${s.parent} changed since you suggested this. Check it over, then save; it becomes revision ${s.latest_rev + 1} of #${num}, built on #${s.parent}’s revision ${now.latest_rev}.`, ops, message: s.message, revise: num, note, back: `<a href="#/p/${num}">#${num} ${esc(s.title)}</a>`, button: `Save as revision ${s.latest_rev + 1}` });
 }
 
 async function proposeTablesPage(mode) {
   if (!me.current) { main.innerHTML = `<h1>Propose table changes</h1>${needSignIn()}`; return; }
   const all = await specs(true);
   const names = all.map((t) => t.name);
-  mode = mode || 'table';
+  mode = ['table', 'column', 'rename'].includes(mode) ? mode : 'table';
   const tab = (m, label) => `<a href="#/propose?mode=${m}" class="${mode === m ? 'on' : ''}">${label}</a>`;
   let body = '';
-  if (mode === 'table') body = `<label><span class="lab"><b>Table name</b> · what one row is, plural, like courts</span><input type="text" name="tn"></label>
-      <label><span class="lab"><b>What it holds</b> · one row is one of these</span><input type="text" name="td" placeholder="like A court that hears cases"></label>
-      <div id="cols">${columnForm(0, ['(this new table)', ...names])}</div>
-      <div><button type="button" class="btn" id="addcol">Add another column</button></div>`;
-  else if (mode === 'column') body = `<label><span class="lab"><b>Add a column to</b></span><select name="tt">${names.map((t) => `<option>${esc(t)}</option>`).join('')}</select></label>${columnForm(0, names)}`;
-  else body = `<label><span class="lab"><b>Table</b></span><select name="rt">${names.map((t) => `<option>${esc(t)}</option>`).join('')}</select></label>
-      <label><span class="lab"><b>What to change</b></span><select name="rc"></select></label>
-      <label><span class="lab"><b>Name</b></span><input type="text" name="rn"></label>
-      <label><span class="lab"><b>What it means</b></span><input type="text" name="rd"></label>`;
+  if (mode === 'table') body = `<div data-type-add="0" class="stack" style="display:grid;gap:12px">
+      <label data-part><span class="lab"><b>Table name</b> · what one row is, plural, like courts</span><input type="text" name="c0.tn"><span class="ferr err small" hidden></span></label>
+      <label data-part><span class="lab"><b>What it holds</b> · one row is one of these</span><input type="text" name="c0.td" placeholder="like A court that hears cases"><span class="ferr err small" hidden></span></label>
+      <div class="edit-card"><div class="cols"><div class="colcard"><div class="colhead"><b>Column 1</b></div>${columnForm('c0.k0', ['(this new table)', ...names], {}, all)}</div></div>
+      <div style="margin-top:10px"><button type="button" class="btn" data-addcol="0">Add another column</button></div></div></div>`;
+  else if (mode === 'column') body = `<label data-part><span class="lab"><b>Add a column to</b></span><select name="c0.tt">${names.map((t) => `<option>${esc(t)}</option>`).join('')}</select></label><div class="edit-card">${columnForm('c0.k0', names, {}, all)}</div>`;
+  else body = `<label data-part><span class="lab"><b>Table</b></span><select name="rt">${names.map((t) => `<option>${esc(t)}</option>`).join('')}</select></label>
+      <label data-part><span class="lab"><b>What to change</b></span><select name="rc"></select></label>
+      <label data-part><span class="lab"><b>Name</b></span><input type="text" name="rn"><span class="ferr err small" hidden></span></label>
+      <label data-part><span class="lab"><b>What it means</b></span><input type="text" name="rd"><span class="ferr err small" hidden></span></label>`;
   main.innerHTML = `<div class="crumbs"><a href="#/proposals">Proposals</a></div><h1>Propose table changes</h1>
     <p class="muted">Tables say what kinds of things Mosaic holds. Every table and column must say what it means, and an old name keeps working after a rename.</p>
     <div class="tabs">${tab('table', 'New table')}${tab('column', 'New column')}${tab('rename', 'Rename or redescribe')}</div>
-    <form class="stack" id="f">${body}
-      <label><span class="lab"><b>Message</b> · why this table or column should exist, with links if you have them. The first line is its title.</span><textarea name="message" rows="3" required></textarea></label>
-      <div><button class="btn primary">Open the proposal</button> <span class="muted small">as ${esc(me.current.name)}</span> <span class="err" id="e"></span></div>
+    <form class="stack" id="f" novalidate>${body}
+      <label data-msg><span class="lab"><b>Message</b> · why this table or column should exist, with links if you have them. The first line is its title.</span><textarea name="message" rows="3"></textarea><span class="ferr err small" hidden></span></label>
+      <div><button class="btn primary">Open the proposal</button> <span class="muted small">as ${esc(me.current.name)}</span></div>
+      <div class="err" id="e" hidden></div>
     </form>`;
   const form = document.getElementById('f');
-  const err = (m) => { document.getElementById('e').textContent = m; };
-  const showOpts = () => { for (const row of form.querySelectorAll('.colrow')) { const k = row.querySelector('select[name^="ck"]').value; row.querySelector('[data-for="enum"]').hidden = k !== 'enum'; row.querySelector('[data-for="link"]').hidden = !(k === 'link' || k === 'links'); } };
-  form.addEventListener('change', showOpts);
-  let n = 1;
-  document.getElementById('addcol')?.addEventListener('click', () => { document.getElementById('cols').insertAdjacentHTML('beforeend', columnForm(n++, ['(this new table)', ...names])); showOpts(); });
-  showOpts();
+  wireColumns(form, all);
+  form.addEventListener('click', (e) => { const d = e.target.closest('[data-dropcol]'); if (d) { d.closest('.colcard').remove(); saveDraft(form); } });
   if (mode === 'rename') {
     const fill = () => {
       const t = all.find((x) => x.name === form.elements.rt.value);
@@ -682,31 +1101,54 @@ async function proposeTablesPage(mode) {
       form.elements.rn.value = f ? f.name : t.name;
       form.elements.rd.value = f ? f.description : t.description;
     };
-    form.elements.rt.onchange = () => { form.elements.rc.value = ''; fill(); };
-    form.elements.rc.onchange = fill;
+    form.elements.rt.addEventListener('change', () => { form.elements.rc.value = ''; fill(); });
+    form.elements.rc.addEventListener('change', fill);
     fill();
   }
+  keepDrafts(form, mode);
+  growForDraft(form, all);
+  restoreDraft(form);
+  showColumnParts(form);
   form.onsubmit = async (e) => {
     e.preventDefault();
-    let changes;
+    const summary = document.getElementById('e');
+    const problems = [];
+    let changes = [];
+    const part = (n) => form.elements[n]?.closest('[data-part]');
     if (mode === 'table') {
-      const name = form.elements.tn.value.trim();
-      const fields = [...form.querySelectorAll('.colrow')].map((r) => readColumn(form, r.dataset.n)).filter((c) => c.name);
-      for (const c of fields) if (c.to === '(this new table)') c.to = name;
-      changes = [{ op: 'type_add', name, description: form.elements.td.value.trim(), fields }];
+      const name = form.elements['c0.tn'].value.trim();
+      const description = form.elements['c0.td'].value.trim();
+      if (!name) problems.push({ el: part('c0.tn'), msg: 'Give the table a name.' });
+      else if (specOf(all, name)) problems.push({ el: part('c0.tn'), msg: `There is already a table named ${name}.` });
+      if (!description) problems.push({ el: part('c0.td'), msg: 'Say what one row of it is.' });
+      const fields = [...form.querySelectorAll('.colrow')].map((r) => readColumn(form, r.dataset.prefix, problems, name));
+      if (!fields.length) problems.push({ el: form.querySelector('.cols'), msg: 'A table needs at least one column.' });
+      changes = [{ op: 'type_add', name, description, fields }];
     } else if (mode === 'column') {
-      changes = [{ op: 'field_add', type: form.elements.tt.value, ...readColumn(form, 0) }];
+      const col = readColumn(form, 'c0.k0', problems);
+      const t = specOf(all, form.elements['c0.tt'].value);
+      if (col.name && t?.fields.some((f) => f.name === col.name)) problems.push({ el: part('c0.k0.cn'), msg: `${t.name} already has a column named ${col.name}.` });
+      changes = [{ op: 'field_add', type: form.elements['c0.tt'].value, ...col }];
     } else {
       const t = all.find((x) => x.name === form.elements.rt.value);
       const col = form.elements.rc.value;
       const was = col ? t.spec.fields.find((f) => f.name === col) : t;
-      const op = col ? { op: 'field_edit', type: t.name, field: col } : { op: 'type_edit', type: t.name };
-      if (form.elements.rn.value.trim() !== was.name) op.name = form.elements.rn.value.trim();
-      if (form.elements.rd.value.trim() !== was.description) op.description = form.elements.rd.value.trim();
-      if (!op.name && !op.description) return err('Nothing is changed yet.');
+      // base: the table's version this builds on, so a change made since is caught.
+      const op = col ? { op: 'field_edit', type: t.name, field: col, base: t.version } : { op: 'type_edit', type: t.name, base: t.version };
+      const nm = form.elements.rn.value.trim(), ds = form.elements.rd.value.trim();
+      if (!nm) problems.push({ el: part('rn'), msg: 'A name can’t be empty.' });
+      if (!ds) problems.push({ el: part('rd'), msg: 'Say what it means.' });
+      if (nm && nm !== was.name) op.name = nm;
+      if (ds && ds !== was.description) op.description = ds;
+      if (nm && ds && op.name === undefined && op.description === undefined) problems.push({ el: part('rn'), msg: 'Nothing is changed yet: change the name or what it means.' });
       changes = [op];
     }
-    try { const r = await api('proposals', { message: form.elements.message.value, changes }); location.hash = `#/p/${r.num}`; } catch (x) { err(x.message); }
+    if (!form.elements.message.value.trim()) problems.push({ el: form.querySelector('[data-msg]'), msg: 'Write a message: why this should change.' });
+    if (await showProblems(form, problems, summary)) return;
+    const btn = form.querySelector('button.primary');
+    btn.disabled = true;
+    try { const r = await api('proposals', { message: form.elements.message.value, changes }); clearDraft(form); location.hash = `#/p/${r.num}`; }
+    catch (x) { btn.disabled = false; showError(summary, x.message); }
   };
 }
 
@@ -720,13 +1162,13 @@ async function guidePage() {
   const gdpr = find('General Data Protection Regulation');
   const step = (n, title, text, links) => `<div class="step"><div class="num">${n}</div><div><h3>${title}</h3><p>${text}</p>${links ? `<p class="small">${links}</p>` : ''}</div></div>`;
   main.innerHTML = `<h1>How Mosaic works</h1>
-    <p class="muted">Mosaic is a shared record of facts, kept in tables. Anyone can propose a change, nothing changes until it is merged, and nothing is ever erased. This preview has example data to try it on.</p>
+    <p class="muted">Mosaic is an open set of facts, kept in tables. Anyone can propose a change, nothing changes until it is merged, and nothing is ever erased. This preview has example data to try it on.</p>
     ${step(1, 'Tables hold the facts', 'Each table holds one kind of thing, and every column says what it means, so everyone fills it in the same way. A column can be text, a number, a date, a picklist, or a link to a row in another table.', '<a href="#/t/laws">Open the laws table</a> and its list of columns.')}
-    ${step(2, 'Every version is kept', 'A change never overwrites a row. It adds a version that says who made it, when, and why, and you can read any row as it was.', ccpa ? `<a href="#/r/${ccpa}">The California Consumer Privacy Act</a> has three versions. Scroll to Versions.` : '')}
-    ${step(3, 'Rows link to rows', 'A law points at the place it applies in, and text can mention other rows. Every row shows what links to it.', gdpr ? `<a href="#/r/${gdpr}">The GDPR</a>: see What links here at the bottom.` : '')}
+    ${step(2, 'Every version is kept', 'A change never overwrites a row. It adds a version that says who made it, when, and why, and you can read any row as it was.', ccpa ? `<a href="#/r/${ccpa}">The California Consumer Privacy Act</a> has three versions. Scroll down to Every version.` : '')}
+    ${step(3, 'Rows link to rows', 'A law points at the place it applies in, and text can mention other rows. Every row shows what links to it.', gdpr ? `<a href="#/r/${gdpr}">The GDPR</a>: see What links here, below Every version and above Who wrote this row.` : '')}
     ${step(4, 'Every change is an edit proposal', 'A proposal is a set of changes with a message saying what, why, and where it comes from. Checks run on what it would leave behind and show pass or fail with the reason.', '<a href="#/p/5">#5 adds the Digital Services Act</a> and passes.')}
-    ${step(5, 'Anyone can suggest a fix', 'A failing proposal stays visible with its reason. Anyone can suggest a revision, which stacks on it. Its author or the admin account accepts it, and each value keeps the name of whoever wrote it.', '<a href="#/p/6">#6</a> fails because Brazil isn’t a row yet; <a href="#/p/7">#7</a> is stacked on it and fixes that.')}
-    ${step(6, 'Out of date, column by column', 'If someone else changes the same column first, a proposal goes out of date and needs a revision. Changes to other columns carry forward on their own.', '<a href="#/p/9">#9</a> went out of date when #10 changed the same summary first.')}
+    ${step(5, 'Anyone can suggest a fix', 'A failing proposal stays visible with its reason. Its author can edit it, and anyone can suggest a revision, which stacks on it. Its author or the admin account accepts the suggestion or declines it with a reason, and each value keeps the name of whoever wrote it.', '<a href="#/p/6">#6</a> fails because Brazil isn’t a row yet; <a href="#/p/7">#7</a> is stacked on it and fixes that.')}
+    ${step(6, 'Out of date, column by column', 'If someone else changes the same column first, a proposal goes out of date, and its author edits it to build on that change. Changes to other columns carry forward on their own.', '<a href="#/p/9">#9</a> went out of date when #10 changed the same summary first.')}
     ${step(7, 'Only the admin account merges', 'It can’t merge while checks fail, and a merge lands the whole proposal or nothing. It can also reject, with a reason that stays on the proposal.', '<a href="#/p/8">#8</a> was rejected; read why.')}
     ${step(8, 'Your turn', 'Make an account, open any row and choose Propose an edit. Then add a second account from the top right, switch to it, and suggest a revision on your first proposal. Switch back and accept it.', me.current ? `You’re signed in as ${esc(me.current.name)}.` : '<a href="#/signup">Make an account</a>')}
     ${step(9, 'The log can’t be rewritten', 'Every merge is one commit, and each commit carries the fingerprint of the one before it, so changing old history would break every fingerprint after it.', '<a href="#/log">Open the log</a>')}`;
@@ -734,49 +1176,111 @@ async function guidePage() {
 
 // ---- routing and live updates -------------------------------------------------------------------------------------
 
-const FORM_ROUTES = /^(signin|signup|propose)|\/(edit|delete|new|suggest)$/;
 let current = '';
+let touched = false; // someone typed in, or put the cursor in, a field on this page since it was drawn
+let needReload = false; // the page's own code changed while someone was writing
 async function route() {
   const [path, query] = location.hash.replace(/^#\/?/, '').split('?');
   current = path ?? '';
+  touched = false;
+  hideStaleBar();
   const params = new URLSearchParams(query ?? '');
-  const parts = (path || '').split('/').filter(Boolean).map(decodeURIComponent);
-  for (const a of document.querySelectorAll('nav a')) a.classList.toggle('on', a.dataset.nav === ({ p: 'proposals', proposals: 'proposals', log: 'log', guide: 'guide' }[parts[0]] ?? 'tables'));
+  const parts = (path || '').split('/').filter(Boolean).map((x) => { try { return decodeURIComponent(x); } catch { return x; } });
+  if (parts[0] !== 'signin' && parts[0] !== 'signup') sessionStorage.setItem('mosaic.back', location.hash || '#/');
+  for (const a of document.querySelectorAll('nav a')) a.classList.toggle('on', a.dataset.nav === ({ p: 'proposals', proposals: 'proposals', propose: 'proposals', log: 'log', commit: 'log', guide: 'guide' }[parts[0]] ?? (parts[0] === undefined || parts[0] === 't' || parts[0] === 'r' ? 'tables' : '')));
+  const n = (x) => /^\d+$/.test(x ?? '') ? Number(x) : NaN;
   try {
-    if (parts[0] === 't' && parts[1] && parts[2] === 'new') await newRowPage(parts[1]);
-    else if (parts[0] === 't' && parts[1]) await tablePage(parts[1], params.get('q'));
-    else if (parts[0] === 'r' && parts[1] && parts[2] === 'edit') await editRowPage(parts[1], false);
-    else if (parts[0] === 'r' && parts[1] && parts[2] === 'delete') await editRowPage(parts[1], true);
-    else if (parts[0] === 'r' && parts[1]) await rowPage(parts[1], params.get('v') ? Number(params.get('v')) : undefined);
-    else if (parts[0] === 'p' && parts[1] && parts[2] === 'suggest') await suggestPage(Number(parts[1]));
-    else if (parts[0] === 'p' && parts[1]) await proposalPage(Number(parts[1]));
-    else if (parts[0] === 'proposals') await proposalsPage(params.get('state') ?? 'open', params.get('person'));
-    else if (parts[0] === 'propose') await proposeTablesPage(params.get('mode'));
-    else if (parts[0] === 'guide') await guidePage();
-    else if (parts[0] === 'signin' || parts[0] === 'signup') authPage(parts[0]);
-    else if (parts[0] === 'log') await logPage();
-    else await home();
+    if (parts.length === 0) await home();
+    else if (parts[0] === 't' && parts[1] && parts[2] === 'new' && parts.length === 3) await newRowPage(parts[1]);
+    else if (parts[0] === 't' && parts[1] && parts.length === 2) await tablePage(parts[1], params.get('q'));
+    else if (parts[0] === 'r' && parts[1] && parts[2] === 'edit' && parts.length === 3) await editRowPage(parts[1], false);
+    else if (parts[0] === 'r' && parts[1] && parts[2] === 'delete' && parts.length === 3) await editRowPage(parts[1], true);
+    else if (parts[0] === 'r' && parts[1] && parts.length === 2) await rowPage(parts[1], params.get('v') ? Number(params.get('v')) : undefined);
+    else if (parts[0] === 'p' && n(parts[1]) && parts[2] === 'suggest' && parts.length === 3) await suggestPage(n(parts[1]));
+    else if (parts[0] === 'p' && n(parts[1]) && parts[2] === 'edit' && parts.length === 3) await editProposalPage(n(parts[1]));
+    else if (parts[0] === 'p' && n(parts[1]) && parts[2] === 'update' && parts.length === 3) await updateSuggestionPage(n(parts[1]));
+    else if (parts[0] === 'p' && n(parts[1]) && parts.length === 2) await proposalPage(n(parts[1]), params.get('rev') ? Number(params.get('rev')) : undefined);
+    else if (parts[0] === 'proposals' && parts.length === 1) await proposalsPage(params.get('state') ?? '', params.get('person'));
+    else if (parts[0] === 'propose' && parts.length === 1) await proposeTablesPage(params.get('mode'));
+    else if (parts[0] === 'guide' && parts.length === 1) await guidePage();
+    else if ((parts[0] === 'signin' || parts[0] === 'signup') && parts.length === 1) authPage(parts[0]);
+    else if (parts[0] === 'log' && parts.length === 1) await logPage();
+    else if (parts[0] === 'commit' && n(parts[1]) && parts.length === 2) await commitPage(n(parts[1]));
+    else notFound();
   } catch (e) {
-    main.innerHTML = `<h1>Can't show this</h1><p class="muted">${esc(e.message)}</p><p><a href="#/">Back to tables</a></p>`;
+    if (/^(no such|no commit|no row|no proposal)|not found|has no revision|does not exist/i.test(e.message)) notFound(e.message);
+    else main.innerHTML = `<h1>Can't show this</h1><p class="muted">${await richText(e.message)}</p><p><a href="#/">Back to Mosaic’s tables</a></p>`;
   }
+}
+function notFound(why) {
+  main.innerHTML = `<h1>Not found</h1><p class="muted">${why ? `${esc(plainWords(why).replace(/^./, (c) => c.toUpperCase()))}. ` : ''}There’s no page at this address.</p><p><a href="#/">Go to Mosaic’s home page</a></p>`;
 }
 
 main.addEventListener('click', (e) => {
   const tr = e.target.closest('tr[data-href]');
   if (tr && !e.target.closest('a, button, input, textarea, select, summary')) location.hash = tr.dataset.href;
 });
-window.addEventListener('hashchange', () => { route(); window.scrollTo(0, 0); });
+
+// Back and Forward put you back where you were on the page; a new page starts at the top.
+// Each history entry gets a key in history.state, and scroll spots are kept by key.
+let entry = 0;
+const scrolls = (() => { try { return JSON.parse(sessionStorage.getItem('mosaic.scroll') ?? '{}'); } catch { return {}; } })();
+function stampEntry() {
+  if (history.state?.key) return false;
+  history.replaceState({ key: `${Date.now().toString(36)}-${entry++}` }, '');
+  return true;
+}
+let scrollTimer;
+window.addEventListener('scroll', () => {
+  clearTimeout(scrollTimer);
+  scrollTimer = setTimeout(() => { if (history.state?.key) { scrolls[history.state.key] = window.scrollY; sessionStorage.setItem('mosaic.scroll', JSON.stringify(scrolls)); } }, 120);
+}, { passive: true });
+window.addEventListener('hashchange', async () => {
+  const fresh = stampEntry();
+  await route();
+  window.scrollTo(0, fresh ? 0 : scrolls[history.state.key] ?? 0);
+});
+
+// Typing or focusing a field holds the page still: a live change never wipes what someone is writing.
+const isField = (el) => el && el.matches?.('input, textarea, select') && !el.matches('[data-live-ok]');
+main.addEventListener('focusin', (e) => { if (isField(e.target)) touched = true; });
+main.addEventListener('input', (e) => { if (isField(e.target)) touched = true; });
+const FORM_ROUTES = /^(signin|signup|propose)$|\/(edit|delete|new|suggest|update)$/;
+function heldStill() {
+  if (touched || FORM_ROUTES.test(current)) return true;
+  if (isField(document.activeElement) && main.contains(document.activeElement)) return true;
+  if (document.getElementById('panel')?.children.length) return true;
+  if (main.querySelector('details[open] form')) return true;
+  return false;
+}
+const staleBar = document.createElement('div');
+staleBar.id = 'stale';
+staleBar.hidden = true;
+staleBar.innerHTML = '<span>This page changed.</span> <button type="button" class="btn small-btn">Refresh</button>';
+document.body.insertBefore(staleBar, main);
+staleBar.querySelector('button').addEventListener('click', async () => {
+  // Drafts are saved as people type, so redrawing brings back everything they wrote.
+  for (const f of main.querySelectorAll('form[data-draft]')) saveDraft(f);
+  if (needReload) return location.reload();
+  const y = window.scrollY;
+  await route();
+  window.scrollTo(0, y);
+});
+function showStaleBar() { staleBar.hidden = false; }
+function hideStaleBar() { staleBar.hidden = true; }
 
 async function poll() {
   try {
     const h = await get('head');
     live.classList.remove('off');
-    live.textContent = h.seq ? `Live · commit ${h.seq}` : 'Live';
-    if (head && h.build !== head.build) return location.reload();
+    setHeaderHeight();
+    live.innerHTML = `Live${h.seq ? `<span class="seq"> · commit ${h.seq}</span>` : ''}`;
+    // New page code: reload, unless someone is mid-way through something; then the Refresh bar reloads.
+    if (head && h.build !== head.build) { if (!heldStill()) return location.reload(); needReload = true; showStaleBar(); }
     if (head && (h.seq !== head.seq || h.activity !== head.activity)) {
       tableSpecs = null;
-      const typing = [...main.querySelectorAll('textarea, input[type=text]')].some((x) => x.value.trim() && x.closest('.inline-form'));
-      if (!FORM_ROUTES.test(current) && !typing && !main.querySelector('details[open] .inline-form')) {
+      if (heldStill()) showStaleBar();
+      else {
         const y = window.scrollY;
         await route();
         window.scrollTo(0, y);
@@ -791,6 +1295,10 @@ async function poll() {
   }
 }
 
-loadMe().then(route);
+const setHeaderHeight = () => document.documentElement.style.setProperty('--hdr', `${headerHeight()}px`);
+window.addEventListener('resize', setHeaderHeight);
+setHeaderHeight();
+stampEntry();
+loadMe().then(route).then(() => { if (history.state?.key && scrolls[history.state.key]) window.scrollTo(0, scrolls[history.state.key]); });
 poll();
 setInterval(poll, 3000);

@@ -24,7 +24,8 @@ export type TestDb = {
   stop: () => Promise<void>;
 };
 
-export async function startDb(): Promise<TestDb> {
+/** A throwaway database. testAdmin (default true) adds the admin account test/land.ts merges with. */
+export async function startDb(opts: { testAdmin?: boolean } = {}): Promise<TestDb> {
   const root = mkdtempSync(join(tmpdir(), 'mosaic-test-'));
   const bin = pgBin();
   const data = join(root, 'pg');
@@ -44,6 +45,8 @@ export async function startDb(): Promise<TestDb> {
   const admin = new pg.Pool({ connectionString: url('postgres', 'mosaic'), max: 2 });
   const dir = new URL('../sql/', import.meta.url);
   for (const f of readdirSync(dir).filter((n) => n.endsWith('.sql')).sort()) await admin.query(readFileSync(new URL(f, dir), 'utf8'));
+  // The admin account the tests merge with (test/land.ts): the database checks that whoever merges is one.
+  if (opts.testAdmin !== false) await admin.query("INSERT INTO acct.accounts (id, username, name, pass, admin) VALUES ('u_adm0000000', 'admin', 'Admin', 'not-a-password', true)");
   const db = new pg.Pool({ connectionString: url('mosaic', 'mosaic'), max: 4 });
   return {
     db, admin, url: url('mosaic', 'mosaic'),
