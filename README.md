@@ -36,6 +36,18 @@ Every action is one transaction under the canon's lock, so two merges at once ca
 
 An account is a username, a real name shown with everything it does, and a password stored only as a scrypt hash. A browser can be signed in to several accounts and switch between them. A new account may open one proposal a minute. Emailed sign-in codes replace passwords when accounts are built for real.
 
+## Registering
+
+A new account needs a first and last name, a profile photo and a phone number, verified with a code sent by text (the texts start once a sender is set up; until then numbers are kept unverified and checked at the next sign-in). An email can be added later from the account page. The name and photo show with everything the account does; the phone number and email are shown only to the account itself and never go in the event log.
+
+## Keys for agents
+
+A key lets a program or an AI agent act as an account: send `Authorization: Bearer mk_...` with any request the page makes. Everything a key does shows under its account's name, and the event log notes which key. A key can propose, suggest, comment, merge if its account is an admin, and so on, but can't sign in, change the account or make keys. It is shown once, kept only as a hash, and stops working the moment it is revoked. Make and revoke them from Keys for agents in the account menu.
+
+## Preview or real
+
+The setting `mode` in `acct.settings` says whether the database holds the preview's example data or real data. The page shows its preview labels and example links only in preview mode, and the deploy refuses to reset a database marked real.
+
 ## Who wrote a row
 
 Each row's page lists everyone whose words or values are still in it, most first, by what of theirs survives. Tapping a name highlights exactly what they wrote and lists their changes to the row. Text is credited by the characters each person added; other values go to whoever set them. A suggestion accepted into a proposal keeps its own author.

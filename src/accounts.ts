@@ -33,17 +33,125 @@ function checkNew(username: unknown, name: unknown, password: unknown) {
   if (typeof password !== 'string' || password.length < 8 || password.length > 200) throw bad('a password is at least 8 characters');
 }
 
-export async function signup(p: pg.Pool, input: { username?: unknown; name?: unknown; password?: unknown }, opts: { admin?: boolean } = {}): Promise<Account> {
-  checkNew(input.username, input.name, input.password);
+type SignupIn = { username?: unknown; name?: unknown; password?: unknown; first_name?: unknown; last_name?: unknown; phone?: unknown; photo?: unknown; email?: unknown };
+
+/**
+ * A new account. With profile (what the sign-up page sends), it needs a first and last name, a profile photo and a
+ * phone number, and an email may come later; without it (the admin account, tests, example data), just a name.
+ */
+export async function signup(p: pg.Pool, input: SignupIn, opts: { admin?: boolean; profile?: boolean } = {}): Promise<Account> {
+  let first: string | null = null, last: string | null = null, phone: string | null = null, email: string | null = null;
+  let photo: { mime: string; bytes: Buffer } | null = null;
+  let name = input.name;
+  if (opts.profile) {
+    first = personName(input.first_name, 'first name');
+    last = personName(input.last_name, 'last name');
+    name = `${first} ${last}`;
+    phone = parsePhone(input.phone);
+    if (!phone) throw bad('your phone number is needed: you verify it with a code we text you');
+    photo = parsePhoto(input.photo);
+    if (!photo) throw bad('add a profile photo of yourself');
+    email = parseEmail(input.email);
+  }
+  checkNew(input.username, name, input.password);
   const username = String(input.username).trim().toLowerCase();
+  const c = await p.connect();
   try {
-    const r = await p.query<Account>('INSERT INTO acct.accounts (id, username, name, pass, admin) VALUES ($1, $2, $3, $4, $5) RETURNING id, username, name, admin',
-      [`u_${shortId()}`, username, String(input.name).trim(), await makePass(String(input.password)), opts.admin ?? false]);
-    return row(r.rows[0]!);
+    await c.query('BEGIN');
+    const r = await c.query<Account>(
+      'INSERT INTO acct.accounts (id, username, name, pass, admin, first_name, last_name, phone, email) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id, username, name, admin',
+      [`u_${shortId()}`, username, String(name).trim(), await makePass(String(input.password)), opts.admin ?? false, first, last, phone, email]);
+    const a = row(r.rows[0]!);
+    if (photo) await c.query('INSERT INTO acct.photos (account, mime, bytes) VALUES ($1, $2, $3)', [a.id, photo.mime, photo.bytes]);
+    await c.query('COMMIT');
+    return a;
   } catch (e) {
+    await c.query('ROLLBACK').catch(() => {});
     if ((e as { code?: string }).code === '23505') throw new MosaicError(409, `the username "${username}" is taken`);
     throw e;
+  } finally {
+    c.release();
   }
+}
+
+// ---- profiles -----------------------------------------------------------------------------------------------
+
+function personName(v: unknown, what: string): string {
+  if (typeof v !== 'string' || !v.trim()) throw bad(`your ${what} is needed: it shows with everything you do`);
+  if (v.trim().length > 60) throw bad(`a ${what} is at most 60 characters`);
+  return v.trim().replace(/\s+/g, ' ');
+}
+
+/** A phone number as +<country><number>. Ten digits are taken as a US number. Null when blank. */
+export function parsePhone(v: unknown): string | null {
+  if (v === undefined || v === null || (typeof v === 'string' && !v.trim())) return null;
+  if (typeof v !== 'string') throw bad('a phone number is text, like +1 555 123 4567');
+  const plus = v.trim().startsWith('+');
+  const digits = v.replace(/[^0-9]/g, '');
+  const out = plus ? `+${digits}` : digits.length === 10 ? `+1${digits}` : digits.length === 11 && digits.startsWith('1') ? `+${digits}` : '';
+  if (!/^\+[1-9][0-9]{7,14}$/.test(out)) throw bad('that doesn’t look like a phone number; include the country code if it isn’t a US number, like +44 20 7946 0958');
+  return out;
+}
+
+function parseEmail(v: unknown): string | null {
+  if (v === undefined || v === null || (typeof v === 'string' && !v.trim())) return null;
+  if (typeof v !== 'string' || v.trim().length > 254 || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(v.trim())) throw bad('that doesn’t look like an email address');
+  return v.trim().toLowerCase();
+}
+
+/** A profile photo sent as a data URL: JPEG, PNG or WebP, checked by its first bytes, at most 512 KB. */
+export function parsePhoto(v: unknown): { mime: string; bytes: Buffer } | null {
+  if (v === undefined || v === null || v === '') return null;
+  const m = typeof v === 'string' ? /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/.exec(v) : null;
+  if (!m) throw bad('a profile photo is a JPEG, PNG or WebP picture');
+  const bytes = Buffer.from(m[2]!, 'base64');
+  if (bytes.length < 100 || bytes.length > 524288) throw bad('that picture is too big; pick a smaller one');
+  const isJpeg = bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+  const isPng = bytes.subarray(0, 4).toString('hex') === '89504e47';
+  const isWebp = bytes.subarray(0, 4).toString('latin1') === 'RIFF' && bytes.subarray(8, 12).toString('latin1') === 'WEBP';
+  const real = isJpeg ? 'image/jpeg' : isPng ? 'image/png' : isWebp ? 'image/webp' : null;
+  if (!real) throw bad('a profile photo is a JPEG, PNG or WebP picture');
+  return { mime: real, bytes };
+}
+
+export type Profile = { first_name: string | null; last_name: string | null; email: string | null; phone: string | null; phone_verified: boolean; photo: boolean };
+
+/** An account's own profile, private fields included: only ever shown to that account. */
+export async function profile(p: pg.Pool, account: string): Promise<Profile> {
+  const r = await p.query<{ first_name: string | null; last_name: string | null; email: string | null; phone: string | null; phone_verified_at: Date | null; photo: boolean }>(
+    'SELECT first_name, last_name, email, phone, phone_verified_at, EXISTS (SELECT 1 FROM acct.photos WHERE account = a.id) AS photo FROM acct.accounts a WHERE id = $1', [account]);
+  const x = r.rows[0];
+  if (!x) throw new MosaicError(404, 'no such account');
+  return { first_name: x.first_name, last_name: x.last_name, email: x.email, phone: x.phone, phone_verified: x.phone_verified_at !== null, photo: x.photo };
+}
+
+/** Change your own name, photo, phone or email. A new phone number needs verifying again. */
+export async function updateProfile(p: pg.Pool, account: string, input: SignupIn): Promise<Profile> {
+  const now = await profile(p, account);
+  const first = input.first_name !== undefined ? personName(input.first_name, 'first name') : now.first_name;
+  const last = input.last_name !== undefined ? personName(input.last_name, 'last name') : now.last_name;
+  const email = input.email !== undefined ? parseEmail(input.email) : now.email;
+  const phone = input.phone !== undefined ? parsePhone(input.phone) : now.phone;
+  if (input.phone !== undefined && !phone) throw bad('your phone number is needed: you verify it with a code we text you');
+  const photo = input.photo !== undefined ? parsePhoto(input.photo) : null;
+  if (input.photo !== undefined && !photo) throw bad('add a profile photo of yourself');
+  const c = await p.connect();
+  try {
+    await c.query('BEGIN');
+    await c.query(
+      `UPDATE acct.accounts SET first_name = $2, last_name = $3, email = $4, phone = $5,
+         name = CASE WHEN $2::text IS NOT NULL AND $3::text IS NOT NULL THEN $2 || ' ' || $3 ELSE name END,
+         phone_verified_at = CASE WHEN phone IS DISTINCT FROM $5 THEN NULL ELSE phone_verified_at END
+       WHERE id = $1`, [account, first, last, email, phone]);
+    if (photo) await c.query('INSERT INTO acct.photos (account, mime, bytes) VALUES ($1, $2, $3) ON CONFLICT (account) DO UPDATE SET mime = $2, bytes = $3, at = now()', [account, photo.mime, photo.bytes]);
+    await c.query('COMMIT');
+  } catch (e) { await c.query('ROLLBACK').catch(() => {}); throw e; } finally { c.release(); }
+  return profile(p, account);
+}
+
+export async function photoOf(p: pg.Pool, account: string): Promise<{ mime: string; bytes: Buffer } | null> {
+  const r = await p.query<{ mime: string; bytes: Buffer }>('SELECT mime, bytes FROM acct.photos WHERE account = $1', [account]);
+  return r.rows[0] ?? null;
 }
 
 export async function signin(p: pg.Pool, username: unknown, password: unknown): Promise<Account> {

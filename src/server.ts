@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import pg from 'pg';
-import { endSession, keyAccount, listKeys, newKey, newSession, revokeKey, sessions, signin, signup, type Account } from './accounts.ts';
+import { endSession, keyAccount, listKeys, newKey, newSession, photoOf, profile, revokeKey, sessions, signin, signup, updateProfile, type Account } from './accounts.ts';
 import { MosaicError, bad } from './errors.ts';
 import { logEvent, readerId, type Event } from './events.ts';
 import { ROW_ID } from './ids.ts';
@@ -120,6 +120,7 @@ async function getApi(parts: string[], u: URLSearchParams, me: Me): Promise<unkn
     }
     case 'me': return { ...publicMe(me), key: me.key ? { label: me.key.label } : undefined };
     case 'keys': return listKeys(pool, actor(me).person);
+    case 'account': return profile(pool, actor(me).person);
     case 'settings': return settings();
     case 'tables': return tables(pool);
     case 'rows': return rows(pool, u.get('table') ?? '', { q: u.get('q') ?? undefined, limit: int(u.get('limit')), offset: int(u.get('offset')) });
@@ -139,8 +140,9 @@ async function getApi(parts: string[], u: URLSearchParams, me: Me): Promise<unkn
 async function postApi(parts: string[], b: Record<string, unknown>, me: Me, ip: string): Promise<unknown> {
   const [what, id, action] = parts;
   // A key acts only within its account: it can't sign in or out, switch, or make and revoke keys.
-  if (me.key && ['signup', 'signin', 'switch', 'signout', 'keys'].includes(what ?? '')) throw new MosaicError(403, 'a key can propose, suggest, comment and the like, but not manage accounts or keys; do that signed in on the site');
+  if (me.key && ['signup', 'signin', 'switch', 'signout', 'keys', 'account'].includes(what ?? '')) throw new MosaicError(403, 'a key can propose, suggest, comment and the like, but not manage accounts or keys; do that signed in on the site');
   switch (what) {
+    case 'account': return updateProfile(pool, actor(me).person, b);
     case 'keys': {
       const a = actor(me);
       if (id && action === 'revoke') return revokeKey(pool, a.person, id);
@@ -152,7 +154,7 @@ async function postApi(parts: string[], b: Record<string, unknown>, me: Me, ip: 
       const tries = recent(signupTries, ip);
       if (tries.length >= 30) throw new MosaicError(429, 'too many tries from here; wait a little and try again');
       tries.push(Date.now());
-      const a = await signup(pool, b);
+      const a = await signup(pool, b, { profile: true });
       recent(signups, ip).push(Date.now());
       const t = await newSession(pool, a.id);
       setSession(me, [...me.tokens, t], a.id);
@@ -201,8 +203,8 @@ async function postApi(parts: string[], b: Record<string, unknown>, me: Me, ip: 
 // ---- the log of what happens (sql/04-events.sql) ------------------------------------------------------------
 
 // The page polls these to stay current; they say nothing about what anyone read or did.
-const QUIET = new Set(['head', 'me', 'titles']);
-const WRITES: Record<string, string> = { signup: 'signup', signin: 'signin', switch: 'switch', signout: 'signout', proposals: 'propose' };
+const QUIET = new Set(['head', 'me', 'titles', 'photo', 'account']);
+const WRITES: Record<string, string> = { signup: 'signup', signin: 'signin', switch: 'switch', signout: 'signout', proposals: 'propose', account: 'account_update' };
 
 // Which app asked: its own name if it gives one (x-mosaic-client), else "browser", else the first word of its
 // user agent (like curl/8.5.0). Never the whole user agent, which could tell people apart.
@@ -256,6 +258,13 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
   const url = new URL(req.url ?? '/', 'http://local');
   if (url.pathname.startsWith('/api/')) {
     const parts = url.pathname.slice(5).split('/').filter(Boolean);
+    // A profile photo: the picture itself, not JSON.
+    if (parts[0] === 'photo' && parts.length === 2 && req.method === 'GET') {
+      const ph = /^u_[0-9a-hjkmnp-tv-z]{10}$/.test(parts[1]!) ? await photoOf(pool, parts[1]!).catch(() => null) : null;
+      if (!ph) return send(res, 404, 'text/plain', 'no photo');
+      res.writeHead(200, { 'content-type': ph.mime, 'cache-control': 'public, max-age=300', 'x-content-type-options': 'nosniff' });
+      return void res.end(ph.bytes);
+    }
     let me: Me = { tokens: [], accounts: [], current: null, cookies: [] };
     const started = Date.now();
     // The proxy in front adds the address it saw last, so the last entry is the one a client can't make up.

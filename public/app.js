@@ -139,6 +139,9 @@ const titleOf = (spec, fields, id) => {
 const STATES = { open: 'Open', merged: 'Merged', accepted: 'Accepted', rejected: 'Rejected', withdrawn: 'Withdrawn', declined: 'Declined', closed: 'Closed' };
 const stateBadge = (s) => `<span class="badge b-${esc(s)}">${STATES[s] || esc(s)}</span>`;
 const checksBadge = (c) => c == null ? '' : c.ok ? '<span class="badge b-pass">Checks pass</span>' : `<span class="badge b-fail">Checks fail${c.problems > 1 ? ` (${c.problems})` : ''}</span>`;
+// A person's photo, or their initials when they have none.
+const initials = (name) => esc(String(name || '?').split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0]).join('').toUpperCase());
+const avatar = (person, name, size = 24) => `<span class="avatar" style="width:${size}px;height:${size}px;font-size:${Math.round(size * 0.42)}px"><span>${initials(name)}</span>${person ? `<img src="/api/photo/${esc(person)}" alt="" loading="lazy" onerror="this.remove()">` : ''}</span>`;
 const needSignIn = () => `<div class="box">To propose, suggest or comment, <a href="#/signin">sign in</a> or <a href="#/signup">make an account</a>.</div>`;
 
 // ---- accounts --------------------------------------------------------------------------------------------------
@@ -146,10 +149,10 @@ const needSignIn = () => `<div class="box">To propose, suggest or comment, <a hr
 async function loadMe() { me = await get('me'); drawAcct(); }
 function drawAcct() {
   if (!me.current) { acct.innerHTML = `<a class="btn" href="#/signin">Sign in</a>`; return; }
-  acct.innerHTML = `<button class="who" id="who">${esc(me.current.name)}${me.current.admin ? ' · admin' : ''} ▾</button>
+  acct.innerHTML = `<button class="who" id="who">${avatar(me.current.id, me.current.name, 22)}<span class="who-name">${esc(me.current.name)}${me.current.admin ? ' · admin' : ''}</span> ▾</button>
     <div class="menu" id="menu" hidden>
       ${me.accounts.map((a) => `<button data-switch="${a.id}" class="${a.id === me.current.id ? 'cur' : ''}">${esc(a.name)} <span class="muted small">@${esc(a.username)}${a.admin ? ' · admin' : ''}</span></button>`).join('')}
-      <hr><a href="#/signin">Add another account</a><a href="#/proposals?person=${me.current.id}">My proposals</a><a href="#/keys">Keys for agents</a>
+      <hr><a href="#/signin">Add another account</a><a href="#/proposals?person=${me.current.id}">My proposals</a><a href="#/account">Your account</a><a href="#/keys">Keys for agents</a>
       <button id="signout">Sign out of ${esc(me.current.name)}</button>
     </div>`;
   const menu = document.getElementById('menu');
@@ -162,8 +165,37 @@ function drawAcct() {
 }
 document.addEventListener('click', () => { const m = document.getElementById('menu'); if (m) m.hidden = true; });
 
+// Shrink a chosen picture to a 256 by 256 square (cropped from the middle), as a JPEG data URL.
+function squarePhoto(file) {
+  return new Promise((ok, no) => {
+    if (!file || !/^image\//.test(file.type)) return no(new Error('pick a picture: a JPEG, PNG or WebP'));
+    const img = new Image();
+    img.onload = () => {
+      const c = document.createElement('canvas');
+      c.width = c.height = 256;
+      const side = Math.min(img.naturalWidth, img.naturalHeight);
+      c.getContext('2d').drawImage(img, (img.naturalWidth - side) / 2, (img.naturalHeight - side) / 2, side, side, 0, 0, 256, 256);
+      URL.revokeObjectURL(img.src);
+      ok(c.toDataURL('image/jpeg', 0.85));
+    };
+    img.onerror = () => no(new Error('that picture can’t be read; try another'));
+    img.src = URL.createObjectURL(file);
+  });
+}
+function photoPicker(id, current) {
+  return `<div class="photo-pick"><span class="avatar big" id="${id}-show">${current ? `<img src="${esc(current)}" alt="">` : '<span>+</span>'}</span>
+    <label class="btn">Choose a photo<input type="file" accept="image/*" id="${id}" hidden></label></div>`;
+}
+function wirePhoto(id, onPhoto) {
+  document.getElementById(id).onchange = async (e) => {
+    try { const url = await squarePhoto(e.target.files[0]); document.getElementById(`${id}-show`).innerHTML = `<img src="${url}" alt="">`; onPhoto(url); }
+    catch (err) { onPhoto(null, err.message); }
+  };
+}
+
 function authPage(kind) {
   const up = kind === 'signup';
+  if (up) return signupPage();
   main.innerHTML = `<h1>${up ? 'Make an account' : 'Sign in'}</h1>
     <p class="muted">${up ? `Your real name shows with everything you propose. ${mode === 'real' ? 'Mosaic uses a password for now; an emailed code will replace it.' : 'This preview uses a password; real Mosaic will sign you in with an emailed code.'}` : `Signing in adds an account to this browser. You can switch between accounts from the top right.`}</p>
     <form class="stack" id="f">
@@ -180,6 +212,65 @@ function authPage(kind) {
     const d = Object.fromEntries(new FormData(f));
     try { me = await api(kind, d); drawAcct(); location.hash = sessionStorage.getItem('mosaic.back') || '#/'; }
     catch (err) { showError(document.getElementById('e'), err.message); }
+  };
+}
+
+function signupPage() {
+  let photo = null;
+  main.innerHTML = `<h1>Make an account</h1>
+    <p class="muted">Register with your real first and last name and a photo of yourself: they show with everything you propose. You verify your phone number with a code we text you; it is never shown to anyone. You can add your email later.</p>
+    <form class="stack" id="f">
+      <div class="row2"><label>First name<input type="text" name="first_name" autocomplete="given-name" required maxlength="60"></label>
+        <label>Last name<input type="text" name="last_name" autocomplete="family-name" required maxlength="60"></label></div>
+      <div><div class="label">Profile photo <span class="hint">a clear photo of you</span></div>${photoPicker('ph')}</div>
+      <label>Phone number <span class="hint">we text a code to verify it</span><input type="tel" name="phone" autocomplete="tel" required placeholder="(555) 123-4567"></label>
+      <label>Username <span class="hint">2 to 30 lowercase letters, digits or _</span><input type="text" name="username" autocomplete="username" required></label>
+      <label>Password <span class="hint">at least 8 characters</span><input type="password" name="password" autocomplete="new-password" required minlength="8"></label>
+      <div><button class="btn primary">Make the account</button></div>
+      <div class="err" id="e" hidden></div>
+    </form>
+    <p class="small">Have one? <a href="#/signin">Sign in</a></p>`;
+  const f = document.getElementById('f');
+  const err = document.getElementById('e');
+  wirePhoto('ph', (url, problem) => { photo = url; if (problem) showError(err, problem); else err.hidden = true; });
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    if (!photo) return showError(err, 'add a profile photo of yourself');
+    const d = Object.fromEntries(new FormData(f));
+    try { me = await api('signup', { ...d, photo }); drawAcct(); location.hash = sessionStorage.getItem('mosaic.back') || '#/'; }
+    catch (x) { showError(err, x.message); }
+  };
+}
+
+async function accountPage() {
+  if (!me.current) { main.innerHTML = `<h1>Your account</h1>${needSignIn()}`; return; }
+  const pr = await get('account');
+  let photo;
+  main.innerHTML = `<h1>Your account</h1>
+    <p class="muted">@${esc(me.current.username)}${me.current.admin ? ' · admin' : ''}. Your name and photo show with everything you do. Your phone number and email are only ever shown to you.</p>
+    <form class="stack" id="af">
+      <div><div class="label">Profile photo</div>${photoPicker('aph', pr.photo ? `/api/photo/${me.current.id}?t=${Date.now()}` : '')}</div>
+      <div class="row2"><label>First name<input type="text" name="first_name" value="${esc(pr.first_name ?? '')}" maxlength="60" ${pr.first_name ? 'required' : ''}></label>
+        <label>Last name<input type="text" name="last_name" value="${esc(pr.last_name ?? '')}" maxlength="60" ${pr.last_name ? 'required' : ''}></label></div>
+      <label><span>Phone number ${pr.phone ? pr.phone_verified ? '<span class="badge b-pass">Verified</span>' : '<span class="badge b-open">Not verified yet</span>' : ''}</span>
+        <span class="hint">${pr.phone && !pr.phone_verified ? 'we’ll text you a code to verify it as soon as texting is set up' : 'we text a code to verify it'}</span>
+        <input type="tel" name="phone" autocomplete="tel" value="${esc(pr.phone ?? '')}"></label>
+      <label>Email <span class="hint">optional for now; later it signs you in with a code</span><input type="email" name="email" autocomplete="email" value="${esc(pr.email ?? '')}"></label>
+      <div><button class="btn primary">Save</button> <span class="muted small" id="saved" hidden>Saved</span></div>
+      <div class="err" id="ae" hidden></div>
+    </form>
+    <p><a href="#/keys">Keys for agents</a></p>`;
+  const f = document.getElementById('af');
+  const err = document.getElementById('ae');
+  wirePhoto('aph', (url, problem) => { photo = url ?? undefined; if (problem) showError(err, problem); });
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    const d = Object.fromEntries(new FormData(f));
+    const body = {};
+    for (const k of ['first_name', 'last_name', 'phone', 'email']) if ((d[k] ?? '') !== (pr[k] ?? '')) body[k] = d[k];
+    if (photo) body.photo = photo;
+    try { await api('account', body); err.hidden = true; await loadMe(); document.getElementById('saved').hidden = false; }
+    catch (x) { showError(err, x.message); }
   };
 }
 
@@ -526,7 +617,7 @@ async function proposalPage(num, viewRev) {
     <div class="crumbs"><a href="#/proposals">Proposals</a>${p.parent ? ` / <a href="#/p/${p.parent}">#${p.parent}</a>` : ''}</div>
     <h1>${esc(title)} <span class="muted">#${p.num}</span></h1>
     <div>${stateBadge(p.state)} ${live ? checksBadge(p.checks && { ok: p.checks.ok, problems: p.checks.problems.length }) : ''}
-      <span class="muted small">${esc(p.by.name)} proposed this ${when(p.revisions[0].at)}${p.latest_rev > 1 ? ` · revision ${p.viewing_rev} of ${p.latest_rev}` : ''}</span></div>
+      <span class="muted small byline">${avatar(p.by.person, p.by.name, 20)} ${esc(p.by.name)} proposed this ${when(p.revisions[0].at)}${p.latest_rev > 1 ? ` · revision ${p.viewing_rev} of ${p.latest_rev}` : ''}</span></div>
     ${old ? `<div class="note">You’re reading revision ${p.viewing_rev}, an older one. <a href="#/p/${p.num}">See the newest, revision ${p.latest_rev}</a>.</div>` : ''}
     ${p.parent ? `<div class="note">A suggested revision of <a href="#/p/${p.parent}">#${p.parent}</a>${parent ? ` (${esc(parent.title)})` : ''}, built on its revision ${p.parent_rev}.
       ${isOpen && p.stale ? ` #${p.parent} has a newer revision since. ${canUpdate ? 'Bring this up to date to build on it.' : `${esc(p.by.name)} can bring it up to date; until then it can’t be accepted.`}` : isOpen ? ` If accepted, it becomes #${p.parent}’s next revision.` : ''}</div>` : ''}
@@ -1208,6 +1299,7 @@ async function route() {
     else if ((parts[0] === 'signin' || parts[0] === 'signup') && parts.length === 1) authPage(parts[0]);
     else if (parts[0] === 'log' && parts.length === 1) await logPage();
     else if (parts[0] === 'keys' && parts.length === 1) await keysPage();
+    else if (parts[0] === 'account' && parts.length === 1) await accountPage();
     else if (parts[0] === 'commit' && n(parts[1]) && parts.length === 2) await commitPage(n(parts[1]));
     else notFound();
   } catch (e) {
@@ -1217,7 +1309,7 @@ async function route() {
 }
 // ---- keys for agents -----------------------------------------------------------------------------------------
 
-async function keysPage() {
+async function keysPage(made) {
   if (!me.current) { main.innerHTML = `<h1>Keys for agents</h1>${needSignIn()}`; return; }
   const keys = await get('keys');
   main.innerHTML = `<h1>Keys for agents</h1>
@@ -1227,7 +1319,9 @@ async function keysPage() {
       <div><button class="btn primary">Make a key</button></div>
       <div class="err" id="ke" hidden></div>
     </form>
-    <div id="newkey"></div>
+    <div id="newkey">${made ? `<div class="box good"><h3>Your new key: ${esc(made.label)}</h3>
+        <p class="small">Copy it now. It is shown only this once; Mosaic keeps only a fingerprint of it.</p>
+        <p><code class="keytext">${esc(made.key)}</code></p><button class="btn" id="copykey">Copy</button></div>` : ''}</div>
     <h2>Your keys</h2>
     ${keys.length ? `<table><thead><tr><th>Name</th><th>Made</th><th>Last used</th><th></th></tr></thead><tbody>
       ${keys.map((k) => `<tr><td>${esc(k.label)}</td><td>${when(k.created_at)}</td><td>${k.used_at ? when(k.used_at) : '<span class="muted">never</span>'}</td>
@@ -1240,13 +1334,11 @@ async function keysPage() {
     e.preventDefault();
     try {
       const k = await api('keys', { label: new FormData(f).get('label') });
-      f.reset();
-      document.getElementById('newkey').innerHTML = `<div class="box good"><h3>Your new key: ${esc(k.label)}</h3>
-        <p class="small">Copy it now. It is shown only this once; Mosaic keeps only a fingerprint of it.</p>
-        <p><code class="keytext">${esc(k.key)}</code></p><button class="btn" id="copykey">Copy</button></div>`;
-      document.getElementById('copykey').onclick = () => navigator.clipboard?.writeText(k.key).then(() => { document.getElementById('copykey').textContent = 'Copied'; });
+      await keysPage(k);
     } catch (err) { showError(document.getElementById('ke'), err.message); }
   };
+  const copy = document.getElementById('copykey');
+  if (copy) copy.onclick = () => navigator.clipboard?.writeText(made.key).then(() => { copy.textContent = 'Copied'; });
   main.onclick = async (e) => {
     const b = e.target.closest('[data-revoke]');
     if (!b || !confirm('Revoke this key? Anything using it stops working.')) return;
