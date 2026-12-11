@@ -80,3 +80,44 @@ export async function sessions(p: pg.Pool, tokens: string[]): Promise<{ token: s
 export async function endSession(p: pg.Pool, token: string) {
   await p.query('DELETE FROM acct.sessions WHERE token_hash = $1', [tokenHash(token)]);
 }
+
+// ---- keys ---------------------------------------------------------------------------------------------------
+
+export type Key = { id: string; label: string; created_at: string; used_at: string | null; revoked_at: string | null };
+const MAX_KEYS = 10;
+
+/** A new key for an account. The key is returned once; only its hash is kept. */
+export async function newKey(p: pg.Pool, account: string, label: unknown): Promise<{ id: string; label: string; key: string }> {
+  if (typeof label !== 'string' || !label.trim() || label.trim().length > 60) throw bad('name the key (1 to 60 characters), like "my research agent"');
+  const live = Number((await p.query<{ n: string }>('SELECT count(*) AS n FROM acct.keys WHERE account = $1 AND revoked_at IS NULL', [account])).rows[0]!.n);
+  if (live >= MAX_KEYS) throw new MosaicError(409, `an account has at most ${MAX_KEYS} keys; revoke one first`);
+  const key = `mk_${randomBytes(32).toString('base64url')}`;
+  const id = `k_${shortId()}`;
+  await p.query('INSERT INTO acct.keys (id, account, label, token_hash) VALUES ($1, $2, $3, $4)', [id, account, label.trim(), tokenHash(key)]);
+  return { id, label: label.trim(), key };
+}
+
+export async function listKeys(p: pg.Pool, account: string): Promise<Key[]> {
+  const r = await p.query<{ id: string; label: string; created_at: Date; used_at: Date | null; revoked_at: Date | null }>(
+    'SELECT id, label, created_at, used_at, revoked_at FROM acct.keys WHERE account = $1 ORDER BY created_at DESC', [account]);
+  return r.rows.map((x) => ({ id: x.id, label: x.label, created_at: x.created_at.toISOString(), used_at: x.used_at?.toISOString() ?? null, revoked_at: x.revoked_at?.toISOString() ?? null }));
+}
+
+export async function revokeKey(p: pg.Pool, account: string, id: unknown) {
+  const r = await p.query('UPDATE acct.keys SET revoked_at = now() WHERE id = $1 AND account = $2 AND revoked_at IS NULL', [String(id ?? ''), account]);
+  if (!r.rowCount) throw new MosaicError(404, 'no live key with that id on this account');
+  return { id };
+}
+
+/** The account a key acts as, or null when the key is wrong or revoked. */
+export async function keyAccount(p: pg.Pool, key: string): Promise<{ account: Account; key: { id: string; label: string } } | null> {
+  if (!/^mk_[A-Za-z0-9_-]{20,100}$/.test(key)) return null;
+  const r = await p.query<Account & { key_id: string; label: string; used_at: Date | null }>(
+    `SELECT k.id AS key_id, k.label, k.used_at, a.id, a.username, a.name, a.admin FROM acct.keys k JOIN acct.accounts a ON a.id = k.account
+      WHERE k.token_hash = $1 AND k.revoked_at IS NULL`, [tokenHash(key)]);
+  const x = r.rows[0];
+  if (!x) return null;
+  if (!x.used_at || Date.now() - x.used_at.getTime() > 60_000) await p.query('UPDATE acct.keys SET used_at = now() WHERE id = $1', [x.key_id]);
+  return { account: row(x), key: { id: x.key_id, label: x.label } };
+}
+

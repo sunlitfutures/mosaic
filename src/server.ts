@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import pg from 'pg';
-import { endSession, newSession, sessions, signin, signup, type Account } from './accounts.ts';
+import { endSession, keyAccount, listKeys, newKey, newSession, revokeKey, sessions, signin, signup, type Account } from './accounts.ts';
 import { MosaicError, bad } from './errors.ts';
 import { logEvent, readerId, type Event } from './events.ts';
 import { ROW_ID } from './ids.ts';
@@ -28,7 +28,7 @@ const int = (v: string | null) => (v === null || v === '' ? undefined : Number.i
 
 // ---- who is asking -----------------------------------------------------------------------------------------
 
-type Me = { tokens: string[]; accounts: Account[]; current: Account | null; cookies: string[] };
+type Me = { tokens: string[]; accounts: Account[]; current: Account | null; cookies: string[]; key?: { id: string; label: string } };
 
 function cookies(req: IncomingMessage): Record<string, string> {
   const out: Record<string, string> = {};
@@ -40,6 +40,13 @@ function cookies(req: IncomingMessage): Record<string, string> {
 }
 
 async function whoIs(req: IncomingMessage): Promise<Me> {
+  // A program or an agent: a key in the Authorization header acts as its account, and nothing else counts.
+  const auth = req.headers.authorization;
+  if (typeof auth === 'string' && /^Bearer\s/i.test(auth)) {
+    const k = await keyAccount(pool, auth.replace(/^Bearer\s+/i, '').trim());
+    if (!k) throw new MosaicError(401, 'that key is wrong or was revoked');
+    return { tokens: [], accounts: [k.account], current: k.account, cookies: [], key: k.key };
+  }
   const c = cookies(req);
   const tokens = (c.mosaic_s ?? '').split('.').filter((t) => /^[A-Za-z0-9_-]{20,100}$/.test(t)).slice(0, 10);
   const live = await sessions(pool, tokens);
@@ -91,6 +98,16 @@ async function body(req: IncomingMessage): Promise<Record<string, unknown>> {
 
 // ---- the API -----------------------------------------------------------------------------------------------
 
+/** Whether this database holds real data or the preview's example data (sql/06-keys.sql). */
+let mode: { value: string; at: number } | null = null;
+async function settings() {
+  if (!mode || Date.now() - mode.at > 30_000) {
+    const r = await pool.query<{ value: string }>("SELECT value FROM acct.settings WHERE name = 'mode'").catch(() => ({ rows: [] as { value: string }[] }));
+    mode = { value: r.rows[0]?.value ?? 'preview', at: Date.now() };
+  }
+  return { mode: mode.value };
+}
+
 async function getApi(parts: string[], u: URLSearchParams, me: Me): Promise<unknown> {
   const [what, id] = parts;
   switch (what) {
@@ -99,9 +116,11 @@ async function getApi(parts: string[], u: URLSearchParams, me: Me): Promise<unkn
       const pr = await pool.query<{ n: string | null; c: string | null; o: string | null }>(
         `SELECT (SELECT max(num) FROM ds.proposals) AS n, (SELECT max(id) FROM ds.comments) AS c, (SELECT count(*) FROM ds.outcomes) AS o`);
       const x = pr.rows[0]!;
-      return { build, seq: Number(r.rows[0]?.seq ?? 0), hash: r.rows[0]?.hash ?? null, activity: `${x.n ?? 0}.${x.c ?? 0}.${x.o ?? 0}` };
+      return { build, seq: Number(r.rows[0]?.seq ?? 0), hash: r.rows[0]?.hash ?? null, activity: `${x.n ?? 0}.${x.c ?? 0}.${x.o ?? 0}`, mode: (await settings()).mode };
     }
-    case 'me': return publicMe(me);
+    case 'me': return { ...publicMe(me), key: me.key ? { label: me.key.label } : undefined };
+    case 'keys': return listKeys(pool, actor(me).person);
+    case 'settings': return settings();
     case 'tables': return tables(pool);
     case 'rows': return rows(pool, u.get('table') ?? '', { q: u.get('q') ?? undefined, limit: int(u.get('limit')), offset: int(u.get('offset')) });
     case 'row': return row(pool, id, int(u.get('version')));
@@ -119,7 +138,15 @@ async function getApi(parts: string[], u: URLSearchParams, me: Me): Promise<unkn
 
 async function postApi(parts: string[], b: Record<string, unknown>, me: Me, ip: string): Promise<unknown> {
   const [what, id, action] = parts;
+  // A key acts only within its account: it can't sign in or out, switch, or make and revoke keys.
+  if (me.key && ['signup', 'signin', 'switch', 'signout', 'keys'].includes(what ?? '')) throw new MosaicError(403, 'a key can propose, suggest, comment and the like, but not manage accounts or keys; do that signed in on the site');
   switch (what) {
+    case 'keys': {
+      const a = actor(me);
+      if (id && action === 'revoke') return revokeKey(pool, a.person, id);
+      if (!id) return newKey(pool, a.person, b.label);
+      break;
+    }
     case 'signup': {
       if (recent(signups, ip).length >= 5) throw new MosaicError(429, 'five new accounts from here in the last hour is the most for now; try again later');
       const tries = recent(signupTries, ip);
@@ -179,9 +206,10 @@ const WRITES: Record<string, string> = { signup: 'signup', signin: 'signin', swi
 
 // Which app asked: its own name if it gives one (x-mosaic-client), else "browser", else the first word of its
 // user agent (like curl/8.5.0). Never the whole user agent, which could tell people apart.
-function clientOf(req: IncomingMessage): string | null {
+function clientOf(req: IncomingMessage, me?: Me): string | null {
   const own = req.headers['x-mosaic-client'];
   if (typeof own === 'string' && own.trim()) return own.trim().slice(0, 100);
+  if (me?.key) return `key: ${me.key.label}`.slice(0, 100);
   const ua = req.headers['user-agent'] ?? '';
   if (/Mozilla\//.test(ua)) return 'browser';
   return ua.split(/\s/)[0]?.slice(0, 60) || null;
@@ -191,7 +219,7 @@ function eventOf(req: IncomingMessage, parts: string[], q: URLSearchParams, me: 
   const [what, id, action] = parts;
   if (!what) return null;
   const o = (out ?? {}) as Record<string, any>;
-  const base = { client: clientOf(req), path: `/api/${parts.join('/')}${q.size ? `?${q}` : ''}`, status, ms, ...(err ? { detail: { error: err.message } } : {}) };
+  const base = { client: clientOf(req, me), path: `/api/${parts.join('/')}${q.size ? `?${q}` : ''}`, status, ms, ...(err ? { detail: { error: err.message } } : {}) };
   // Reads carry a reader id that changes daily, never an account; the IP and user agent only feed the hash.
   const reader = readerId(me.tokens[0] ?? `${ip} ${req.headers['user-agent'] ?? ''}`);
   if (req.method === 'GET' || req.method === 'HEAD') {
@@ -202,7 +230,7 @@ function eventOf(req: IncomingMessage, parts: string[], q: URLSearchParams, me: 
   }
   // Writes name the account that made them, or for a refused sign-in or sign-up, only the reader id.
   const account = (what === 'signup' || what === 'signin') ? (o.current?.id ?? null) : (me.current?.id ?? null);
-  const kind = what === 'proposal' ? (action ?? 'proposal').replace(/[^a-z_]/g, '_') : WRITES[what] ?? 'unknown';
+  const kind = what === 'proposal' ? (action ?? 'proposal').replace(/[^a-z_]/g, '_') : what === 'keys' ? (action === 'revoke' ? 'key_revoke' : 'key_make') : WRITES[what] ?? 'unknown';
   const target = what === 'proposal' ? id : what === 'proposals' ? (o.num != null ? String(o.num) : null) : what === 'switch' ? account : null;
   const extra: Record<string, unknown> = {};
   if (what === 'proposals' && o.checks) extra.checks_ok = o.checks.ok;

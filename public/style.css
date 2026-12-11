@@ -198,3 +198,5 @@ tr.here td { background: color-mix(in srgb, var(--accent) 6%, var(--surface)); }
 }
 .change .pad.err { color: var(--bad); }
 form.stack .two { align-items: start; }
+body[data-mode="real"] .preview-only { display: none; }
+code.keytext { display: block; word-break: break-all; padding: 8px; background: var(--surface, #fff); border: 1px solid var(--line); border-radius: 6px; font-size: 13px; }

@@ -149,7 +149,7 @@ function drawAcct() {
   acct.innerHTML = `<button class="who" id="who">${esc(me.current.name)}${me.current.admin ? ' · admin' : ''} ▾</button>
     <div class="menu" id="menu" hidden>
       ${me.accounts.map((a) => `<button data-switch="${a.id}" class="${a.id === me.current.id ? 'cur' : ''}">${esc(a.name)} <span class="muted small">@${esc(a.username)}${a.admin ? ' · admin' : ''}</span></button>`).join('')}
-      <hr><a href="#/signin">Add another account</a><a href="#/proposals?person=${me.current.id}">My proposals</a>
+      <hr><a href="#/signin">Add another account</a><a href="#/proposals?person=${me.current.id}">My proposals</a><a href="#/keys">Keys for agents</a>
       <button id="signout">Sign out of ${esc(me.current.name)}</button>
     </div>`;
   const menu = document.getElementById('menu');
@@ -165,7 +165,7 @@ document.addEventListener('click', () => { const m = document.getElementById('me
 function authPage(kind) {
   const up = kind === 'signup';
   main.innerHTML = `<h1>${up ? 'Make an account' : 'Sign in'}</h1>
-    <p class="muted">${up ? 'Your real name shows with everything you propose. This preview uses a password; real Mosaic will sign you in with an emailed code.' : `Signing in adds an account to this browser. You can switch between accounts from the top right.`}</p>
+    <p class="muted">${up ? `Your real name shows with everything you propose. ${mode === 'real' ? 'Mosaic uses a password for now; an emailed code will replace it.' : 'This preview uses a password; real Mosaic will sign you in with an emailed code.'}` : `Signing in adds an account to this browser. You can switch between accounts from the top right.`}</p>
     <form class="stack" id="f">
       <label>Username<input type="text" name="username" autocomplete="username" required></label>
       ${up ? '<label>Your real name<input type="text" name="name" autocomplete="name" required></label>' : ''}
@@ -190,7 +190,7 @@ async function home() {
   const [all, commits, props] = await Promise.all([specs(true), get('log?limit=6'), get('proposals?state=open')]);
   main.innerHTML = `
     <p class="lede">Mosaic is an open set of facts, kept in tables. Anyone can propose a change, nothing changes until it is merged, and nothing is ever erased. ${guideSeen() ? '<a href="#/guide">How it works</a>' : ''}</p>
-    ${guideSeen() ? '' : '<div class="box guide-banner"><b>New here?</b> The <a href="#/guide">guide</a> shows everything in about two minutes, using the example data. <button class="linkbtn" id="hideGuide">Hide</button></div>'}
+    ${guideSeen() ? '' : `<div class="box guide-banner"><b>New here?</b> The <a href="#/guide">guide</a> shows everything in about two minutes${mode === 'real' ? '' : ', using the example data'}. <button class="linkbtn" id="hideGuide">Hide</button></div>`}
     <h1>Tables</h1>
     <p class="muted">Each table holds one kind of thing. Every column says what it means. Nothing changes here except through an edit proposal.</p>
     <table><thead><tr><th>Table</th><th class="hide-narrow">What it holds</th><th class="n">Rows</th></tr></thead><tbody>
@@ -1156,20 +1156,22 @@ async function proposeTablesPage(mode) {
 
 async function guidePage() {
   localStorage.setItem('mosaic.guide', '1');
+  // The example links point at the preview's example data; real Mosaic has its own rows, so they go.
+  const ex = (html) => (mode === 'real' ? '' : html);
   const laws = await get('rows?table=laws&limit=100').catch(() => ({ rows: [] }));
   const find = (name) => laws.rows.find((r) => r.fields.name === name)?.id;
   const ccpa = find('California Consumer Privacy Act');
   const gdpr = find('General Data Protection Regulation');
   const step = (n, title, text, links) => `<div class="step"><div class="num">${n}</div><div><h3>${title}</h3><p>${text}</p>${links ? `<p class="small">${links}</p>` : ''}</div></div>`;
   main.innerHTML = `<h1>How Mosaic works</h1>
-    <p class="muted">Mosaic is an open set of facts, kept in tables. Anyone can propose a change, nothing changes until it is merged, and nothing is ever erased. This preview has example data to try it on.</p>
-    ${step(1, 'Tables hold the facts', 'Each table holds one kind of thing, and every column says what it means, so everyone fills it in the same way. A column can be text, a number, a date, a picklist, or a link to a row in another table.', '<a href="#/t/laws">Open the laws table</a> and its list of columns.')}
-    ${step(2, 'Every version is kept', 'A change never overwrites a row. It adds a version that says who made it, when, and why, and you can read any row as it was.', ccpa ? `<a href="#/r/${ccpa}">The California Consumer Privacy Act</a> has three versions. Scroll down to Every version.` : '')}
-    ${step(3, 'Rows link to rows', 'A law points at the place it applies in, and text can mention other rows. Every row shows what links to it.', gdpr ? `<a href="#/r/${gdpr}">The GDPR</a>: see What links here, below Every version and above Who wrote this row.` : '')}
-    ${step(4, 'Every change is an edit proposal', 'A proposal is a set of changes with a message saying what, why, and where it comes from. Checks run on what it would leave behind and show pass or fail with the reason.', '<a href="#/p/5">#5 adds the Digital Services Act</a> and passes.')}
-    ${step(5, 'Anyone can suggest a fix', 'A failing proposal stays visible with its reason. Its author can edit it, and anyone can suggest a revision, which stacks on it. Its author or the admin account accepts the suggestion or declines it with a reason, and each value keeps the name of whoever wrote it.', '<a href="#/p/6">#6</a> fails because Brazil isn’t a row yet; <a href="#/p/7">#7</a> is stacked on it and fixes that.')}
-    ${step(6, 'Out of date, column by column', 'If someone else changes the same column first, a proposal goes out of date, and its author edits it to build on that change. Changes to other columns carry forward on their own.', '<a href="#/p/9">#9</a> went out of date when #10 changed the same summary first.')}
-    ${step(7, 'Only the admin account merges', 'It can’t merge while checks fail, and a merge lands the whole proposal or nothing. It can also reject, with a reason that stays on the proposal.', '<a href="#/p/8">#8</a> was rejected; read why.')}
+    <p class="muted">Mosaic is an open set of facts, kept in tables. Anyone can propose a change, nothing changes until it is merged, and nothing is ever erased.${mode === 'real' ? '' : ' This preview has example data to try it on.'}</p>
+    ${step(1, 'Tables hold the facts', 'Each table holds one kind of thing, and every column says what it means, so everyone fills it in the same way. A column can be text, a number, a date, a picklist, or a link to a row in another table.', ex('<a href="#/t/laws">Open the laws table</a> and its list of columns.'))}
+    ${step(2, 'Every version is kept', 'A change never overwrites a row. It adds a version that says who made it, when, and why, and you can read any row as it was.', ex(ccpa ? `<a href="#/r/${ccpa}">The California Consumer Privacy Act</a> has three versions. Scroll down to Every version.` : ''))}
+    ${step(3, 'Rows link to rows', 'A law points at the place it applies in, and text can mention other rows. Every row shows what links to it.', ex(gdpr ? `<a href="#/r/${gdpr}">The GDPR</a>: see What links here, below Every version and above Who wrote this row.` : ''))}
+    ${step(4, 'Every change is an edit proposal', 'A proposal is a set of changes with a message saying what, why, and where it comes from. Checks run on what it would leave behind and show pass or fail with the reason.', ex('<a href="#/p/5">#5 adds the Digital Services Act</a> and passes.'))}
+    ${step(5, 'Anyone can suggest a fix', 'A failing proposal stays visible with its reason. Its author can edit it, and anyone can suggest a revision, which stacks on it. Its author or the admin account accepts the suggestion or declines it with a reason, and each value keeps the name of whoever wrote it.', ex('<a href="#/p/6">#6</a> fails because Brazil isn’t a row yet; <a href="#/p/7">#7</a> is stacked on it and fixes that.'))}
+    ${step(6, 'Out of date, column by column', 'If someone else changes the same column first, a proposal goes out of date, and its author edits it to build on that change. Changes to other columns carry forward on their own.', ex('<a href="#/p/9">#9</a> went out of date when #10 changed the same summary first.'))}
+    ${step(7, 'Only the admin account merges', 'It can’t merge while checks fail, and a merge lands the whole proposal or nothing. It can also reject, with a reason that stays on the proposal.', ex('<a href="#/p/8">#8</a> was rejected; read why.'))}
     ${step(8, 'Your turn', 'Make an account, open any row and choose Propose an edit. Then add a second account from the top right, switch to it, and suggest a revision on your first proposal. Switch back and accept it.', me.current ? `You’re signed in as ${esc(me.current.name)}.` : '<a href="#/signup">Make an account</a>')}
     ${step(9, 'The log can’t be rewritten', 'Every merge is one commit, and each commit carries the fingerprint of the one before it, so changing old history would break every fingerprint after it.', '<a href="#/log">Open the log</a>')}`;
 }
@@ -1205,6 +1207,7 @@ async function route() {
     else if (parts[0] === 'guide' && parts.length === 1) await guidePage();
     else if ((parts[0] === 'signin' || parts[0] === 'signup') && parts.length === 1) authPage(parts[0]);
     else if (parts[0] === 'log' && parts.length === 1) await logPage();
+    else if (parts[0] === 'keys' && parts.length === 1) await keysPage();
     else if (parts[0] === 'commit' && n(parts[1]) && parts.length === 2) await commitPage(n(parts[1]));
     else notFound();
   } catch (e) {
@@ -1212,6 +1215,46 @@ async function route() {
     else main.innerHTML = `<h1>Can't show this</h1><p class="muted">${await richText(e.message)}</p><p><a href="#/">Back to Mosaic’s tables</a></p>`;
   }
 }
+// ---- keys for agents -----------------------------------------------------------------------------------------
+
+async function keysPage() {
+  if (!me.current) { main.innerHTML = `<h1>Keys for agents</h1>${needSignIn()}`; return; }
+  const keys = await get('keys');
+  main.innerHTML = `<h1>Keys for agents</h1>
+    <p class="muted">A key lets a program or an AI agent act as ${esc(me.current.name)}: it can propose, suggest and comment, and everything it does shows under your name. It can't change your account or make keys. Revoke one and it stops working at once.</p>
+    <form class="stack" id="kf">
+      <label>Name the key <span class="hint">so you know which agent uses it</span><input type="text" name="label" maxlength="60" placeholder="My research agent" required></label>
+      <div><button class="btn primary">Make a key</button></div>
+      <div class="err" id="ke" hidden></div>
+    </form>
+    <div id="newkey"></div>
+    <h2>Your keys</h2>
+    ${keys.length ? `<table><thead><tr><th>Name</th><th>Made</th><th>Last used</th><th></th></tr></thead><tbody>
+      ${keys.map((k) => `<tr><td>${esc(k.label)}</td><td>${when(k.created_at)}</td><td>${k.used_at ? when(k.used_at) : '<span class="muted">never</span>'}</td>
+        <td>${k.revoked_at ? `<span class="muted small">revoked ${when(k.revoked_at)}</span>` : `<button class="btn" data-revoke="${esc(k.id)}">Revoke</button>`}</td></tr>`).join('')}
+    </tbody></table>` : '<p class="muted">No keys yet.</p>'}
+    <h2>How an agent uses one</h2>
+    <p class="muted small">Send it in a header on every request: <code>Authorization: Bearer mk_...</code>. The same requests the page makes work, for example <code>POST /api/proposals</code> with <code>{"message", "changes"}</code>.</p>`;
+  const f = document.getElementById('kf');
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      const k = await api('keys', { label: new FormData(f).get('label') });
+      f.reset();
+      document.getElementById('newkey').innerHTML = `<div class="box good"><h3>Your new key: ${esc(k.label)}</h3>
+        <p class="small">Copy it now. It is shown only this once; Mosaic keeps only a fingerprint of it.</p>
+        <p><code class="keytext">${esc(k.key)}</code></p><button class="btn" id="copykey">Copy</button></div>`;
+      document.getElementById('copykey').onclick = () => navigator.clipboard?.writeText(k.key).then(() => { document.getElementById('copykey').textContent = 'Copied'; });
+    } catch (err) { showError(document.getElementById('ke'), err.message); }
+  };
+  main.onclick = async (e) => {
+    const b = e.target.closest('[data-revoke]');
+    if (!b || !confirm('Revoke this key? Anything using it stops working.')) return;
+    await api(`keys/${b.dataset.revoke}/revoke`, {});
+    await keysPage();
+  };
+}
+
 function notFound(why) {
   main.innerHTML = `<h1>Not found</h1><p class="muted">${why ? `${esc(plainWords(why).replace(/^./, (c) => c.toUpperCase()))}. ` : ''}There’s no page at this address.</p><p><a href="#/">Go to Mosaic’s home page</a></p>`;
 }
@@ -1269,9 +1312,13 @@ staleBar.querySelector('button').addEventListener('click', async () => {
 function showStaleBar() { staleBar.hidden = false; }
 function hideStaleBar() { staleBar.hidden = true; }
 
+// 'preview' (example data, reset before launch) or 'real'. The preview labels show only on the preview.
+let mode = 'preview';
+function setMode(m) { mode = m === 'real' ? 'real' : 'preview'; document.body.dataset.mode = mode; }
 async function poll() {
   try {
     const h = await get('head');
+    setMode(h.mode);
     live.classList.remove('off');
     setHeaderHeight();
     live.innerHTML = `Live${h.seq ? `<span class="seq"> · commit ${h.seq}</span>` : ''}`;
@@ -1299,6 +1346,6 @@ const setHeaderHeight = () => document.documentElement.style.setProperty('--hdr'
 window.addEventListener('resize', setHeaderHeight);
 setHeaderHeight();
 stampEntry();
-loadMe().then(route).then(() => { if (history.state?.key && scrolls[history.state.key]) window.scrollTo(0, scrolls[history.state.key]); });
+Promise.all([loadMe(), get('head').then((h) => setMode(h.mode)).catch(() => {})]).then(route).then(() => { if (history.state?.key && scrolls[history.state.key]) window.scrollTo(0, scrolls[history.state.key]); });
 poll();
 setInterval(poll, 3000);
