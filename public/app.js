@@ -557,12 +557,12 @@ async function proposalPage(num, viewRev) {
         <td>${c.new ? `<div class="to">${show(f, fv.after, t)}</div>` : changeHtml(f, fv.before, fv.after, t)}
           ${valueBy(c, fv.column)}
           ${cs.map(commentHtml).join('')}
-          ${me.current && !old ? `<details><summary>Comment on this</summary><form class="inline-form" data-change="${c.index}" data-col="${esc(fv.column)}"><textarea name="body" required></textarea><div><button class="btn">Comment</button></div><div class="err" hidden></div></form></details>` : ''}</td></tr>`; }).join('')}</tbody></table>` : ''}
+          ${me.current && !old ? `<details><summary>Comment on this</summary><form class="inline-form" data-change="${c.index}" data-col="${esc(fv.column)}"><textarea name="body"></textarea><div><button class="btn">Comment</button></div><div class="err" hidden></div></form></details>` : ''}</td></tr>`; }).join('')}</tbody></table>` : ''}
       ${c.raw && !c.fields ? schemaChange(c.raw, all) : ''}
     </div>`).join('')}
     <h2>Conversation</h2>
     ${p.comments.filter((c) => c.change === null).map(commentHtml).join('') || '<p class="muted">No comments yet.</p>'}
-    ${me.current ? `<form class="inline-form" data-change="" data-col=""><textarea name="body" placeholder="Comment on the whole proposal" required></textarea><div><button class="btn">Comment as ${esc(me.current.name)}</button></div><div class="err" hidden></div></form>` : ''}
+    ${me.current ? `<form class="inline-form" data-change="" data-col=""><textarea name="body" placeholder="Comment on the whole proposal"></textarea><div><button class="btn">Comment as ${esc(me.current.name)}</button></div><div class="err" hidden></div></form>` : ''}
     <h2>Revisions</h2>
     <p class="muted small">Open any revision to read it as it was.</p>
     <table><thead><tr><th class="n">Rev</th><th>By</th><th class="hide-narrow">How</th><th>When</th></tr></thead><tbody>
