@@ -2,11 +2,10 @@
 //
 // Texts are split into tokens: words, runs of spaces, single punctuation marks, and whole mentions ([[id|words]]),
 // so a mention is never cut in half. The shortest edit between the two token lists comes from Myers' diff (the one
-// git uses). Then two clean-ups make it read the way a person would describe the change:
-//   - a tiny unchanged gap (a space or a comma) between two changes joins them, so a rewritten sentence shows as one
-//     rewrite, not as scattered surviving words;
-//   - a short word swapped for a similar one is compared letter by letter, so fixing "recieve" shows only the two
-//     letters that moved.
+// git uses). Then one clean-up makes it read the way a person would describe the change: a tiny unchanged gap (a
+// space or a comma) between two changes joins them, so a rewritten sentence shows as one rewrite, not as scattered
+// surviving words. Changes are always whole words: a changed word shows as the old word struck and the new word
+// added, never as letter pieces.
 // Counts are characters people see (a mention counts its words, not its id), and characters, not bytes, so every
 // language counts the same.
 // Loaded by the page as a plain script and by the tests as a module; it sets globalThis.mosaicDiff.
@@ -90,22 +89,6 @@
     return ps;
   }
 
-  /** A short word swapped for a similar one: compare it letter by letter. */
-  function refine(ps) {
-    const out = [];
-    for (let i = 0; i < ps.length; i++) {
-      const [op, t] = ps[i];
-      const next = ps[i + 1];
-      if (op === '-' && next && next[0] === '+' && t.length <= 40 && next[1].length <= 40 && !/\s/.test(t.trim()) && !/\s/.test(next[1].trim()) && !t.includes('[[') && !next[1].includes('[[')) {
-        const ch = myers([...t], [...next[1]]);
-        const same = ch ? ch.filter(([o]) => o === '=').length : 0;
-        if (ch && same >= Math.ceil(Math.min([...t].length, [...next[1]].length) / 2)) { out.push(...pieces(ch)); i++; continue; }
-      }
-      out.push([op, t]);
-    }
-    return pieces(out);
-  }
-
   /**
    * What changed from a to b, as pieces [op, text] with op '=', '-' or '+', and how many characters were added and
    * removed. Two values that are not text are one whole value each.
@@ -118,7 +101,7 @@
     if (typeof a !== 'string' || typeof b !== 'string') ps = [...(x ? [['-', x]] : []), ...(y ? [['+', y]] : [])];
     else {
       const ops = myers(tokens(x), tokens(y));
-      ps = ops ? refine(tidy(pieces(ops))) : [['-', x], ['+', y]];
+      ps = ops ? tidy(pieces(ops)) : [['-', x], ['+', y]];
     }
     let added = 0, removed = 0;
     for (const [op, t] of ps) { if (op === '+') added += count(t); else if (op === '-') removed += count(t); }
