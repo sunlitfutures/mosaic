@@ -2,7 +2,7 @@
 // its history, what changed between two versions, what links to it, and the log of commits. Values come back
 // by column name, as the table names them now, so a renamed column still reads under its new name.
 import type pg from 'pg';
-import { bad } from './errors.ts';
+import { bad, MosaicError } from './errors.ts';
 import { ROW_ID } from './ids.ts';
 import { pointingAt } from './record.ts';
 import type { TypeSpec } from './schema.ts';
@@ -130,12 +130,39 @@ export async function linksHere(q: Q, id: unknown) {
 
 /** The commits, newest first: who, when, why, and how much each wrote. */
 export async function log(q: Q, opts: { limit?: number; before?: number } = {}) {
-  const r = await q.query<{ seq: string; hash: string; at: Date; person: string; name: string; kind: string; message: string; rows: string; tables: string }>(
+  const r = await q.query<{ seq: string; hash: string; at: Date; person: string; name: string; kind: string; message: string; rows: string; tables: string; authors: Person[] | null; proposal: number | null }>(
     `SELECT seq, hash, at, person, name, kind, message, jsonb_array_length(COALESCE(header_j->'versions', '[]')) AS rows,
-            jsonb_array_length(COALESCE(header_j->'types', '[]')) AS tables
+            jsonb_array_length(COALESCE(header_j->'types', '[]')) AS tables, header_j->'authors' AS authors, (header_j->'proposal'->>'num')::int AS proposal
        FROM ds.commits WHERE ($1::bigint IS NULL OR seq < $1) ORDER BY seq DESC LIMIT $2`,
     [opts.before ?? null, Math.min(Math.max(opts.limit ?? 50, 1), 500)]);
-  return r.rows.map((x) => ({ seq: Number(x.seq), hash: x.hash, at: x.at.toISOString(), by: { person: x.person, name: x.name }, kind: x.kind, why: x.message, rows: Number(x.rows), tables: Number(x.tables) }));
+  return r.rows.map((x) => ({
+    seq: Number(x.seq), hash: x.hash, at: x.at.toISOString(), by: { person: x.person, name: x.name }, authors: x.authors?.length ? x.authors : [{ person: x.person, name: x.name }],
+    proposal: x.proposal, kind: x.kind, why: x.message, rows: Number(x.rows), tables: Number(x.tables),
+  }));
+}
+
+type Person = { person: string; name: string };
+
+/** One commit whole: what it says, the proposal it merged, who merged it, everyone credited, and every row it changed. */
+export async function commit(q: Q, seq: unknown) {
+  if (!Number.isSafeInteger(seq) || (seq as number) < 1) throw bad('a commit is a number');
+  const c = (await q.query<{ seq: string; hash: string; parent: string | null; at: Date; person: string; name: string; kind: string; message: string; header_j: Record<string, unknown> }>(
+    'SELECT seq, hash, parent, at, person, name, kind, message, header_j FROM ds.commits WHERE seq = $1', [seq])).rows[0];
+  if (!c) throw new MosaicError(404, `no commit #${String(seq)}`);
+  const vs = (await q.query<{ record: string; version: number; op: string; type: string }>(
+    'SELECT record, version, op, type FROM ds.versions WHERE commit_seq = $1 ORDER BY type, record', [seq])).rows;
+  const tv = (await q.query<{ type: string; version: number }>('SELECT type, version FROM ds.type_versions WHERE commit_seq = $1 ORDER BY type', [seq])).rows;
+  const all = await specs(q);
+  const names = await titles(q, vs.map((v) => v.record));
+  const h = c.header_j;
+  const by = { person: c.person, name: c.name };
+  return {
+    seq: Number(c.seq), hash: c.hash, parent: c.parent, at: c.at.toISOString(), kind: c.kind, message: c.message, by,
+    merged_by: (h.merged_by as Person | undefined) ?? null, proposal: (h.proposal as { num: number; rev: number } | undefined) ?? null,
+    authors: (h.authors as Person[] | undefined)?.length ? h.authors as Person[] : [by],
+    records: vs.map((v) => ({ id: v.record, table: all.get(v.type)?.spec.name ?? v.type, title: names[v.record]?.title ?? v.record, version: v.version, op: v.op })),
+    tables: tv.map((t) => ({ id: t.type, name: all.get(t.type)?.spec.name ?? t.type, version: t.version })),
+  };
 }
 
 /** A short title for each row id: its first text column, for showing links by name. */

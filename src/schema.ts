@@ -25,6 +25,10 @@ export type FieldSpec = {
   options?: string[];
   /** A link or links column: the table (its id) it points at. */
   to?: string;
+  /** Optional limits, so silly values are refused: a number's or a date's smallest and largest, a text's or list's longest. */
+  min?: number | string;
+  max?: number | string;
+  max_length?: number;
 };
 
 export type TypeSpec = {
@@ -104,12 +108,33 @@ export function pointsAt(f: Pick<FieldSpec, 'datatype'>, v: unknown): string[] {
 }
 
 /** Why a value does not fit a column, or null when it fits. Whether a linked row exists is checked elsewhere. */
-export function valueProblem(f: Pick<FieldSpec, 'datatype' | 'options'>, v: unknown): string | null {
+export function valueProblem(f: Pick<FieldSpec, 'datatype' | 'options' | 'min' | 'max' | 'max_length'>, v: unknown): string | null {
+  return kindProblem(f, v) ?? limitProblem(f, v);
+}
+
+/** Whether a value is outside a column's own limits (min, max, max_length), once it is the right kind. */
+function limitProblem(f: Pick<FieldSpec, 'datatype' | 'min' | 'max' | 'max_length'>, v: unknown): string | null {
+  const n = f.datatype === 'number' || f.datatype === 'integer';
+  const d = f.datatype === 'date' || f.datatype === 'datetime';
+  if ((n && typeof v === 'number') || (d && typeof v === 'string')) {
+    const lo = f.min, hi = f.max;
+    if (lo !== undefined && hi !== undefined && (v < lo || v > hi)) return `between ${lo} and ${hi}`;
+    if (lo !== undefined && v < lo) return `${lo} or more`;
+    if (hi !== undefined && v > hi) return `${hi} or less`;
+  }
+  if (f.max_length !== undefined) {
+    if (typeof v === 'string' && [...v].length > f.max_length) return `at most ${f.max_length} characters (this is ${[...v].length})`;
+    if (Array.isArray(v) && v.length > f.max_length) return `at most ${f.max_length} items (this has ${v.length})`;
+  }
+  return null;
+}
+
+function kindProblem(f: Pick<FieldSpec, 'datatype' | 'options'>, v: unknown): string | null {
   if (hasNul(v)) return 'text without NUL characters';
   switch (f.datatype) {
-    case 'link': return typeof v === 'string' && ROW_ID.test(v) ? null : 'a row id (ten characters)';
+    case 'link': return typeof v === 'string' && ROW_ID.test(v) ? null : 'a link to one row (pick a row)';
     case 'links': return Array.isArray(v) && v.length >= 1 && v.length <= 1000 && v.every((x) => typeof x === 'string' && ROW_ID.test(x)) && new Set(v).size === v.length
-      ? null : 'a list of different row ids (ten characters each)';
+      ? null : 'links to different rows, at least one (pick rows)';
     case 'text': return typeof v === 'string' && v.length <= MAX_TEXT ? null : `text up to ${MAX_TEXT} characters`;
     case 'number': return typeof v === 'number' && Number.isFinite(v) ? null : 'a number';
     case 'integer': return Number.isSafeInteger(v) ? null : 'a whole number';
@@ -143,6 +168,22 @@ export function nearName(a: string, b: string): boolean {
 }
 
 /** Tables a new one may duplicate: a name alike, or most of its columns the same. Shown as a warning. */
+/** What a table change sets, by the part of the table it touches, so two changes to the same part can be told apart. */
+export function typeParts(spec: TypeSpec, op: In): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (op.op === 'type_edit') {
+    if (op.name !== undefined) out.name = JSON.stringify(spec.name);
+    if (op.description !== undefined) out.description = JSON.stringify(spec.description);
+  } else if (op.op === 'field_edit') {
+    const f = findField(spec, typeof op.field === 'string' ? op.field : '');
+    if (!f) return out;
+    for (const k of ['name', 'datatype', 'to', 'options', 'required', 'description', 'min', 'max', 'max_length'] as const) {
+      if (op[k] !== undefined) out[`${f.id}.${k}`] = JSON.stringify(f[k] ?? null);
+    }
+  }
+  return out;
+}
+
 export function lookAlikes(t: TypeSpec, others: TypeSpec[]): string[] {
   const names = new Set(t.fields.map((f) => f.name));
   const out: string[] = [];
@@ -179,6 +220,28 @@ function description(v: unknown, where: string): string {
   return v.trim();
 }
 
+/** A column's limits: numbers for number and integer columns, dates for date and time columns, a length for text and lists. */
+function limits(f: In, dt: Datatype, where: string, into: FieldSpec) {
+  const n = dt === 'number' || dt === 'integer';
+  const d = dt === 'date' || dt === 'datetime';
+  for (const k of ['min', 'max'] as const) {
+    const v = f[k];
+    if (v === undefined) continue;
+    if (v === null) { delete into[k]; continue; }
+    if (n && typeof v === 'number' && Number.isFinite(v)) into[k] = v;
+    else if (d && isDate(v)) into[k] = v;
+    else throw bad(`${where}: ${k} is ${n ? 'a number' : d ? 'a date like 2026-12-07' : 'only for number and date columns'}`);
+  }
+  if (into.min !== undefined && into.max !== undefined && into.min > into.max) throw bad(`${where}: min is bigger than max`);
+  if (f.max_length !== undefined) {
+    if (f.max_length === null) delete into.max_length;
+    else if ((dt === 'text' || dt === 'list' || dt === 'links') && Number.isSafeInteger(f.max_length) && (f.max_length as number) >= 1) into.max_length = f.max_length as number;
+    else throw bad(`${where}: max_length is a whole number of characters, for text and list columns`);
+  }
+  if (!n && !d) { delete into.min; delete into.max; }
+  if (dt !== 'text' && dt !== 'list' && dt !== 'links') delete into.max_length;
+}
+
 /** A link column must name the table it points at; until a change is done that may be a name, then its id. */
 function target(v: unknown, dt: Datatype, where: string): string | undefined {
   if (!isLinkType(dt)) { if (v !== undefined && v !== null) throw bad(`${where}: "to" is only for link and links columns`); return undefined; }
@@ -197,7 +260,8 @@ export function newField(f: In, where: string, gen: Gen = freshId): FieldSpec {
   if (opts) spec.options = opts;
   const to = target(f.to, dt, where);
   if (to) spec.to = to;
-  for (const k of Object.keys(f)) if (!['name', 'description', 'datatype', 'required', 'options', 'to', 'op', 'type'].includes(k)) throw bad(`${where}: unknown "${k}"`);
+  limits(f, dt, where, spec);
+  for (const k of Object.keys(f)) if (!['name', 'description', 'datatype', 'required', 'options', 'to', 'min', 'max', 'max_length', 'op', 'type'].includes(k)) throw bad(`${where}: unknown "${k}"`);
   return spec;
 }
 
@@ -234,7 +298,8 @@ export function editField(t: TypeSpec, op: In, where: string): TypeSpec {
   }
   if (op.required !== undefined) { if (typeof op.required !== 'boolean') throw bad(`${where}: required is true or false`); g.required = op.required; }
   if (op.description !== undefined) g.description = description(op.description, where);
-  for (const k of Object.keys(op)) if (!['op', 'type', 'field', 'name', 'datatype', 'to', 'options', 'required', 'description', 'base'].includes(k)) throw bad(`${where}: unknown "${k}"`);
+  limits(op, g.datatype, where, g);
+  for (const k of Object.keys(op)) if (!['op', 'type', 'field', 'name', 'datatype', 'to', 'options', 'required', 'description', 'min', 'max', 'max_length', 'base'].includes(k)) throw bad(`${where}: unknown "${k}"`);
   const next = { ...t, fields: t.fields.map((x) => (x.id === f.id ? g : x)) };
   checkUniqueNames(next);
   return next;
@@ -249,6 +314,6 @@ export function editType(t: TypeSpec, op: In, where: string): TypeSpec {
     next.name = n;
   }
   if (op.description !== undefined) next.description = description(op.description, where);
-  for (const k of Object.keys(op)) if (!['op', 'type', 'name', 'description'].includes(k)) throw bad(`${where}: unknown "${k}"`);
+  for (const k of Object.keys(op)) if (!['op', 'type', 'name', 'description', 'base'].includes(k)) throw bad(`${where}: unknown "${k}"`);
   return next;
 }

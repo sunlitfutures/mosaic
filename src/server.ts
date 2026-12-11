@@ -11,7 +11,7 @@ import { MosaicError, bad } from './errors.ts';
 import { logEvent, readerId, type Event } from './events.ts';
 import { ROW_ID } from './ids.ts';
 import * as proposals from './proposals.ts';
-import { diff, history, linksHere, log, row, rows, tables, titles } from './read.ts';
+import { commit, diff, history, linksHere, log, row, rows, tables, titles } from './read.ts';
 
 const pub = new URL('../public/', import.meta.url);
 const TYPES: Record<string, string> = { html: 'text/html; charset=utf-8', js: 'text/javascript; charset=utf-8', css: 'text/css; charset=utf-8', svg: 'image/svg+xml' };
@@ -62,15 +62,15 @@ function actor(me: Me): proposals.Actor {
 
 const publicMe = (me: Me) => ({ current: me.current, accounts: me.accounts });
 
-// New accounts from one address: a few an hour, so the preview can't be flooded.
+// New accounts from one address: a few an hour, so the preview can't be flooded. Only accounts actually made count,
+// so a typo or a taken username never uses up a turn; tries of any kind have a looser limit of their own.
 const signups = new Map<string, number[]>();
-function signupAllowed(ip: string): boolean {
+const signupTries = new Map<string, number[]>();
+function recent(m: Map<string, number[]>, ip: string): number[] {
   const now = Date.now();
-  const recent = (signups.get(ip) ?? []).filter((t) => now - t < 3_600_000);
-  if (recent.length >= 5) return false;
-  recent.push(now);
-  signups.set(ip, recent);
-  return true;
+  const r = (m.get(ip) ?? []).filter((t) => now - t < 3_600_000);
+  m.set(ip, r);
+  return r;
 }
 
 async function body(req: IncomingMessage): Promise<Record<string, unknown>> {
@@ -109,9 +109,10 @@ async function getApi(parts: string[], u: URLSearchParams, me: Me): Promise<unkn
     case 'diff': return diff(pool, id, int(u.get('from')), int(u.get('to')));
     case 'links': return linksHere(pool, id);
     case 'log': return log(pool, { limit: int(u.get('limit')), before: int(u.get('before')) });
+    case 'commit': return commit(pool, int(id ?? null));
     case 'titles': return titles(pool, (u.get('ids') ?? '').split(',').filter((x) => ROW_ID.test(x)).slice(0, 200));
     case 'proposals': return proposals.list(pool, { state: u.get('state') ?? undefined, person: u.get('person') ?? undefined, touches: u.get('touches') ?? undefined });
-    case 'proposal': return proposals.get(pool, int(id ?? null));
+    case 'proposal': return proposals.get(pool, int(id ?? null), { rev: int(u.get('rev')) });
     default: throw new MosaicError(404, 'no such path');
   }
 }
@@ -120,8 +121,12 @@ async function postApi(parts: string[], b: Record<string, unknown>, me: Me, ip: 
   const [what, id, action] = parts;
   switch (what) {
     case 'signup': {
-      if (!signupAllowed(ip)) throw new MosaicError(429, 'too many new accounts from here; try again in an hour');
+      if (recent(signups, ip).length >= 5) throw new MosaicError(429, 'five new accounts from here in the last hour is the most for now; try again later');
+      const tries = recent(signupTries, ip);
+      if (tries.length >= 30) throw new MosaicError(429, 'too many tries from here; wait a little and try again');
+      tries.push(Date.now());
       const a = await signup(pool, b);
+      recent(signups, ip).push(Date.now());
       const t = await newSession(pool, a.id);
       setSession(me, [...me.tokens, t], a.id);
       return { current: a, accounts: [...me.accounts, a] };
@@ -158,6 +163,8 @@ async function postApi(parts: string[], b: Record<string, unknown>, me: Me, ip: 
         case 'reject': return proposals.reject(pool, actor(me), num, b.reason);
         case 'withdraw': return proposals.withdraw(pool, actor(me), num);
         case 'comment': return proposals.comment(pool, actor(me), num, { body: b.body, change: b.change, column: b.column });
+        case 'revise': return proposals.revise(pool, actor(me), num, { message: b.message, changes: b.changes });
+        case 'decline': return proposals.decline(pool, actor(me), num, b.reason);
       }
     }
   }
@@ -201,6 +208,7 @@ function eventOf(req: IncomingMessage, parts: string[], q: URLSearchParams, me: 
   if (what === 'proposals' && o.checks) extra.checks_ok = o.checks.ok;
   if (action === 'merge' && o.commit) { extra.commit = o.commit.seq; }
   if (action === 'accept' && o.into) { extra.into = o.into; extra.rev = o.rev; }
+  if (action === 'revise' && o.rev) { extra.rev = o.rev; extra.checks_ok = o.checks?.ok; }
   const ids = action === 'merge' && o.commit ? o.commit.records.map((r: { id: string }) => r.id) : undefined;
   return { kind, account, reader: account ? null : reader, target, ids, ...base, detail: err ? { error: err.message } : Object.keys(extra).length ? extra : undefined };
 }
@@ -222,7 +230,8 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
     const parts = url.pathname.slice(5).split('/').filter(Boolean);
     let me: Me = { tokens: [], accounts: [], current: null, cookies: [] };
     const started = Date.now();
-    const ip = String(req.headers['x-forwarded-for'] ?? req.socket.remoteAddress ?? '').split(',')[0]!.trim();
+    // The proxy in front adds the address it saw last, so the last entry is the one a client can't make up.
+    const ip = (String(req.headers['x-forwarded-for'] ?? '').split(',').map((x) => x.trim()).filter(Boolean).pop() ?? req.socket.remoteAddress ?? '').trim();
     try {
       me = await whoIs(req);
       let out: unknown;

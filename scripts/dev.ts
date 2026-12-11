@@ -5,7 +5,7 @@ import { signup } from '../src/accounts.ts';
 import { startDb } from '../test/db.ts';
 import { seedExample } from './seed-example.ts';
 
-const t = await startDb();
+const t = await startDb({ testAdmin: false });
 await signup(t.db, { username: 'admin', name: 'Admin', password: 'admin-dev-only' }, { admin: true });
 await seedExample(t.db);
 process.env.DATABASE_URL = t.url;

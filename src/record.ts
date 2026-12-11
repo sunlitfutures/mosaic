@@ -61,7 +61,12 @@ type Rec = {
   orig: Map<string, string>;
   touched: boolean;
   changed: Set<string>;
+  /** The change (its index in the list) that last touched this row, so a problem can point at it. */
+  change?: number;
 };
+
+/** One thing wrong with a set of changes; change is the index of the change it is about, when there is one. */
+export type Problem = { status: number; message: string; change?: number };
 
 type Op = Record<string, unknown>;
 
@@ -75,8 +80,32 @@ export class Work {
   keys = new Map<string, string>();
   touchedTypes = new Set<string>();
   lookAlike: { name: string; like: string[] }[] = [];
+  /** When set, problems are collected here instead of stopping at the first, so people see everything to fix. */
+  problems: Problem[] | null = null;
+  /** The change being applied now. */
+  current: number | undefined;
 
   constructor(c: pg.PoolClient) { this.c = c; }
+
+  /** A problem: stop here, or note it and go on when collecting. */
+  fail(e: MosaicError, change?: number): void {
+    if (!this.problems) throw e;
+    if (!this.problems.some((p) => p.message === e.message)) this.problems.push(change === undefined ? { status: e.status, message: e.message } : { status: e.status, message: e.message, change });
+  }
+
+  /** A row as people know it: its table and its first text value, or its id when it has none. */
+  async label(r: Rec): Promise<string> {
+    const t = this.types.get(r.type);
+    if (!t) return r.id;
+    for (const f of t.spec.fields) {
+      if (f.datatype !== 'text') continue;
+      const h = r.fields.get(f.id);
+      if (!h) continue;
+      const v = await this.value(h);
+      if (typeof v === 'string' && v.trim()) return `${t.spec.name} "${v.trim().slice(0, 60)}${v.trim().length > 60 ? '...' : ''}"`;
+    }
+    return r.head === 0 ? `a new row in ${t.spec.name}${r.key ? ` ($${r.key})` : ''}` : `${t.spec.name} row ${r.id}`;
+  }
 
   async load() {
     const r = await this.c.query<{ type: string; version: number; spec: string }>(
@@ -195,19 +224,20 @@ async function put(w: Work, op: Op, where: string) {
     if (op.type !== undefined && w.type(op.type, where).id !== r.type) throw bad(`${where}: ${r.id} is a row of ${w.types.get(r.type)!.spec.name}; a row stays in its table`);
   }
   if (k) { w.keys.set(k, r.id); r.key = k; }
+  r.change = w.current;
   checkBase(op, r, where);
   const spec = w.types.get(r.type)!.spec;
   if (op.fields !== undefined) {
     if (!op.fields || typeof op.fields !== 'object' || Array.isArray(op.fields)) throw bad(`${where}: fields is {column: value}`);
     for (let [name, v] of Object.entries(op.fields as Record<string, unknown>)) {
       const f = findField(spec, name);
-      if (!f) throw bad(`${where}: ${spec.name} has no column "${name}" (columns: ${spec.fields.map((x) => x.name).join(', ')})`);
+      if (!f) { w.fail(bad(`${where}: ${spec.name} has no column "${name}" (columns: ${spec.fields.map((x) => x.name).join(', ')})`), w.current); continue; }
       if (v === null) { r.fields.delete(f.id); r.changed.add(f.id); continue; }
       // A link may name a row made earlier in this change by its key.
       if (f.datatype === 'link' && typeof v === 'string' && v.startsWith('$')) v = w.resolve(v, where);
       if (f.datatype === 'links' && Array.isArray(v)) v = v.map((x) => (typeof x === 'string' && x.startsWith('$') ? w.resolve(x, where) : x));
       const p = valueProblem(f, v);
-      if (p) throw bad(`${where}: ${f.name} must be ${p}`);
+      if (p) { w.fail(bad(`${where}: ${f.name} must be ${p}`), w.current); continue; }
       r.fields.set(f.id, w.put(v, where));
       r.changed.add(f.id);
     }
@@ -218,6 +248,7 @@ async function put(w: Work, op: Op, where: string) {
 
 async function restore(w: Work, op: Op, where: string) {
   const r = await w.rec(w.resolve(op.record, where), where);
+  r.change = w.current;
   checkBase(op, r, where);
   if (!Number.isSafeInteger(op.version)) throw bad(`${where}: version is the one to bring back`);
   const v = await w.c.query<{ type: string; op: string; fields_text: string }>('SELECT type, op, fields_text FROM ds.versions WHERE record = $1 AND version = $2', [r.id, op.version]);
@@ -232,6 +263,7 @@ async function restore(w: Work, op: Op, where: string) {
 
 async function del(w: Work, op: Op, where: string) {
   const r = await w.rec(w.resolve(op.record, where), where);
+  r.change = w.current;
   checkBase(op, r, where);
   if (!w.live(r)) throw bad(`${where}: ${r.id} is already deleted`);
   if (r.head === 0) { w.recs.delete(r.id); return; }
@@ -243,7 +275,41 @@ export async function applyOps(w: Work, ops: unknown, numbers?: number[]) {
   if (!Array.isArray(ops) || !ops.length) throw bad('changes is a list of at least one change');
   if (ops.length > MAX_OPS) throw bad(`at most ${MAX_OPS} changes in one commit; split it`);
   for (const [i, raw] of ops.entries()) {
-    const where = `change ${(numbers?.[i] ?? i) + 1}`;
+    const n = numbers?.[i] ?? i;
+    w.current = n;
+    try { await applyOne(w, raw, `change ${n + 1}`); } catch (e) {
+      if (!(e instanceof MosaicError) || !w.problems) throw e;
+      w.fail(e, n);
+    }
+  }
+  w.current = undefined;
+  try { w.checkTypeNames(); } catch (e) { if (e instanceof MosaicError) w.fail(e); else throw e; }
+  // A link column names the table it points at by its id, so renaming that table never breaks it.
+  for (const id of w.touchedTypes) {
+    const t = w.types.get(id)!;
+    t.spec = { ...t.spec, fields: t.spec.fields.map((f) => {
+      if (!isLinkType(f.datatype) || !f.to || w.types.has(f.to)) return f;
+      try { return { ...f, to: w.type(f.to, `table ${t.spec.name}, column ${f.name}: "to"`).id }; } catch (e) {
+        if (e instanceof MosaicError && w.problems) { w.fail(e); return f; }
+        throw e;
+      }
+    }) };
+  }
+}
+
+/** A table change names the version of the table it was read at, like a row edit, so two people never undo each other's table changes. */
+function checkTypeBase(op: Op, t: TypeState, where: string) {
+  if (t.head === 0 || t.touched) return;
+  if (op.base === undefined) {
+    throw new MosaicError(409, `${where}: say which version of table ${t.spec.name} this change is based on (base); it is at version ${t.head} now`, { code: 'base_needed', type: t.id, version: t.head });
+  }
+  if (!Number.isSafeInteger(op.base)) throw bad(`${where}: base is the version of the table you read`);
+  if (op.base !== t.head) {
+    throw new MosaicError(409, `${where}: table ${t.spec.name} changed since you read it: it is at version ${t.head} now, not ${String(op.base)}. Read it again and redo the change.`, { code: 'table_changed', type: t.id, version: t.head, base: op.base });
+  }
+}
+
+async function applyOne(w: Work, raw: unknown, where: string) {
     if (!raw || typeof raw !== 'object') throw bad(`${where}: a change is an object with "op"`);
     const op = raw as Op;
     switch (op.op) {
@@ -260,7 +326,7 @@ export async function applyOps(w: Work, ops: unknown, numbers?: number[]) {
         t.was = undefined;
         break;
       }
-      case 'type_edit': { const t = w.type(op.type, where); w.touchType(t, editType(t.spec, op, where)); break; }
+      case 'type_edit': { const t = w.type(op.type, where); checkTypeBase(op, t, where); w.touchType(t, editType(t.spec, op, where)); break; }
       case 'field_add': {
         const t = w.type(op.type, where);
         const f = newField(op, where);
@@ -269,42 +335,35 @@ export async function applyOps(w: Work, ops: unknown, numbers?: number[]) {
         w.touchType(t, spec);
         break;
       }
-      case 'field_edit': { const t = w.type(op.type, where); w.touchType(t, editField(t.spec, op, where)); break; }
+      case 'field_edit': { const t = w.type(op.type, where); checkTypeBase(op, t, where); w.touchType(t, editField(t.spec, op, where)); break; }
       default: throw bad(`${where}: unknown op "${String(op.op)}" (put, delete, restore, type_add, type_edit, field_add, field_edit)`);
     }
-  }
-  w.checkTypeNames();
-  // A link column names the table it points at by its id, so renaming that table never breaks it.
-  for (const id of w.touchedTypes) {
-    const t = w.types.get(id)!;
-    t.spec = { ...t.spec, fields: t.spec.fields.map((f) => (isLinkType(f.datatype) && f.to && !w.types.has(f.to) ? { ...f, to: w.type(f.to, `table ${t.spec.name}, column ${f.name}: "to"`).id } : f)) };
-  }
 }
 
 // ---- checks at the end of a commit ------------------------------------------------------------------------
 
 /** A row as it will stand: required columns there, every value fits, every link and mention points at a real row. */
-async function checkRecord(w: Work, r: Rec, deep: boolean) {
+async function checkRecord(w: Work, r: Rec, deep: boolean, fail: (e: MosaicError) => void = (e) => w.fail(e, r.change)) {
   const t = w.types.get(r.type)!;
-  const where = `row ${r.id}${r.key ? ` ($${r.key})` : ''} (${t.spec.name})`;
+  const where = await w.label(r);
   // Values of a column the table no longer has are not carried into a new version (they stay in its history).
   for (const fid of [...r.fields.keys()]) if (!t.spec.fields.some((f) => f.id === fid)) r.fields.delete(fid);
   for (const f of t.spec.fields) {
     const h = r.fields.get(f.id);
     if (!h) {
-      if (f.required) throw bad(`${where}: ${f.name} is required`);
+      if (f.required) fail(bad(`${where}: ${f.name} is required`));
       continue;
     }
     if (!deep && !r.changed.has(f.id)) continue;
     const v = await w.value(h);
     const p = valueProblem(f, v);
-    if (p) throw bad(`${where}: ${f.name} must be ${p} (it holds ${JSON.stringify(v).slice(0, 80)})`);
+    if (p) { fail(bad(`${where}: ${f.name} must be ${p} (it holds ${JSON.stringify(v).slice(0, 80)})`)); continue; }
     for (const id of pointsAt(f, v)) {
       const target = await w.rec(id, `${where}: ${f.name}`, false);
       const what = isLinkType(f.datatype) ? 'points at' : 'mentions';
-      if (!w.live(target) || (target.head === 0 && !target.touched)) throw bad(`${where}: ${f.name} ${what} ${id}, which is not a row`);
+      if (!w.live(target) || (target.head === 0 && !target.touched)) { fail(bad(`${where}: ${f.name} ${what} ${id}, which is not a row (or is deleted)`)); continue; }
       if (isLinkType(f.datatype) && target.type !== f.to) {
-        throw bad(`${where}: ${f.name} must point at a row of ${w.types.get(f.to!)?.spec.name}, not ${w.types.get(target.type)?.spec.name}`);
+        fail(bad(`${where}: ${f.name} must point at a row of ${w.types.get(f.to!)?.spec.name}, not ${w.types.get(target.type)?.spec.name}`));
       }
     }
   }
@@ -352,12 +411,14 @@ export async function finish(w: Work): Promise<void> {
   for (const id of w.touchedTypes) {
     const t = w.types.get(id)!;
     if (t.head === 0) continue;
+    const broken: string[] = [];
     for (const rid of await untouchedOfType(w, id)) {
       const r = await w.rec(rid, 'check');
-      try { await checkRecord(w, r, true); } catch (e) {
-        if (e instanceof MosaicError) throw bad(`this table change would break rows already there, so it is refused: ${e.message}. Change those rows in the same commit, or change the table another way.`);
-        throw e;
-      }
+      await checkRecord(w, r, true, (e) => { broken.push(e.message); });
+      if (broken.length >= 6) break;
+    }
+    if (broken.length) {
+      w.fail(bad(`this change to table ${t.spec.name} would break rows already there: ${broken.slice(0, 5).join('; ')}${broken.length > 5 ? '; and more' : ''}. Change those rows in the same proposal, or change the table another way.`));
     }
   }
   // Nothing may point at a deleted row: a row others link to or mention stays until they change.
@@ -373,7 +434,8 @@ export async function finish(w: Work): Promise<void> {
         for (const f of t.spec.fields) { const h = other.fields.get(f.id); if (h && pointsAt(f, await w.value(h)).includes(r.id)) still = true; }
         if (!still) continue;
       }
-      throw bad(`row ${r.id} cannot be deleted: ${p.record} (${p.type}) ${p.how === 'link' ? 'links to' : 'mentions'} it in ${p.field}. Change that first, in the same commit or before.`);
+      const by = await w.label(await w.rec(p.record, 'check'));
+      w.fail(bad(`${await w.label(r)} can't be deleted: ${by} ${p.how === 'link' ? 'links to' : 'mentions'} it in ${p.field}. Change that first, in the same proposal or before.`), r.change);
     }
   }
 }
