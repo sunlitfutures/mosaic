@@ -105,7 +105,7 @@ async function titlesFor(ids) { const u = [...new Set(ids)]; return u.length ? g
 // Names of rows a proposal makes, by their key ($br), so a link to one reads "Brazil (new)".
 let newRowNames = {};
 const rowLink = (id, t) => id.startsWith('$') ? `${esc(newRowNames[id] ?? id)} <span class="kind">new</span>`
-  : `<a href="#/r/${id}">${esc(t?.[id]?.title ?? id)}</a>${t?.[id]?.deleted ? ' <span class="deleted">(deleted)</span>' : ''}`;
+  : `<a href="#/r/${encodeURIComponent(id)}">${esc(t?.[id]?.title ?? id)}</a>${t?.[id]?.deleted ? ' <span class="deleted">(deleted)</span>' : ''}`;
 
 function show(f, v, t) {
   if (v == null || v === '') return '<span class="muted">—</span>';
@@ -114,7 +114,7 @@ function show(f, v, t) {
     case 'links': return Array.isArray(v) ? v.map((id) => rowLink(String(id), t)).join(', ') : esc(JSON.stringify(v));
     case 'list': return Array.isArray(v) ? v.map(esc).join(', ') : esc(JSON.stringify(v));
     case 'boolean': return v ? 'Yes' : 'No';
-    case 'url': return `<a href="${esc(v)}" rel="noopener noreferrer" target="_blank">${esc(v)}</a>`;
+    case 'url': return typeof v !== 'string' || !/^https?:\/\//i.test(v) ? esc(typeof v === 'string' ? v : JSON.stringify(v)) : `<a href="${esc(v)}" rel="noopener noreferrer" target="_blank">${esc(v)}</a>`;
     case 'number': case 'integer': return `<span class="mono">${esc(Math.abs(v) < 10000 ? String(v) : Number(v).toLocaleString())}</span>`;
     case 'text': return esc(v).replace(MENTION, (_, id, words) => `<a href="#/r/${id}">${words ? words : esc(t?.[id]?.title ?? id)}</a>`).replace(/\n/g, '<br>');
     default: return esc(typeof v === 'string' ? v : JSON.stringify(v));
@@ -563,9 +563,9 @@ function schemaChange(op, all) {
 
 function changeHead(c, label) {
   if (c.op === 'put' && c.new) return `<b>New row</b>${label ? ` ${esc(label)}` : ''} in <span class="kind">${esc(c.table ?? '?')}</span>`;
-  if (c.op === 'put') return `<b>Edit</b> <a href="#/r/${c.record}">${esc(c.title)}</a> <span class="kind">${esc(c.table)}</span> <span class="muted small">from version ${c.base ?? '?'}</span>`;
-  if (c.op === 'delete') return `<b>Delete</b> <a href="#/r/${c.record}">${esc(c.title ?? c.record)}</a> <span class="kind">${esc(c.table ?? '')}</span>`;
-  if (c.op === 'restore') return `<b>Restore</b> <a href="#/r/${c.record}">${esc(c.title ?? c.record)}</a> to version ${c.version}`;
+  if (c.op === 'put') return `<b>Edit</b> <a href="#/r/${encodeURIComponent(c.record)}">${esc(c.title)}</a> <span class="kind">${esc(c.table)}</span> <span class="muted small">from version ${esc(c.base ?? '?')}</span>`;
+  if (c.op === 'delete') return `<b>Delete</b> <a href="#/r/${encodeURIComponent(c.record)}">${esc(c.title ?? c.record)}</a> <span class="kind">${esc(c.table ?? '')}</span>`;
+  if (c.op === 'restore') return `<b>Restore</b> <a href="#/r/${encodeURIComponent(c.record)}">${esc(c.title ?? c.record)}</a> to version ${esc(c.version)}`;
   const what = { type_add: 'New table', field_add: 'New column in', type_edit: 'Change table', field_edit: `Change column ${esc(c.raw?.field ?? '')} in` }[c.op] ?? 'Change';
   return `<b>${what}</b> <span class="kind">${esc(c.table ?? '')}</span>`;
 }
