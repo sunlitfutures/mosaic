@@ -73,6 +73,8 @@ const publicMe = (me: Me) => ({ current: me.current, accounts: me.accounts });
 // so a typo or a taken username never uses up a turn; tries of any kind have a looser limit of their own.
 const signups = new Map<string, number[]>();
 const signupTries = new Map<string, number[]>();
+// Wrong passwords: a few an hour from one address and against one username, so a password can't be guessed.
+const signinMisses = new Map<string, number[]>();
 function recent(m: Map<string, number[]>, ip: string): number[] {
   const now = Date.now();
   const r = (m.get(ip) ?? []).filter((t) => now - t < 3_600_000);
@@ -161,7 +163,13 @@ async function postApi(parts: string[], b: Record<string, unknown>, me: Me, ip: 
       return { current: a, accounts: [...me.accounts, a] };
     }
     case 'signin': {
-      const a = await signin(pool, b.username, b.password);
+      const who = `u:${String(b.username ?? '').trim().toLowerCase()}`;
+      if (recent(signinMisses, ip).length >= 20 || recent(signinMisses, who).length >= 10) throw new MosaicError(429, 'too many wrong passwords; wait an hour and try again');
+      let a: Account;
+      try { a = await signin(pool, b.username, b.password); } catch (e) {
+        if (e instanceof MosaicError && e.status === 401) { recent(signinMisses, ip).push(Date.now()); recent(signinMisses, who).push(Date.now()); }
+        throw e;
+      }
       const already = me.accounts.find((x) => x.id === a.id);
       if (already) { setSession(me, me.tokens, a.id); return { current: a, accounts: me.accounts }; }
       const t = await newSession(pool, a.id);

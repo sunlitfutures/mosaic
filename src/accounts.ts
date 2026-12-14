@@ -180,7 +180,7 @@ export async function sessions(p: pg.Pool, tokens: string[]): Promise<{ token: s
   if (!tokens.length) return [];
   const hashes = tokens.map(tokenHash);
   const r = await p.query<Account & { token_hash: string }>(
-    `SELECT s.token_hash, a.id, a.username, a.name, a.admin FROM acct.sessions s JOIN acct.accounts a ON a.id = s.account WHERE s.token_hash = ANY($1)`, [hashes]);
+    `SELECT s.token_hash, a.id, a.username, a.name, a.admin FROM acct.sessions s JOIN acct.accounts a ON a.id = s.account WHERE s.token_hash = ANY($1) AND s.created_at > now() - interval '30 days'`, [hashes]);
   const by = new Map(r.rows.map((x) => [x.token_hash, row(x)]));
   return tokens.flatMap((t) => { const a = by.get(tokenHash(t)); return a ? [{ token: t, account: a }] : []; });
 }
