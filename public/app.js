@@ -1166,6 +1166,12 @@ async function proposeTablesPage(mode) {
   const names = all.map((t) => t.name);
   mode = ['table', 'column', 'rename'].includes(mode) ? mode : 'table';
   const tab = (m, label) => `<a href="#/propose?mode=${m}" class="${mode === m ? 'on' : ''}">${label}</a>`;
+  if (mode !== 'table' && !names.length) {
+    main.innerHTML = `<div class="crumbs"><a href="#/proposals">Proposals</a></div><h1>Propose table changes</h1>
+      <div class="tabs">${tab('table', 'New table')}${tab('column', 'New column')}${tab('rename', 'Rename or redescribe')}</div>
+      <p class="muted">Mosaic has no tables yet, so there is nothing to ${mode === 'column' ? 'add a column to' : 'rename'}. <a href="#/propose?mode=table">Propose the first table</a>.</p>`;
+    return;
+  }
   let body = '';
   if (mode === 'table') body = `<div data-type-add="0" class="stack" style="display:grid;gap:12px">
       <label data-part><span class="lab"><b>Table name</b> · what one row is, plural, like courts</span><input type="text" name="c0.tn"><span class="ferr err small" hidden></span></label>
