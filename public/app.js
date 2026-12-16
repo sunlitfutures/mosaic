@@ -216,6 +216,12 @@ function authPage(kind) {
 }
 
 function signupPage() {
+  if (me && me.signups_open === false) {
+    main.innerHTML = `<h1>Make an account</h1>
+      <p class="muted">New accounts are closed for now. They open once we can verify phone numbers by text.</p>
+      <p class="small">Have one? <a href="#/signin">Sign in</a></p>`;
+    return;
+  }
   let photo = null;
   main.innerHTML = `<h1>Make an account</h1>
     <p class="muted">Register with your real first and last name and a photo of yourself: they show with everything you propose. You verify your phone number with a code we text you; it is never shown to anyone. You can add your email later.</p>

@@ -67,7 +67,9 @@ function actor(me: Me): proposals.Actor {
   return { person: me.current.id, name: me.current.name, admin: me.current.admin };
 }
 
-const publicMe = (me: Me) => ({ current: me.current, accounts: me.accounts });
+// New accounts stay closed until phone numbers can be verified by a texted code. MOSAIC_SIGNUPS=open opens them.
+const SIGNUPS_OPEN = process.env.MOSAIC_SIGNUPS === 'open';
+const publicMe = (me: Me) => ({ current: me.current, accounts: me.accounts, signups_open: SIGNUPS_OPEN });
 
 // New accounts from one address: a few an hour, so the preview can't be flooded. Only accounts actually made count,
 // so a typo or a taken username never uses up a turn; tries of any kind have a looser limit of their own.
@@ -152,6 +154,7 @@ async function postApi(parts: string[], b: Record<string, unknown>, me: Me, ip: 
       break;
     }
     case 'signup': {
+      if (!SIGNUPS_OPEN) throw new MosaicError(403, 'new accounts are closed for now; they open once phone numbers can be verified');
       if (recent(signups, ip).length >= 5) throw new MosaicError(429, 'five new accounts from here in the last hour is the most for now; try again later');
       const tries = recent(signupTries, ip);
       if (tries.length >= 30) throw new MosaicError(429, 'too many tries from here; wait a little and try again');
