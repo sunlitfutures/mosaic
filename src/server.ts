@@ -33,6 +33,7 @@ const build = createHash('sha256').update([...files.values()].map((f) => f.body.
 // The command line, one file, and the script that installs it (README.md, "Command line").
 const cliFile = readFileSync(new URL('../cli/mosaic.mjs', import.meta.url));
 const installSh = readFileSync(new URL('../cli/install.sh', import.meta.url), 'utf8');
+const CLI_VERSION = /^const VERSION = '([^']+)';$/m.exec(cliFile.toString('utf8'))?.[1] ?? '0.0.0';
 const DEFAULT_URL = 'https://mosaic.sunlitfutures.com';
 
 const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 8 });
@@ -174,18 +175,23 @@ async function getApi(parts: string[], u: URLSearchParams, me: Me): Promise<unkn
     case 'account': return profile(pool, actor(me).person);
     case 'settings': return settings();
     case 'tables': return tables(pool);
-    case 'rows': return rows(pool, u.get('table') ?? '', { q: u.get('q') ?? undefined, limit: int(u.get('limit')), offset: int(u.get('offset')) });
+    case 'rows': return rows(pool, u.get('table') ?? '', { q: u.get('q') ?? undefined, limit: int(u.get('limit')), offset: int(u.get('offset')), where: u.getAll('where'), sort: u.get('sort') ?? undefined });
     case 'row': return row(pool, id, int(u.get('version')));
     case 'history': return history(pool, id);
     case 'diff': return diff(pool, id, int(u.get('from')), int(u.get('to')));
     case 'links': return linksHere(pool, id);
     case 'log': return log(pool, { limit: int(u.get('limit')), before: int(u.get('before')) });
     case 'commit': return commit(pool, int(id ?? null));
-    case 'search': return search(pool, u.get('q') ?? '', { limit: int(u.get('limit')) });
-    case 'cli': { actor(me); return loginRequest(pool, id); }
+    case 'search': return search(pool, u.get('q') ?? '', { limit: int(u.get('limit')), table: u.get('table') || undefined });
+    case 'cli': {
+      // The command line asks this at most once a day, to say when a newer one is out (mosaic update).
+      if (id === 'version') return { version: CLI_VERSION, url: '/cli/mosaic.mjs' };
+      actor(me);
+      return loginRequest(pool, id);
+    }
     case 'files': return fileInfo(pool, (u.get('ids') ?? '').split(','));
     case 'titles': return titles(pool, (u.get('ids') ?? '').split(',').filter((x) => ROW_ID.test(x)).slice(0, 200));
-    case 'proposals': return proposals.list(pool, { state: u.get('state') ?? undefined, person: u.get('person') ?? undefined, touches: u.get('touches') ?? undefined });
+    case 'proposals': return proposals.list(pool, { state: u.get('state') ?? undefined, person: u.get('person') ?? undefined, by: u.get('by') || undefined, touches: u.get('touches') ?? undefined, table: u.get('table') || undefined, limit: int(u.get('limit')) });
     case 'proposal': return proposals.get(pool, int(id ?? null), { rev: int(u.get('rev')) });
     default: throw new MosaicError(404, 'no such path');
   }

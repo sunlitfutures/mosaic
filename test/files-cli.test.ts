@@ -61,17 +61,17 @@ function mosaic(args: string[], opts: { key?: string } = { key }): Promise<Run> 
 test('upload prints the sha256 and name; the same bytes again are the same file; refusals say why', async () => {
   const r = await mosaic(['upload', 'ai-act.pdf']);
   assert.equal(r.code, 0, r.stderr);
-  assert.equal(r.stdout, `${sha(PDF)}  ai-act.pdf\n`);
+  assert.equal(r.stdout, `ai-act.pdf  ${PDF.length} bytes  ${sha(PDF)}\n`);
   const j = JSON.parse((await mosaic(['upload', 'ai-act.pdf', '--name', 'other.pdf', '--json'])).stdout);
   assert.deepEqual([j.sha256, j.name, j.type, j.size, j.existed], [sha(PDF), 'ai-act.pdf', 'application/pdf', PDF.length, true]);
   const h = await mosaic(['upload', 'page.html']);
   assert.equal(h.code, 1);
   assert.match(h.stderr, /\.html file is not taken/);
   const none = await mosaic(['upload', 'missing.pdf']);
-  assert.deepEqual([none.code, none.stderr], [1, "mosaic: can't read missing.pdf: no such file\n"]);
+  assert.deepEqual([none.code, none.stderr], [1, 'mosaic: no file at missing.pdf\n']);
   const out = await mosaic(['upload', 'ai-act.pdf'], {});
   assert.match(out.stderr, /not signed in/);
-  assert.match((await mosaic(['--help'])).stdout, /Files\n {2}upload <path> +Upload a file[^\n]*\n {2}download <sha256> +Download a file by its sha256/);
+  assert.match((await mosaic(['--help'])).stdout, /Files\n {2}upload <path>\.\.\. +Upload files[^\n]*\n {2}download <sha256> +Download a file by its sha256/);
 });
 
 test('propose --attach uploads a file and sets the column, for a new row and for an edit', async () => {
@@ -82,7 +82,7 @@ test('propose --attach uploads a file and sets the column, for a new row and for
   const num = Number(/Opened #(\d+)/.exec(r.stdout)![1]);
   const notes = sha(readFileSync(join(home, 'notes.md')));
   const shown = await mosaic(['proposal', String(num)]);
-  assert.match(shown.stdout, new RegExp(`text: ai-act.pdf \\(\\d+ bytes, ${sha(PDF).slice(0, 12)}\\); sources: notes.md`));
+  assert.match(shown.stdout, new RegExp(`\n +text: ai-act.pdf \\(\\d+ bytes, ${sha(PDF).slice(0, 12)}\\)\n +sources: notes.md`));
   const m = await merge(t.db, admin, num);
   const row = await mosaic(['show', m.commit.records[0]!.id]);
   assert.match(row.stdout, /text +ai-act.pdf \(\d+ bytes, [0-9a-f]{12}\)/);
