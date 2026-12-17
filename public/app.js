@@ -1646,18 +1646,21 @@ function logGroups(entries, items) {
   }
   return groups.map((g) => `<section class="loggroup" data-item="${esc(g.item ?? '')}"><div class="loghead">${logItemHead(g.item, items)}</div><div class="logbody">${g.entries.map(logEntryHtml).join('')}</div></section>`).join('');
 }
-function appendLog(box, entries, items) {
+// The log reads newest first: new steps join the top, earlier pages join the bottom.
+const newestFirst = (entries) => entries.slice().reverse();
+function prependLog(box, entries, items) {
   if (!entries.length) return;
-  const nearBottom = window.innerHeight + window.scrollY >= document.body.scrollHeight - 200;
-  const lastGroup = box.lastElementChild;
+  const h = document.body.scrollHeight;
+  const topGroup = box.querySelector('.loggroup');
   let i = 0;
-  if (lastGroup && lastGroup.dataset.item === (entries[0].item ?? '')) {
-    const body = lastGroup.querySelector('.logbody');
-    while (i < entries.length && (entries[i].item ?? '') === lastGroup.dataset.item) body.insertAdjacentHTML('beforeend', logEntryHtml(entries[i++]));
+  if (topGroup && topGroup.dataset.item === (entries[0].item ?? '')) {
+    while (i < entries.length && (entries[i].item ?? '') === topGroup.dataset.item) i++;
+    topGroup.querySelector('.logbody').insertAdjacentHTML('afterbegin', newestFirst(entries.slice(0, i)).map(logEntryHtml).join(''));
   }
   box.querySelector('.logempty')?.remove();
-  box.insertAdjacentHTML('beforeend', logGroups(entries.slice(i), items));
-  if (nearBottom) window.scrollTo({ top: document.body.scrollHeight });
+  box.insertAdjacentHTML('afterbegin', logGroups(newestFirst(entries.slice(i)), items));
+  // Someone reading further down keeps their place.
+  if (window.scrollY > 200) window.scrollBy(0, document.body.scrollHeight - h);
 }
 
 async function arbitrationPage(item) {
@@ -1671,38 +1674,36 @@ async function arbitrationPage(item) {
       <option value="">Everything</option>
       ${item && !items.some((x) => x.item === item) ? `<option value="${esc(item)}" selected>${esc(item)}</option>` : ''}
       ${items.map((x) => `<option value="${esc(x.item)}"${x.item === item ? ' selected' : ''}>${esc(label(x))} (${x.entries})</option>`).join('')}
-    </select></label>${log.entries.length > 5 ? '<button type="button" class="linkbtn small" id="lognewest">Jump to the newest</button>' : ''}</div>
-    ${log.more ? '<p><button type="button" class="btn" id="logolder">Show earlier steps</button></p>' : ''}
-    <div id="logbox">${log.entries.length ? logGroups(log.entries, log.items) : `<p class="muted logempty">${item ? 'Nothing logged for this yet.' : 'Nothing logged yet. Steps show here as Arbitration takes them.'}</p>`}</div>`;
+    </select></label></div>
+    <div id="logbox">${log.entries.length ? logGroups(newestFirst(log.entries), log.items) : `<p class="muted logempty">${item ? 'Nothing logged for this yet.' : 'Nothing logged yet. Steps show here as Arbitration takes them.'}</p>`}</div>
+    ${log.more ? '<p><button type="button" class="btn" id="logolder">Show earlier steps</button></p>' : ''}`;
   logState = { item: item || '', last: log.last, first: log.first, items: log.items };
   const box = document.getElementById('logbox');
   document.getElementById('logitem').onchange = (e) => { location.hash = `#/arbitration${e.target.value ? `?item=${encodeURIComponent(e.target.value)}` : ''}`; };
-  document.getElementById('lognewest')?.addEventListener('click', () => window.scrollTo({ top: document.body.scrollHeight, behavior: 'smooth' }));
   const older = document.getElementById('logolder');
   if (older) older.onclick = async () => {
     older.disabled = true;
     try {
       const page = await get(`arbitration/log?limit=200&before=${logState.first}${q}`);
       Object.assign(logState.items, page.items);
-      const h = document.body.scrollHeight;
-      // An earlier page that ends on the same item as the first group shown joins it.
-      const firstGroup = box.firstElementChild;
+      // An earlier page that ends on the same item as the bottom group shown joins it.
+      const groups = box.querySelectorAll('.loggroup');
+      const bottom = groups[groups.length - 1];
       let entries = page.entries;
-      if (firstGroup?.dataset.item !== undefined) {
+      if (bottom) {
         let j = entries.length;
-        while (j > 0 && (entries[j - 1].item ?? '') === firstGroup.dataset.item) j--;
-        firstGroup.querySelector('.logbody').insertAdjacentHTML('afterbegin', entries.slice(j).map(logEntryHtml).join(''));
+        while (j > 0 && (entries[j - 1].item ?? '') === bottom.dataset.item) j--;
+        bottom.querySelector('.logbody').insertAdjacentHTML('beforeend', newestFirst(entries.slice(j)).map(logEntryHtml).join(''));
         entries = entries.slice(0, j);
       }
-      box.insertAdjacentHTML('afterbegin', logGroups(entries, logState.items));
-      window.scrollBy(0, document.body.scrollHeight - h);
+      box.insertAdjacentHTML('beforeend', logGroups(newestFirst(entries), logState.items));
       logState.first = page.first ?? logState.first;
       if (page.more) older.disabled = false; else older.closest('p').remove();
     } catch (x) { older.disabled = false; older.insertAdjacentHTML('afterend', `<span class="err small"> ${esc(x.message)}</span>`); }
   };
 }
 
-// Called by the page's own poll while #/arbitration is open: new steps join the bottom.
+// Called by the page's own poll while #/arbitration is open: new steps join the top.
 async function arbitrationTick() {
   if (!logState || current !== 'arbitration') return;
   const box = document.getElementById('logbox');
@@ -1712,7 +1713,7 @@ async function arbitrationTick() {
   if (s !== logState) return;
   Object.assign(s.items, page.items);
   s.last = page.last;
-  appendLog(box, page.entries, s.items);
+  prependLog(box, page.entries, s.items);
 }
 
 // ---- a person's page --------------------------------------------------------------------------------------------
