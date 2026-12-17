@@ -34,21 +34,33 @@ Every action is one transaction under the canon's lock, so two merges at once ca
 
 ## Accounts (preview)
 
-Anyone can read Mosaic without an account, and anyone can make one. An account is a username, a real name shown with everything it does, a profile photo, an email and a password stored only as a scrypt hash. A browser can be signed in to several accounts and switch between them. A new account may open one proposal a minute. Emailed sign-in codes replace passwords when accounts are built for real.
+Anyone can read Mosaic without an account, and anyone can make one. An account is a username, a real name shown with everything it does, a profile photo, an email and a password stored only as a scrypt hash. A browser can be signed in to several accounts and switch between them. A new account may open one proposal a minute.
+
+People sign in with their username and password, or with a code sent to their email: enter the email, get a code, enter it (`POST /api/signin/code` with `{"email"}`, then `POST /api/signin` with `{"email", "code"}`). Asking for a code for an email no account has answers as if one did, and sends nothing.
+
+## Emailed codes
+
+Mosaic emails a 6-digit code to prove an email is yours, after signing up or changing it, and to sign in without a password.
+
+- **Verify your email.** Signing up sends a code. Until it comes back, the account can read and sign in, but nobody can vouch for it, so it can't write. Its page says so, and the vouch API refuses with "<name> hasn't verified their email yet; you can vouch for them once they do". The database holds the same rule. Enter the code on the account page (`POST /api/email/verify` with `{"code"}`), or ask for another (`POST /api/email/send`). A key can't do either.
+- **Changing your email** sends a code to the new one. The old one stays until the new one's code comes back; giving the old one again drops the change.
+- **Accounts from before** with an email that isn't verified keep their vouch and keep writing; their account page asks them to verify. Accounts with no email, like the admin account, have nothing to verify.
+- **Codes** work for 15 minutes and die after 5 wrong tries. Asking for a new one makes the older one useless. An account gets at most one code a minute and 10 an hour, and so does each address. A code is kept only as a scrypt hash (`acct.email_codes`, sql/10-email-codes.sql), and never goes in the event log. A sign-in code also proves the email.
+- **Sending** goes through [Resend](https://resend.com) when `RESEND_API_KEY` is set, from `MOSAIC_MAIL_FROM` (default `Mosaic <no-reply@sunlitfutures.com>`). Without a key, a dev server and the tests print each code on the server's console instead, and say so on startup. In production (`NODE_ENV=production`) without a key, nothing is sent or printed: signing up works, but verifying and signing in by code don't.
 
 ## Registering
 
-A new account needs a username, a first and last name, a profile photo, a password and an email. One email belongs to one account, whatever its case. The name and photo show with everything the account does; the email is shown only to the account itself and never goes in the event log. It can be changed from the account page but not removed.
+A new account needs a username, a first and last name, a profile photo, a password and an email, which it then verifies with an emailed code. One email belongs to one account, whatever its case. The name and photo show with everything the account does; the email is shown only to the account itself and never goes in the event log. It can be changed from the account page, once the new one is verified, but not removed.
 
 ## Vouching
 
-To propose, suggest, comment, accept, withdraw or do anything else to proposals, an account needs a vouch from an account that is already vouched. The admin account is vouched from the start, so every vouch traces back to it. One vouch is enough.
+To propose, suggest, comment, accept, withdraw or do anything else to proposals, an account needs a vouch from an account that is already vouched. The admin account is vouched from the start, so every vouch traces back to it. One vouch is enough. Only an account whose email is verified can be vouched for.
 
 - **Every account has a page** (`#/people/<id>` on the site, `GET /api/person/<id>` in the API) with its name, photo, who vouched for it and its proposals. A new account shares its page with someone who knows it.
 - **Only a vouched account vouches**, never for itself, and once for each person: `POST /api/vouch/<id>`. A key can't vouch.
 - **Vouches are kept like the canon.** Nothing changes or removes one. An admin account takes vouches back with `POST /api/vouch/<id>/revoke`, which adds a revoke beside each vouch for that account. Everyone vouched only through it loses their vouch too; anyone another vouched account vouched for keeps theirs.
 - **The database holds the same rules**: no vouching for yourself, only a vouched account vouches, only an admin account revokes. Who may write to proposals is checked by the app.
-- An unvouched account, signed in or with a key, is refused with: "to propose, suggest or comment you need a vouch from someone already vouched; share your page with someone who knows you". `GET /api/me` says whether the current account is vouched.
+- An unvouched account, signed in or with a key, is refused with: "to propose, suggest or comment you need a vouch from someone already vouched; share your page with someone who knows you", or, while its email isn't verified, told to verify it first. `GET /api/me` says whether the current account is vouched and whether its email is verified (`email_verified`, null when it has none).
 
 ## Keys for agents
 
@@ -114,7 +126,7 @@ Every command takes `--json` and then prints the API's own JSON; errors go to st
 Sign in
   login                 Sign in through the site; keeps a key for this computer
   logout                Forget this computer's key and revoke it
-  whoami                Who you are signed in as, and whether you are vouched
+  whoami                Who you are signed in as, and whether vouched and email verified
 
 Read
   tables                Every table and what it means
@@ -165,7 +177,7 @@ Each row's page lists everyone whose words or values are still in it, most first
 
 ## The event log
 
-Everything that happens is kept in `ev.events`, append-only like the canon, so later features (profiles, credit, how often data is used) can be built from real history. A write (signing up or in, proposing, merging, accepting, rejecting, withdrawing, commenting, vouching and taking a vouch back) names the account that made it, its target, the rows it touched, and the reason if it was refused. A read never names an account: it carries only a reader id, a hash with a salt that changes every day, so readers can be counted without a record of what any one person looked at. No IP address, full user agent or password is stored. An app can name itself in an `x-mosaic-client` header.
+Everything that happens is kept in `ev.events`, append-only like the canon, so later features (profiles, credit, how often data is used) can be built from real history. A write (signing up or in, proposing, merging, accepting, rejecting, withdrawing, commenting, vouching and taking a vouch back, each emailed code sent and each try at one) names the account that made it, its target, the rows it touched, and the reason if it was refused. A read never names an account: it carries only a reader id, a hash with a salt that changes every day, so readers can be counted without a record of what any one person looked at. Asking for a sign-in code names no account. No IP address, full user agent, password or code is stored. An app can name itself in an `x-mosaic-client` header.
 
 ## Try the browse page
 

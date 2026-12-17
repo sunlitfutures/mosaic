@@ -82,7 +82,16 @@ test('login: the person approves the code on the site, and the key is saved for 
   assert.match(who.stdout, /Uno Example \(@uno\)/);
   assert.match(who.stdout, new RegExp(`/#/people/${uno.id}`));
   const j = JSON.parse((await mosaic(['whoami', '--json'])).stdout);
-  assert.deepEqual([j.account.id, j.vouched], [uno.id, false]);
+  assert.deepEqual([j.account.id, j.vouched, j.email_verified], [uno.id, false, null]);
+  assert.match(who.stdout, /Email: none on this account/);
+  // whoami says whether the email is verified, and what to do when it isn't.
+  await t.admin.query("UPDATE acct.accounts SET email = 'uno@example.com' WHERE id = $1", [uno.id]);
+  const unverified = await mosaic(['whoami']);
+  assert.match(unverified.stdout, new RegExp(`Email: not verified yet\\. Enter the code we emailed you on your account page: ${srv.base}/#/account`));
+  assert.match(unverified.stdout, /Not vouched yet, and your email isn't verified/);
+  await t.admin.query('UPDATE acct.accounts SET email_verified_at = now() WHERE id = $1', [uno.id]);
+  assert.match((await mosaic(['whoami'])).stdout, /Email: verified\./);
+  assert.equal(JSON.parse((await mosaic(['whoami', '--json'])).stdout).email_verified, true);
 
   // Unvouched, a proposal is refused with what to do about it.
   writeFileSync(join(home, 'c.json'), JSON.stringify([{ op: 'put', type: 'places', fields: { name: 'Indonesia' } }]));

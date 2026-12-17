@@ -3,13 +3,15 @@
 // rejecting need an account that is vouched for (README.md, "Vouching"); a browser can be signed in to several
 // accounts and switch between them. Run:
 //   DATABASE_URL=postgres://... node src/server.ts  (PORT, default 8080; PUBLIC_URL, the address people reach it at,
-//   when the Host and X-Forwarded-Proto headers don't say it)
+//   when the Host and X-Forwarded-Proto headers don't say it; RESEND_API_KEY and MOSAIC_MAIL_FROM, src/mail.ts)
 import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import pg from 'pg';
-import { endSession, isVouched, keyAccount, listKeys, mustBeVouched, newKey, newSession, person, photoOf, profile, revokeKey, revokeVouches, sessions, signin, signup, updateProfile, vouch, type Account } from './accounts.ts';
+import { accountById, emailVerified, endSession, isVouched, keyAccount, listKeys, mustBeVouched, newKey, newSession, person, photoOf, profile, revokeKey, revokeVouches, sessions, signin, signup, updateProfile, vouch, type Account } from './accounts.ts';
 import { decideLogin, loginRequest, pollLogin, startLogin } from './cli-login.ts';
+import { accountByEmail, addressWait, checkCode, sendCode, type Purpose } from './email-codes.ts';
+import { mailerFromEnv } from './mail.ts';
 import { MosaicError, bad } from './errors.ts';
 import { logEvent, readerId, type Event } from './events.ts';
 import { ROW_ID } from './ids.ts';
@@ -31,6 +33,7 @@ const installSh = readFileSync(new URL('../cli/install.sh', import.meta.url), 'u
 const DEFAULT_URL = 'https://mosaic.sunlitfutures.com';
 
 const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 8 });
+const mailer = mailerFromEnv();
 const int = (v: string | null) => (v === null || v === '' ? undefined : Number.isInteger(Number(v)) ? Number(v) : NaN);
 
 // ---- who is asking -----------------------------------------------------------------------------------------
@@ -81,8 +84,10 @@ async function writer(me: Me): Promise<proposals.Actor> {
   return a;
 }
 
-/** Who is signed in here, and whether the current account is vouched for. */
-const meOut = async (current: Account | null, accounts: Account[]) => ({ current, accounts, vouched: current ? await isVouched(pool, current.id) : false });
+/** Who is signed in here, whether the current account is vouched for, and whether its email is verified (null: none). */
+const meOut = async (current: Account | null, accounts: Account[]) => ({
+  current, accounts, vouched: current ? await isVouched(pool, current.id) : false, email_verified: current ? await emailVerified(pool, current.id) : null,
+});
 
 // New accounts from one address: a few an hour, so the preview can't be flooded. Only accounts actually made count,
 // so a typo or a taken username never uses up a turn; tries of any kind have a looser limit of their own.
@@ -92,11 +97,33 @@ const signupTries = new Map<string, number[]>();
 const signinMisses = new Map<string, number[]>();
 // Command line sign-ins started from one address: plenty for anyone, too few to fill the table.
 const cliStarts = new Map<string, number[]>();
+// Emailed codes asked for from one address: one a minute and 10 an hour, like each account (src/email-codes.ts).
+const codeSends = new Map<string, number[]>();
 function recent(m: Map<string, number[]>, ip: string): number[] {
   const now = Date.now();
   const r = (m.get(ip) ?? []).filter((t) => now - t < 3_600_000);
   m.set(ip, r);
   return r;
+}
+
+/** Email a code, within this address's limits as well as the account's. */
+async function emailCode(ip: string, account: string | null, purpose: Purpose) {
+  const r = recent(codeSends, ip);
+  const wait = addressWait(r);
+  if (wait) throw new MosaicError(429, wait);
+  // No account with that email: nothing is sent, but it counts the same, and the answer looks the same.
+  const out = account ? await sendCode(pool, mailer.mail, account, purpose) : null;
+  r.push(Date.now());
+  return out;
+}
+
+/** Sign a browser in to an account, keeping the others it is signed in to. */
+async function signInAs(me: Me, a: Account) {
+  const already = me.accounts.find((x) => x.id === a.id);
+  if (already) { setSession(me, me.tokens, a.id); return meOut(a, me.accounts); }
+  const t = await newSession(pool, a.id);
+  setSession(me, [...me.tokens, t], a.id);
+  return meOut(a, [...me.accounts, a]);
 }
 
 async function body(req: IncomingMessage): Promise<Record<string, unknown>> {
@@ -162,10 +189,25 @@ async function getApi(parts: string[], u: URLSearchParams, me: Me): Promise<unkn
 async function postApi(parts: string[], b: Record<string, unknown>, me: Me, ip: string, origin: string): Promise<unknown> {
   const [what, id, action] = parts;
   // A key acts only within its account: it can't sign in or out, switch, or make and revoke keys.
-  if (me.key && ['signup', 'signin', 'switch', 'signout', 'keys', 'account'].includes(what ?? '')) throw new MosaicError(403, 'a key can propose, suggest, comment and the like, but not manage accounts or keys; do that signed in on the site');
+  if (me.key && ['signup', 'signin', 'switch', 'signout', 'keys', 'account', 'email'].includes(what ?? '')) throw new MosaicError(403, 'a key can propose, suggest, comment and the like, but not manage accounts or keys; do that signed in on the site');
   if (me.key && what === 'vouch') throw new MosaicError(403, 'a key can’t vouch for anyone; vouch signed in on the site');
   switch (what) {
-    case 'account': return updateProfile(pool, actor(me).person, b);
+    case 'account': {
+      // A new email gets a code at once; the change is saved even when the code can't go out yet (they can resend).
+      const a = actor(me);
+      const was = (await profile(pool, a.person)).email_new;
+      const pr = await updateProfile(pool, a.person, b);
+      if (!pr.email_new || pr.email_new === was) return pr;
+      try { await emailCode(ip, a.person, 'verify'); return { ...pr, code_sent: true }; }
+      catch (e) { if (e instanceof MosaicError) return { ...pr, code_sent: false, code_error: e.message }; throw e; }
+    }
+    case 'email': {
+      // Verifying your email: ask for a code (again), then send it back. Signed in on the site, never with a key.
+      const a = actor(me);
+      if (id === 'send' && !action) return { ...(await emailCode(ip, a.person, 'verify'))! };
+      if (id === 'verify' && !action) { await checkCode(pool, a.person, 'verify', b.code); return { ...(await profile(pool, a.person)), ...(await meOut(me.current, me.accounts)) }; }
+      break;
+    }
     case 'keys': {
       const a = actor(me);
       if (id && action === 'revoke') return revokeKey(pool, a.person, id);
@@ -188,21 +230,36 @@ async function postApi(parts: string[], b: Record<string, unknown>, me: Me, ip: 
       recent(signups, ip).push(Date.now());
       const t = await newSession(pool, a.id);
       setSession(me, [...me.tokens, t], a.id);
-      return meOut(a, [...me.accounts, a]);
+      // The code to verify the email. The account is made either way; a code that can't go out now can be resent.
+      let code_sent = false;
+      try { await emailCode(ip, a.id, 'verify'); code_sent = true; } catch (e) { if (!(e instanceof MosaicError)) console.error(e); }
+      return { ...(await meOut(a, [...me.accounts, a])), code_sent };
     }
     case 'signin': {
-      const who = `u:${String(b.username ?? '').trim().toLowerCase()}`;
-      if (recent(signinMisses, ip).length >= 20 || recent(signinMisses, who).length >= 10) throw new MosaicError(429, 'too many wrong passwords; wait an hour and try again');
+      // By email: {email} sends a code to it (signin/code), then {email, code} signs in. Otherwise a username and password.
+      if (id === 'code' && !action) {
+        const email = String(b.email ?? '').trim().toLowerCase();
+        if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email) || email.length > 254) throw bad('that doesn’t look like an email address');
+        await emailCode(ip, await accountByEmail(pool, email), 'signin');
+        return { to: email, expires_in: 900 };
+      }
+      if (id) break;
+      const byCode = b.code !== undefined;
+      const who = byCode ? `e:${String(b.email ?? '').trim().toLowerCase()}` : `u:${String(b.username ?? '').trim().toLowerCase()}`;
+      if (recent(signinMisses, ip).length >= 20 || recent(signinMisses, who).length >= 10) throw new MosaicError(429, byCode ? 'too many wrong codes; wait an hour and try again' : 'too many wrong passwords; wait an hour and try again');
       let a: Account;
-      try { a = await signin(pool, b.username, b.password); } catch (e) {
-        if (e instanceof MosaicError && e.status === 401) { recent(signinMisses, ip).push(Date.now()); recent(signinMisses, who).push(Date.now()); }
+      try {
+        if (byCode) {
+          const aid = await accountByEmail(pool, String(b.email ?? '').trim());
+          if (!aid) throw new MosaicError(410, 'no code is waiting for this; ask for a new one');
+          await checkCode(pool, aid, 'signin', b.code);
+          a = (await accountById(pool, aid))!;
+        } else a = await signin(pool, b.username, b.password);
+      } catch (e) {
+        if (e instanceof MosaicError && (e.status === 401 || (byCode && e.status === 400 && /wrong/.test(e.message)))) { recent(signinMisses, ip).push(Date.now()); recent(signinMisses, who).push(Date.now()); }
         throw e;
       }
-      const already = me.accounts.find((x) => x.id === a.id);
-      if (already) { setSession(me, me.tokens, a.id); return meOut(a, me.accounts); }
-      const t = await newSession(pool, a.id);
-      setSession(me, [...me.tokens, t], a.id);
-      return meOut(a, [...me.accounts, a]);
+      return signInAs(me, a);
     }
     case 'switch': {
       const a = me.accounts.find((x) => x.id === b.account);
@@ -265,6 +322,8 @@ async function postApi(parts: string[], b: Record<string, unknown>, me: Me, ip: 
 // The page polls these to stay current; they say nothing about what anyone read or did.
 const QUIET = new Set(['head', 'me', 'titles', 'photo', 'account', 'cli']);
 const WRITES: Record<string, string> = { signup: 'signup', signin: 'signin', switch: 'switch', signout: 'signout', proposals: 'propose', account: 'account_update', vouch: 'vouch' };
+// Emailed codes: each one sent, and each try, right or wrong. Never the code, and never the email.
+const CODE_KINDS: Record<string, string> = { 'email/send': 'code_send', 'email/verify': 'email_verify', 'signin/code': 'code_send' };
 
 // Which app asked: its own name if it gives one (x-mosaic-client), else "browser", else the first word of its
 // user agent (like curl/8.5.0). Never the whole user agent, which could tell people apart.
@@ -277,7 +336,7 @@ function clientOf(req: IncomingMessage, me?: Me): string | null {
   return ua.split(/\s/)[0]?.slice(0, 60) || null;
 }
 
-function eventOf(req: IncomingMessage, parts: string[], q: URLSearchParams, me: Me, ip: string, out: unknown, status: number, ms: number, err?: MosaicError): Event | null {
+function eventOf(req: IncomingMessage, parts: string[], q: URLSearchParams, me: Me, ip: string, b: Record<string, unknown>, out: unknown, status: number, ms: number, err?: MosaicError): Event | null {
   const [what, id, action] = parts;
   if (!what) return null;
   const o = (out ?? {}) as Record<string, any>;
@@ -300,6 +359,11 @@ function eventOf(req: IncomingMessage, parts: string[], q: URLSearchParams, me: 
     return { kind, account, reader: account ? null : reader, target, ...base, detail };
   }
   // Writes name the account that made them, or for a refused sign-in or sign-up, only the reader id.
+  if (CODE_KINDS[`${what}/${id}`] && !action) {
+    // Asking for a sign-in code names no account: nobody is signed in, and the answer is the same for any email.
+    const account = what === 'email' ? (me.current?.id ?? null) : null;
+    return { kind: CODE_KINDS[`${what}/${id}`]!, account, reader: account ? null : reader, target: null, ...base, detail: err ? { error: err.message } : { purpose: what === 'email' ? 'verify' : 'signin' } };
+  }
   const account = (what === 'signup' || what === 'signin') ? (o.current?.id ?? null) : (me.current?.id ?? null);
   const kind = what === 'proposal' ? (action ?? 'proposal').replace(/[^a-z_]/g, '_') : what === 'keys' ? (action === 'revoke' ? 'key_revoke' : 'key_make')
     : what === 'vouch' ? (action === 'revoke' ? 'vouch_revoke' : 'vouch') : WRITES[what] ?? 'unknown';
@@ -310,6 +374,8 @@ function eventOf(req: IncomingMessage, parts: string[], q: URLSearchParams, me: 
   if (action === 'accept' && o.into) { extra.into = o.into; extra.rev = o.rev; }
   if (action === 'revise' && o.rev) { extra.rev = o.rev; extra.checks_ok = o.checks?.ok; }
   if (what === 'vouch' && !err) { extra.vouched = o.vouched; if (o.revoked) extra.revoked = o.revoked; }
+  if (what === 'signin' && !err) extra.by = b.code !== undefined ? 'code' : 'password';
+  if (typeof o.code_sent === 'boolean') extra.code_sent = o.code_sent;
   const ids = action === 'merge' && o.commit ? o.commit.records.map((r: { id: string }) => r.id) : undefined;
   return { kind, account, reader: account ? null : reader, target, ids, ...base, detail: err ? { error: err.message } : Object.keys(extra).length ? extra : undefined };
 }
@@ -345,6 +411,7 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
       return void res.end(ph.bytes);
     }
     let me: Me = { tokens: [], accounts: [], current: null, cookies: [] };
+    let b: Record<string, unknown> = {};
     const started = Date.now();
     // The proxy in front adds the address it saw last, so the last entry is the one a client can't make up.
     const ip = (String(req.headers['x-forwarded-for'] ?? '').split(',').map((x) => x.trim()).filter(Boolean).pop() ?? req.socket.remoteAddress ?? '').trim();
@@ -357,18 +424,19 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
         const origin = req.headers.origin;
         if (origin && new URL(origin).host !== req.headers.host) throw new MosaicError(403, 'requests come from this page only');
         if (!(req.headers['content-type'] ?? '').startsWith('application/json')) throw bad('send JSON');
-        out = await postApi(parts, await body(req), me, ip, originOf(req));
+        b = await body(req);
+        out = await postApi(parts, b, me, ip, originOf(req));
       } else throw new MosaicError(405, 'GET or POST');
       send(res, 200, 'application/json', JSON.stringify(out), me.cookies);
-      return record(eventOf(req, parts, url.searchParams, me, ip, out, 200, Date.now() - started));
+      return record(eventOf(req, parts, url.searchParams, me, ip, b, out, 200, Date.now() - started));
     } catch (e) {
       if (e instanceof MosaicError) {
         send(res, e.status, 'application/json', JSON.stringify({ error: e.message, detail: e.detail }), me.cookies);
-        return record(eventOf(req, parts, url.searchParams, me, ip, null, e.status, Date.now() - started, e));
+        return record(eventOf(req, parts, url.searchParams, me, ip, b, null, e.status, Date.now() - started, e));
       }
       console.error(e);
       send(res, 500, 'application/json', JSON.stringify({ error: 'something went wrong' }));
-      return record(eventOf(req, parts, url.searchParams, me, ip, null, 500, Date.now() - started, new MosaicError(500, 'something went wrong')));
+      return record(eventOf(req, parts, url.searchParams, me, ip, b, null, 500, Date.now() - started, new MosaicError(500, 'something went wrong')));
     }
   }
   if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, 'text/plain', 'GET only');
@@ -381,4 +449,4 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
 
 const port = Number(process.env.PORT ?? 8080);
 createServer((req, res) => { handle(req, res).catch(() => send(res, 500, 'text/plain', 'error')); })
-  .listen(port, () => console.log(`mosaic preview on :${port}, build ${build}`));
+  .listen(port, () => { console.log(`mosaic preview on :${port}, build ${build}`); console.log(mailer.note); });

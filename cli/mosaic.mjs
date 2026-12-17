@@ -61,6 +61,7 @@ async function api(ctx, path, body, { key = ctx.key } = {}) {
     let hint;
     if (r.status === 401 && key && /key is wrong or was revoked/.test(msg)) hint = process.env.MOSAIC_KEY ? 'Check MOSAIC_KEY.' : 'Run mosaic login.';
     if (r.status === 403 && /need a vouch/.test(msg) && ctx.saved?.account) hint = `Your page: ${ctx.url}/#/people/${ctx.saved.account.id}`;
+    if (r.status === 403 && /verify your email/.test(msg)) hint = `Your account page: ${ctx.url}/#/account`;
     throw new Fail(msg, { status: r.status, detail: out.detail, hint });
   }
   return out;
@@ -201,10 +202,14 @@ async function signedIn(ctx, key, me, from) {
   if (old?.from === 'login' && old.key !== key) await api(ctx, 'cli/logout', {}, { key: old.key }).catch(() => {});
   if (ctx.json) return out(JSON.stringify({ state: 'signed_in', url: ctx.url, account: me.current, vouched: me.vouched }));
   out(`Signed in to ${ctx.url} as ${me.current.name} (@${me.current.username}). The key is saved in ${configFile()}.`);
-  if (!me.vouched) out(vouchNote(ctx, me.current));
+  if (!me.vouched) out(vouchNote(ctx, me));
 }
 
-const vouchNote = (ctx, a) => `Not vouched yet: to propose, suggest or comment you need a vouch from someone already vouched. Share your page with someone who knows you: ${ctx.url}/#/people/${a.id}`;
+// An account whose email isn't verified yet can't be vouched for, so that comes first.
+const vouchNote = (ctx, me) => me.email_verified === false
+  ? `Not vouched yet, and your email isn't verified: enter the code we emailed you on your account page, ${ctx.url}/#/account, then get a vouch from someone already vouched.`
+  : `Not vouched yet: to propose, suggest or comment you need a vouch from someone already vouched. Share your page with someone who knows you: ${ctx.url}/#/people/${me.current.id}`;
+const emailLine = (ctx, v) => v === true ? 'Email: verified.' : v === false ? `Email: not verified yet. Enter the code we emailed you on your account page: ${ctx.url}/#/account` : 'Email: none on this account.';
 
 // ---- the commands ----------------------------------------------------------------------------------------------
 
@@ -235,13 +240,14 @@ The key shows on the site under Keys for agents, where you can revoke it.`,
     },
   },
   whoami: {
-    args: '', group: 'Sign in', summary: 'Who you are signed in as, and whether you are vouched',
+    args: '', group: 'Sign in', summary: 'Who you are signed in as, and whether vouched and email verified',
     run: async (ctx) => {
       needKey(ctx);
       const me = await get(ctx, 'me');
-      if (ctx.json) return printJson({ url: ctx.url, account: me.current, vouched: me.vouched, key: me.key?.label ?? null });
+      if (ctx.json) return printJson({ url: ctx.url, account: me.current, vouched: me.vouched, email_verified: me.email_verified ?? null, key: me.key?.label ?? null });
       out(`${me.current.name} (@${me.current.username})${me.current.admin ? ', admin' : ''} on ${ctx.url}`);
-      out(me.vouched ? 'Vouched: you can propose, suggest and comment.' : vouchNote(ctx, me.current));
+      out(emailLine(ctx, me.email_verified));
+      out(me.vouched ? 'Vouched: you can propose, suggest and comment.' : vouchNote(ctx, me));
     },
   },
   tables: {

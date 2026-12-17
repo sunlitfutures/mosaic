@@ -152,6 +152,8 @@ const avatar = (person, name, size = 24) => `<span class="avatar" style="width:$
 // Proposing, suggesting and commenting need an account that someone already vouched for.
 const canWrite = () => Boolean(me.current && me.vouched);
 const needSignIn = () => me.unknown ? `<div class="box">Mosaic can’t be reached right now, so it can’t tell whether you’re signed in. This page tries again by itself.</div>`
+  : me.current && me.email_verified === false && !me.vouched
+  ? `<div class="box">To propose, suggest or comment, first <a href="#/account">verify your email</a> with the code we sent you. Then you need a vouch from someone already vouched.</div>`
   : me.current
   ? `<div class="box">To propose, suggest or comment you need a vouch from someone already vouched. Share <a href="#/people/${esc(me.current.id)}">your page</a> with someone who knows you.</div>`
   : `<div class="box">To propose, suggest or comment, <a href="#/signin">sign in</a> or <a href="#/signup">make an account</a>.</div>`;
@@ -211,32 +213,115 @@ function wirePhoto(id, onPhoto) {
   };
 }
 
-function authPage(kind) {
-  const up = kind === 'signup';
-  if (up) return signupPage();
-  main.innerHTML = `<h1>${up ? 'Make an account' : 'Sign in'}</h1>
-    <p class="muted">${up ? `Your real name shows with everything you propose. ${mode === 'real' ? 'Mosaic uses a password for now; an emailed code will replace it.' : 'This preview uses a password; real Mosaic will sign you in with an emailed code.'}` : `Signing in adds an account to this browser. You can switch between accounts from the top right.`}</p>
-    <form class="stack" id="f">
-      <label>Username<input type="text" name="username" autocomplete="username" required></label>
-      ${up ? '<label>Your real name<input type="text" name="name" autocomplete="name" required></label>' : ''}
-      <label>Password${up ? ' <span class="hint">at least 8 characters</span>' : ''}<input type="password" name="password" autocomplete="${up ? 'new-password' : 'current-password'}" required></label>
-      <div><button class="btn primary">${up ? 'Make the account' : 'Sign in'}</button></div>
-      <div class="err" id="e" hidden></div>
-    </form>
-    <p class="small">${up ? 'Have one? <a href="#/signin">Sign in</a>' : 'New here? <a href="#/signup">Make an account</a>'}</p>`;
-  const f = document.getElementById('f');
+const goBack = () => { location.hash = sessionStorage.getItem('mosaic.back') || '#/'; };
+
+// Sign in with a username and password, or with a code sent to your email.
+function authPage(kind, by) {
+  if (kind === 'signup') return signupPage();
+  const byCode = by === 'code';
+  main.innerHTML = `<h1>Sign in</h1>
+    <p class="muted">Signing in adds an account to this browser. You can switch between accounts from the top right.</p>
+    ${byCode ? `<form class="stack" id="ef">
+        <label>Email <span class="hint">the one on your account</span><input type="email" name="email" autocomplete="email" required></label>
+        <div><button class="btn primary">Email me a code</button></div>
+        <div class="err" id="ee" hidden></div>
+      </form>
+      <form class="stack" id="cf" hidden>
+        <p id="cto"></p>
+        ${codeInput()}
+        <div><button class="btn primary">Sign in</button> <button type="button" class="btn" id="again">Send a new code</button> <span class="muted small" id="csent" hidden></span></div>
+        <div class="err" id="ce" hidden></div>
+      </form>
+      <p class="small"><a href="#/signin">Sign in with your password instead</a></p>`
+    : `<form class="stack" id="f">
+        <label>Username<input type="text" name="username" autocomplete="username" required></label>
+        <label>Password<input type="password" name="password" autocomplete="current-password" required></label>
+        <div><button class="btn primary">Sign in</button></div>
+        <div class="err" id="e" hidden></div>
+      </form>
+      <p class="small"><a href="#/signin?by=code">Sign in with a code sent to your email instead</a></p>`}
+    <p class="small">New here? <a href="#/signup">Make an account</a></p>`;
+  if (!byCode) {
+    const f = document.getElementById('f');
+    f.onsubmit = async (e) => {
+      e.preventDefault();
+      try { me = await api('signin', Object.fromEntries(new FormData(f))); drawAcct(); goBack(); }
+      catch (err) { showError(document.getElementById('e'), err.message); }
+    };
+    return;
+  }
+  const ef = document.getElementById('ef'), cf = document.getElementById('cf');
+  let email = '';
+  const ask = async (errEl) => {
+    const r = await api('signin/code', { email });
+    document.getElementById('cto').innerHTML = `If <b>${esc(r.to)}</b> is the email on a Mosaic account, a 6-digit code is on its way. Enter it here. It works for 15 minutes.`;
+  };
+  ef.onsubmit = async (e) => {
+    e.preventDefault();
+    email = String(new FormData(ef).get('email') ?? '').trim();
+    try { await ask(); ef.hidden = true; cf.hidden = false; cf.querySelector('input').focus(); }
+    catch (x) { showError(document.getElementById('ee'), x.message); }
+  };
+  document.getElementById('again').onclick = async () => {
+    try { await ask(); document.getElementById('ce').hidden = true; const m = document.getElementById('csent'); m.textContent = 'Sent'; m.hidden = false; }
+    catch (x) { showError(document.getElementById('ce'), x.message); }
+  };
+  cf.onsubmit = async (e) => {
+    e.preventDefault();
+    try { me = await api('signin', { email, code: new FormData(cf).get('code') }); drawAcct(); goBack(); }
+    catch (x) { showError(document.getElementById('ce'), x.message); }
+  };
+}
+
+// ---- emailed codes ----------------------------------------------------------------------------------------------
+
+const codeInput = () => `<label>Code <span class="hint">the 6 digits in the email</span><input type="text" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="7" required></label>`;
+
+// The box that asks for the code that verifies your email, with a way to send another. pr is GET /api/account.
+function verifyHtml(pr) {
+  const to = pr.email_new ?? pr.email;
+  const why = pr.email_new ? `Your email stays ${esc(pr.email ?? 'empty')} until you do.`
+    : me.vouched ? 'Your vouch stands meanwhile.' : 'Until you do, nobody can vouch for you, so you can read but not propose.';
+  return `<div class="box" id="verify"><h3>Verify your email</h3>
+    <p class="small">Enter the 6-digit code we emailed to <b>${esc(to)}</b>, or send a new one. ${why}</p>
+    <form class="stack" id="vf">
+      ${codeInput()}
+      <div><button class="btn primary">Verify</button> <button type="button" class="btn" id="resend">Send a new code</button> <span class="muted small" id="vsent" hidden></span></div>
+      <div class="err" id="ve" hidden></div>
+    </form></div>`;
+}
+function wireVerify(done) {
+  const f = document.getElementById('vf');
+  if (!f) return;
+  const err = document.getElementById('ve');
   f.onsubmit = async (e) => {
     e.preventDefault();
-    const d = Object.fromEntries(new FormData(f));
-    try { me = await api(kind, d); drawAcct(); location.hash = sessionStorage.getItem('mosaic.back') || '#/'; }
-    catch (err) { showError(document.getElementById('e'), err.message); }
+    try { await api('email/verify', { code: new FormData(f).get('code') }); await loadMe(); done(); }
+    catch (x) { showError(err, x.message); }
   };
+  document.getElementById('resend').onclick = async () => {
+    try { const r = await api('email/send', {}); err.hidden = true; const m = document.getElementById('vsent'); m.textContent = `Sent to ${r.to}`; m.hidden = false; }
+    catch (x) { showError(err, x.message); }
+  };
+}
+
+// Right after making an account: the code that verifies the email.
+async function verifyPage() {
+  if (!me.current) { main.innerHTML = `<h1>Verify your email</h1>${needSignIn()}`; return; }
+  const pr = await get('account');
+  if (pr.email_verified !== false && !pr.email_new) {
+    main.innerHTML = `<h1>Verify your email</h1><p>${pr.email ? 'Your email is verified.' : 'This account has no email to verify.'}</p><p><a href="${esc(sessionStorage.getItem('mosaic.back') || '#/')}">Go on</a></p>`;
+    return;
+  }
+  main.innerHTML = `<h1>Check your email</h1>${verifyHtml(pr)}
+    <p class="small">Wrong address? Change it on <a href="#/account">your account page</a>.</p>`;
+  wireVerify(goBack);
 }
 
 function signupPage() {
   let photo = null;
   main.innerHTML = `<h1>Make an account</h1>
-    <p class="muted">Register with your real first and last name and a photo of yourself: they show with everything you propose. Your email is never shown to anyone else. To propose, you then need a vouch from someone already vouched.</p>
+    <p class="muted">Register with your real first and last name and a photo of yourself: they show with everything you propose. Your email is never shown to anyone else; we send it a code to check it is yours. To propose, you then need a vouch from someone already vouched.</p>
     <form class="stack" id="f">
       <div class="row2"><label>First name<input type="text" name="first_name" autocomplete="given-name" required maxlength="60"></label>
         <label>Last name<input type="text" name="last_name" autocomplete="family-name" required maxlength="60"></label></div>
@@ -255,22 +340,24 @@ function signupPage() {
     e.preventDefault();
     if (!photo) return showError(err, 'add a profile photo of yourself');
     const d = Object.fromEntries(new FormData(f));
-    try { me = await api('signup', { ...d, photo }); drawAcct(); location.hash = sessionStorage.getItem('mosaic.back') || '#/'; }
+    try { me = await api('signup', { ...d, photo }); drawAcct(); location.hash = '#/verify'; }
     catch (x) { showError(err, x.message); }
   };
 }
 
-async function accountPage() {
+async function accountPage(note) {
   if (!me.current) { main.innerHTML = `<h1>Your account</h1>${needSignIn()}`; return; }
   const pr = await get('account');
   let photo;
   main.innerHTML = `<h1>Your account</h1>
     <p class="muted">@${esc(me.current.username)}${me.current.admin ? ' · admin' : ''}. Your name and photo show with everything you do. Your email is only ever shown to you. <a href="#/people/${me.current.id}">Your public page</a></p>
+    ${pr.email_verified === false || pr.email_new ? verifyHtml(pr) : ''}
+    ${note ? `<p class="err">${esc(note)}</p>` : ''}
     <form class="stack" id="af">
       <div><div class="label">Profile photo</div>${photoPicker('aph', pr.photo ? `/api/photo/${me.current.id}?t=${Date.now()}` : '')}</div>
       <div class="row2"><label>First name<input type="text" name="first_name" value="${esc(pr.first_name ?? '')}" maxlength="60" ${pr.first_name ? 'required' : ''}></label>
         <label>Last name<input type="text" name="last_name" value="${esc(pr.last_name ?? '')}" maxlength="60" ${pr.last_name ? 'required' : ''}></label></div>
-      <label>Email <span class="hint">never shown to anyone else</span><input type="email" name="email" autocomplete="email" value="${esc(pr.email ?? '')}" required></label>
+      <label>Email <span class="hint">never shown to anyone else; ${pr.email_new ? `waiting for the code sent to ${esc(pr.email_new)}` : pr.email_verified ? 'verified' : pr.email ? 'not verified yet' : 'a new one gets a code to check it'}</span><input type="email" name="email" autocomplete="email" value="${esc(pr.email ?? '')}" ${pr.email ? 'required' : ''}></label>
       <div><button class="btn primary">Save</button> <span class="muted small" id="saved" hidden>Saved</span></div>
       <div class="err" id="ae" hidden></div>
     </form>
@@ -284,9 +371,15 @@ async function accountPage() {
     const body = {};
     for (const k of ['first_name', 'last_name', 'email']) if ((d[k] ?? '') !== (pr[k] ?? '')) body[k] = d[k];
     if (photo) body.photo = photo;
-    try { await api('account', body); err.hidden = true; await loadMe(); document.getElementById('saved').hidden = false; }
-    catch (x) { showError(err, x.message); }
+    try {
+      const r = await api('account', body);
+      await loadMe();
+      // A new email: draw the page again with the box for its code.
+      if ('code_sent' in r) return accountPage(r.code_error ? `Saved, but the code couldn’t be sent: ${r.code_error}` : undefined);
+      err.hidden = true; document.getElementById('saved').hidden = false;
+    } catch (x) { showError(err, x.message); }
   };
+  wireVerify(() => accountPage());
 }
 
 // ---- tables, rows and the log ------------------------------------------------------------------------------------
@@ -1310,7 +1403,7 @@ async function route() {
   hideStaleBar();
   const params = new URLSearchParams(query ?? '');
   const parts = (path || '').split('/').filter(Boolean).map((x) => { try { return decodeURIComponent(x); } catch { return x; } });
-  if (parts[0] !== 'signin' && parts[0] !== 'signup') sessionStorage.setItem('mosaic.back', location.hash || '#/');
+  if (parts[0] !== 'signin' && parts[0] !== 'signup' && parts[0] !== 'verify') sessionStorage.setItem('mosaic.back', location.hash || '#/');
   for (const a of document.querySelectorAll('nav a')) a.classList.toggle('on', a.dataset.nav === ({ p: 'proposals', proposals: 'proposals', propose: 'proposals', log: 'log', commit: 'log', guide: 'guide' }[parts[0]] ?? (parts[0] === undefined || parts[0] === 't' || parts[0] === 'r' ? 'tables' : '')));
   const n = (x) => /^\d+$/.test(x ?? '') ? Number(x) : NaN;
   // ?v= and ?rev= are whole numbers from 1; anything else is a page that can't exist.
@@ -1332,7 +1425,8 @@ async function route() {
     else if (parts[0] === 'proposals' && parts.length === 1) await proposalsPage(params.get('state') ?? '', params.get('person'));
     else if (parts[0] === 'propose' && parts.length === 1) await proposeTablesPage(params.get('mode'));
     else if (parts[0] === 'guide' && parts.length === 1) await guidePage();
-    else if ((parts[0] === 'signin' || parts[0] === 'signup') && parts.length === 1) authPage(parts[0]);
+    else if ((parts[0] === 'signin' || parts[0] === 'signup') && parts.length === 1) authPage(parts[0], params.get('by'));
+    else if (parts[0] === 'verify' && parts.length === 1) await verifyPage();
     else if (parts[0] === 'log' && parts.length === 1) await logPage();
     else if (parts[0] === 'keys' && parts.length === 1) await keysPage();
     else if (parts[0] === 'cli' && parts[1] && parts.length === 2) await cliPage(parts[1]);
@@ -1360,13 +1454,15 @@ async function route() {
 async function personPage(id) {
   const [p, props] = await Promise.all([get(`person/${encodeURIComponent(id)}`), get(`proposals?person=${encodeURIComponent(id)}`)]);
   const self = me.current?.id === p.id;
-  const canVouch = canWrite() && !self && !p.vouched_by.some((x) => x.id === me.current.id);
+  const canVouch = canWrite() && !self && p.email_verified !== false && !p.vouched_by.some((x) => x.id === me.current.id);
   const canRevoke = me.current?.admin && p.vouched_by.length > 0;
   const by = p.vouched_by.map((x) => `<a href="#/people/${esc(x.id)}">${esc(x.name)}</a>`).join(', ');
   main.innerHTML = `<div class="person-head">${avatar(p.photo ? p.id : null, p.name, 64)}<div><h1>${esc(p.name)}</h1>
       <div class="muted small">@${esc(p.username)}${p.admin ? ' · admin' : ''}</div></div></div>
     <p>${p.admin ? 'An admin account, vouched from the start.' : by ? `Vouched by ${by}.` : 'Not vouched yet.'}</p>
-    ${self && !p.vouched ? `<div class="box">To propose, suggest or comment you need a vouch from someone already vouched. Share this page with someone who knows you: <code>${esc(location.href)}</code></div>` : ''}
+    ${p.email_verified === false ? `<p class="muted">Hasn’t verified their email yet${p.vouched ? '' : ', so nobody can vouch for them until they do'}.</p>` : ''}
+    ${self && p.email_verified === false ? `<div class="box">Verify your email: enter the code we sent you on <a href="#/account">your account page</a>.${p.vouched ? '' : ' Then share this page with someone who knows you, for a vouch.'}</div>`
+      : self && !p.vouched ? `<div class="box">To propose, suggest or comment you need a vouch from someone already vouched. Share this page with someone who knows you: <code>${esc(location.href)}</code></div>` : ''}
     <div class="actions">
       ${canVouch ? `<button class="btn primary" id="vouch">Vouch for ${esc(p.name)}</button>` : ''}
       ${canRevoke ? `<button class="btn danger" id="revoke">Take back vouches for ${esc(p.name)}</button>` : ''}
@@ -1489,7 +1585,7 @@ window.addEventListener('hashchange', async () => {
 const isField = (el) => el && el.matches?.('input, textarea, select') && !el.matches('[data-live-ok]');
 main.addEventListener('focusin', (e) => { if (isField(e.target)) touched = true; });
 main.addEventListener('input', (e) => { if (isField(e.target)) touched = true; });
-const FORM_ROUTES = /^(signin|signup|propose)$|\/(edit|delete|new|suggest|update)$/;
+const FORM_ROUTES = /^(signin|signup|verify|account|propose)$|\/(edit|delete|new|suggest|update)$/;
 function heldStill() {
   if (touched || FORM_ROUTES.test(current)) return true;
   if (isField(document.activeElement) && main.contains(document.activeElement)) return true;
