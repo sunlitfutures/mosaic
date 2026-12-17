@@ -60,6 +60,29 @@ export async function rows(q: Q, table: string, opts: { q?: string; limit?: numb
   return { table: t.spec.name, rows: out };
 }
 
+/** Live rows in every table with these words in any value, newest change first, each with its title. */
+export async function search(q: Q, words: string, opts: { limit?: number } = {}) {
+  const w = words.trim();
+  if (w.length < 2) throw bad('search for at least 2 characters');
+  if (w.length > 200) throw bad('search for at most 200 characters');
+  const limit = Math.min(Math.max(opts.limit ?? 50, 1), 200);
+  const like = `%${w.replace(/[\\%_]/g, '\\$&')}%`;
+  const r = await q.query<{ record: string; version: number; type: string; fields_text: string; at: Date }>(
+    `SELECT h.record, h.version, h.type, h.fields_text, c.at FROM (SELECT DISTINCT ON (record) record, version, type, op, fields_text, commit_seq FROM ds.versions
+        ORDER BY record, version DESC) h JOIN ds.commits c ON c.seq = h.commit_seq
+      WHERE h.op = 'put' AND EXISTS (SELECT 1 FROM jsonb_each_text(h.fields_text::jsonb) f JOIN ds.blobs b ON b.hash = f.value WHERE b.text ILIKE $1)
+      ORDER BY c.seq DESC, h.record LIMIT $2`, [like, limit]);
+  const all = await specs(q);
+  const out = [];
+  for (const x of r.rows) {
+    const spec = all.get(x.type)!.spec;
+    const fields = await values(q, x.fields_text, spec);
+    const f = spec.fields.find((f) => f.datatype === 'text' && typeof fields[f.name] === 'string');
+    out.push({ id: x.record, table: spec.name, version: x.version, changed_at: x.at.toISOString(), title: f ? String(fields[f.name]).slice(0, 120) : x.record, fields });
+  }
+  return { q: w, rows: out };
+}
+
 function rowId(id: unknown): string {
   if (typeof id !== 'string' || !ROW_ID.test(id)) throw bad('a row id is ten characters');
   return id;

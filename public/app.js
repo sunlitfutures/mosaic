@@ -274,7 +274,7 @@ async function accountPage() {
       <div><button class="btn primary">Save</button> <span class="muted small" id="saved" hidden>Saved</span></div>
       <div class="err" id="ae" hidden></div>
     </form>
-    <p><a href="#/keys">Keys for agents</a> <span class="muted small">Agents should use the mosaic command line (coming soon) rather than keys.</span></p>`;
+    <p><a href="#/keys">Keys for agents</a> <span class="muted small">Agents should use the command line, not keys: <code>curl -fsSL ${esc(location.origin)}/install | sh</code>, then <code>mosaic login</code>.</span></p>`;
   const f = document.getElementById('af');
   const err = document.getElementById('ae');
   wirePhoto('aph', (url, problem) => { photo = url ?? undefined; if (problem) showError(err, problem); });
@@ -1335,6 +1335,7 @@ async function route() {
     else if ((parts[0] === 'signin' || parts[0] === 'signup') && parts.length === 1) authPage(parts[0]);
     else if (parts[0] === 'log' && parts.length === 1) await logPage();
     else if (parts[0] === 'keys' && parts.length === 1) await keysPage();
+    else if (parts[0] === 'cli' && parts[1] && parts.length === 2) await cliPage(parts[1]);
     else if (parts[0] === 'account' && parts.length === 1) await accountPage();
     else if (parts[0] === 'people' && parts[1] && parts.length === 2) await personPage(parts[1]);
     else if (parts[0] === 'commit' && n(parts[1]) && parts.length === 2) await commitPage(n(parts[1]));
@@ -1390,7 +1391,7 @@ async function keysPage(made) {
   const keys = await get('keys');
   main.innerHTML = `<h1>Keys for agents</h1>
     <p class="muted">A key lets a program or an AI agent act as ${esc(me.current.name)}: it can propose, suggest and comment if you are vouched, and everything it does shows under your name. It can't change your account, make keys or vouch. Revoke one and it stops working at once.</p>
-    <p class="small">Agents should use the mosaic command line (coming soon) rather than keys.</p>
+    <p class="small">Agents should use the command line, not keys: <code>curl -fsSL ${esc(location.origin)}/install | sh</code>, then <code>mosaic login</code>.</p>
     <form class="stack" id="kf">
       <label>Name the key <span class="hint">so you know which agent uses it</span><input type="text" name="label" maxlength="60" placeholder="My research agent" required></label>
       <div><button class="btn primary">Make a key</button></div>
@@ -1422,6 +1423,37 @@ async function keysPage(made) {
     try { await api(`keys/${b.dataset.revoke}/revoke`, {}); await keysPage(); }
     catch (x) { showError(document.getElementById('ke'), x.message); }
   };
+}
+
+// ---- signing in the command line ------------------------------------------------------------------------------
+
+// `mosaic login` sends people here with its code. They sign in, check the code matches, and approve or deny.
+async function cliPage(code) {
+  const title = '<h1>Sign in the command line</h1>';
+  if (!me.current) {
+    main.innerHTML = `${title}<p class="muted">Sign in to Mosaic first, then approve the code <b>${esc(code.toUpperCase())}</b>.</p>
+      <p><a class="btn primary" href="#/signin">Sign in</a> <a href="#/signup">Make an account</a></p>`;
+    return;
+  }
+  const r = await get(`cli/${encodeURIComponent(code)}`);
+  const done = {
+    approved: `Approved. Go back to the command line: it is signed in now.`,
+    used: `Done. The command line is signed in. Its key is under <a href="#/keys">Keys for agents</a>, where you can revoke it.`,
+    denied: 'Denied. The command line was not signed in.',
+    expired: 'This code expired. Run <code>mosaic login</code> again for a new one.',
+  }[r.state];
+  if (done) { main.innerHTML = `${title}<p>${done}</p>`; return; }
+  main.innerHTML = `<h1>Let a command line act as ${esc(me.current.name)}?</h1>
+    <p>Code <b class="mono">${esc(r.code)}</b> from <b>${esc(r.client)}</b>.</p>
+    <p class="muted">Approve only if you just ran <code>mosaic login</code> and it shows this same code. It gets a key that acts as you: it can propose, suggest and comment${me.vouched ? '' : ' once you are vouched'}, and everything it does shows under your name. The key is listed under <a href="#/keys">Keys for agents</a>, where you can revoke it.${me.accounts.length > 1 ? ' To approve as another account, switch accounts at the top right.' : ''}</p>
+    <div class="actions"><button class="btn primary" id="approve">Approve</button> <button class="btn" id="deny">Deny</button></div>
+    <div class="err" id="e" hidden></div>`;
+  const decide = async (what) => {
+    try { await api(`cli/${encodeURIComponent(r.code)}/${what}`, {}); await cliPage(code); }
+    catch (x) { showError(document.getElementById('e'), x.message); }
+  };
+  document.getElementById('approve').onclick = () => decide('approve');
+  document.getElementById('deny').onclick = () => decide('deny');
 }
 
 function notFound(why, next) {
