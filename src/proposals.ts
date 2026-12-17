@@ -494,7 +494,15 @@ export async function comment(p: pg.Pool, a: Actor, num: unknown, input: { body?
 
 // ---- reading ------------------------------------------------------------------------------------------------
 
-const title = (m: string) => (m.split('\n').find((l) => l.trim()) ?? '').trim().slice(0, 140);
+/** A proposal's title: its first sentence, or its first line cut at a word, at most 140 characters. */
+const title = (m: string) => {
+  const line = (m.split('\n').find((l) => l.trim()) ?? '').trim();
+  if (line.length <= 140) return line;
+  const sentence = /^.{20,140}?[.!?](?=\s)/.exec(line)?.[0];
+  if (sentence) return sentence;
+  const cut = line.slice(0, 139);
+  return `${cut.slice(0, cut.lastIndexOf(' ') > 80 ? cut.lastIndexOf(' ') : 139).replace(/[\s,;:]+$/, '')}…`;
+};
 
 /**
  * Proposals, newest first, with their state, whether their checks pass and how many comments they have. Filters:
@@ -582,6 +590,7 @@ async function madeBy(q: Q, num: number): Promise<string[]> {
 }
 
 async function describe(q: Q, ops: Op[], hidden: Hidden) {
+  let types: { id: string; spec: TypeSpec }[] | null = null;
   const out = [];
   for (const [i, op] of ops.entries()) {
     const base = { index: i, op: String(op.op) };
@@ -616,7 +625,17 @@ async function describe(q: Q, ops: Op[], hidden: Hidden) {
         out.push({ ...base, new: true, key: op.key ?? op.record ?? null, table: op.type ?? null, fields });
       }
     } else {
-      out.push({ ...base, table: op.type ?? op.name ?? null, raw: op });
+      // A table change shows against the table as it was read (base), so a merged one still reads as a change.
+      let was: TypeSpec | null = null;
+      if (typeof op.type === 'string' && Number.isSafeInteger(op.base)) {
+        const key = op.type;
+        types ??= (await q.query<{ type: string; spec: string }>('SELECT DISTINCT ON (type) type, spec FROM ds.type_versions ORDER BY type, version DESC')).rows
+          .map((x) => ({ id: x.type, spec: JSON.parse(x.spec) as TypeSpec }));
+        const t = types.find((x) => x.id === key) ?? types.find((x) => x.spec.name === key) ?? types.find((x) => x.spec.aliases.includes(key));
+        const at = t && (await q.query<{ spec: string }>('SELECT spec FROM ds.type_versions WHERE type = $1 AND version = $2', [t.id, op.base])).rows[0];
+        if (at) was = JSON.parse(at.spec) as TypeSpec;
+      }
+      out.push({ ...base, table: op.type ?? op.name ?? null, raw: op, ...(was ? { was } : {}) });
     }
   }
   return out;
