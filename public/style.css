@@ -219,3 +219,6 @@ main, #acct .menu { overflow-wrap: anywhere; }
 dl.fields > *, .stack > *, label, select { min-width: 0; }
 .who-name { display: inline-block; max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
 .kind { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
+.filefield { display: grid; gap: 6px; }
+.filefield .files-list:empty { display: none; }
+.file-item { font-size: 14px; }

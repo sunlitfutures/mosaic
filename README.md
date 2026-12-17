@@ -13,7 +13,7 @@ Mosaic is being built in stages. Each stage is one pull request, reviewed before
 | 4 | Stamps: every change signed by its author | |
 | 5 | Accounts and levels | |
 | 6 | Pages to browse and review | |
-| 7 | Files | |
+| 7 | Files: documents and sources attached to rows | Done |
 | 8 | Running it on its own server | |
 
 ## Edit proposals
@@ -34,21 +34,33 @@ Every action is one transaction under the canon's lock, so two merges at once ca
 
 ## Accounts (preview)
 
-Anyone can read Mosaic without an account, and anyone can make one. An account is a username, a real name shown with everything it does, a profile photo, an email and a password stored only as a scrypt hash. A browser can be signed in to several accounts and switch between them. A new account may open one proposal a minute. Emailed sign-in codes replace passwords when accounts are built for real.
+Anyone can read Mosaic without an account, and anyone can make one. An account is a username, a real name shown with everything it does, a profile photo, an email and a password stored only as a scrypt hash. A browser can be signed in to several accounts and switch between them. A new account may open one proposal a minute.
+
+People sign in with their username and password, or with a code sent to their email: enter the email, get a code, enter it (`POST /api/signin/code` with `{"email"}`, then `POST /api/signin` with `{"email", "code"}`). Asking for a code for an email no account has answers as if one did, and sends nothing.
+
+## Emailed codes
+
+Mosaic emails a 6-digit code to prove an email is yours, after signing up or changing it, and to sign in without a password.
+
+- **Verify your email.** Signing up sends a code. Until it comes back, the account can read and sign in, but nobody can vouch for it, so it can't write. Its page says so, and the vouch API refuses with "<name> hasn't verified their email yet; you can vouch for them once they do". The database holds the same rule. Enter the code on the account page (`POST /api/email/verify` with `{"code"}`), or ask for another (`POST /api/email/send`). A key can't do either.
+- **Changing your email** sends a code to the new one. The old one stays until the new one's code comes back; giving the old one again drops the change.
+- **Accounts from before** with an email that isn't verified keep their vouch and keep writing; their account page asks them to verify. Accounts with no email, like the admin account, have nothing to verify.
+- **Codes** work for 15 minutes and die after 5 wrong tries. Asking for a new one makes the older one useless. An account gets at most one code a minute and 10 an hour, and so does each address. A code is kept only as a scrypt hash (`acct.email_codes`, sql/10-email-codes.sql), and never goes in the event log. A sign-in code also proves the email.
+- **Sending** goes through [Resend](https://resend.com) when `RESEND_API_KEY` is set, from `MOSAIC_MAIL_FROM` (default `Mosaic <no-reply@sunlitfutures.com>`). Without a key, a dev server and the tests print each code on the server's console instead, and say so on startup. In production (`NODE_ENV=production`) without a key, nothing is sent or printed: signing up works, but verifying and signing in by code don't.
 
 ## Registering
 
-A new account needs a username, a first and last name, a profile photo, a password and an email. One email belongs to one account, whatever its case. The name and photo show with everything the account does; the email is shown only to the account itself and never goes in the event log. It can be changed from the account page but not removed.
+A new account needs a username, a first and last name, a profile photo, a password and an email, which it then verifies with an emailed code. One email belongs to one account, whatever its case. The name and photo show with everything the account does; the email is shown only to the account itself and never goes in the event log. It can be changed from the account page, once the new one is verified, but not removed.
 
 ## Vouching
 
-To propose, suggest, comment, accept, withdraw or do anything else to proposals, an account needs a vouch from an account that is already vouched. The admin account is vouched from the start, so every vouch traces back to it. One vouch is enough.
+To propose, suggest, comment, accept, withdraw or do anything else to proposals, an account needs a vouch from an account that is already vouched. The admin account is vouched from the start, so every vouch traces back to it. One vouch is enough. Only an account whose email is verified can be vouched for.
 
 - **Every account has a page** (`#/people/<id>` on the site, `GET /api/person/<id>` in the API) with its name, photo, who vouched for it and its proposals. A new account shares its page with someone who knows it.
 - **Only a vouched account vouches**, never for itself, and once for each person: `POST /api/vouch/<id>`. A key can't vouch.
 - **Vouches are kept like the canon.** Nothing changes or removes one. An admin account takes vouches back with `POST /api/vouch/<id>/revoke`, which adds a revoke beside each vouch for that account. Everyone vouched only through it loses their vouch too; anyone another vouched account vouched for keeps theirs.
 - **The database holds the same rules**: no vouching for yourself, only a vouched account vouches, only an admin account revokes. Who may write to proposals is checked by the app.
-- An unvouched account, signed in or with a key, is refused with: "to propose, suggest or comment you need a vouch from someone already vouched; share your page with someone who knows you". `GET /api/me` says whether the current account is vouched.
+- An unvouched account, signed in or with a key, is refused with: "to propose, suggest or comment you need a vouch from someone already vouched; share your page with someone who knows you", or, while its email isn't verified, told to verify it first. `GET /api/me` says whether the current account is vouched and whether its email is verified (`email_verified`, null when it has none).
 
 ## Keys for agents
 
@@ -114,7 +126,7 @@ Every command takes `--json` and then prints the API's own JSON; errors go to st
 Sign in
   login                 Sign in through the site; keeps a key for this computer
   logout                Forget this computer's key and revoke it
-  whoami                Who you are signed in as, and whether you are vouched
+  whoami                Who you are signed in as, and whether vouched and email verified
 
 Read
   tables                Every table and what it means
@@ -129,17 +141,33 @@ Read
 Propose
   proposals             Proposals, newest first (--state open|merged|..., --mine)
   proposal <num>        One proposal whole: message, checks, changes, comments (--changes)
-  propose               Open a proposal from a changes file (--file, --message; --example)
+  propose               Open a proposal from a changes file (--file, --message, --attach; --example)
   edit <num>            Save a new revision of your own proposal
   suggest <num>         Suggest a revision of someone's proposal
   comment <num> <text>  Comment on a proposal, or on one column of one change (--change n --column c)
   withdraw <num>        Withdraw your own open proposal
+
+Files
+  upload <path>         Upload a file; prints its sha256, which a file column takes
+  download <sha256>     Download a file by its sha256 (-o path)
 
 Every command takes --json (machine output), --url (another Mosaic) and --help.
 Settings: /home/ada/.config/mosaic/config.json. MOSAIC_URL and MOSAIC_KEY override them.
 ```
 
 Read `mosaic table <name>` before proposing: every column says what it means. Changes are numbered from 1, as checks and `mosaic proposal` show them.
+
+To put a document in, `--attach column=path` uploads it and sets that file column in the same proposal (`n:column=path` names change n when the file has several). A `files` column keeps what the row already holds and adds the new file. `edit` and `suggest` take `--attach` too.
+
+```
+$ mosaic propose --file changes.json --message "Add the Colorado AI Act, with its text" --attach text=sb24-205.pdf
+Uploaded sb24-205.pdf: 3a7bd3e2360a3d29eea436fcfb7e44c735d117c42d1c1835420b6b9942dd4f1b
+Opened #13: https://mosaic.sunlitfutures.com/#/p/13
+checks pass
+
+$ mosaic download 3a7bd3e2360a3d29eea436fcfb7e44c735d117c42d1c1835420b6b9942dd4f1b
+Saved sb24-205.pdf (PDF, 413 KB)
+```
 
 ### How the sign-in works
 
@@ -150,6 +178,17 @@ Read `mosaic table <name>` before proposing: every column says what it means. Ch
 - The event log keeps each start, approval, denial, collected key and logout, never a poll still waiting and never a key.
 
 `GET /api/search?q=words` finds live rows in every table with those words in any value; the command line's `search` uses it.
+
+## Files
+
+A row can carry the documents it comes from: a law's official text, a court's ruling, a dataset as published. A file is bytes that never change, named by their sha256, so the same bytes uploaded twice are the same file and anyone can check a download against its name.
+
+- **Uploading** is `POST /api/files?name=report.pdf` with the file itself as the body (`content-type: application/octet-stream`). It needs a vouched account, signed in or with a key, and answers `{sha256, name, type, size, by, at, existed}`. A file is at most 25 MB, and one account may upload 100 files or 500 MB an hour. The first upload's name stands; `existed` says the bytes were there already.
+- **Only a few kinds are taken**, told by the bytes, never by the name or type sent: PDF, PNG, JPEG, GIF, WebP, plain text (`.txt`, `.md`), CSV, JSON, and Word, Excel and PowerPoint files (docx, xlsx, pptx; not ones with macros). HTML, SVG, scripts and other zips are refused.
+- **Uploading changes no row.** A table gets a `file` column (one file) or a `files` column (several), and a proposal sets it to the sha256. Its checks refuse a sha256 nobody uploaded. Diffs, history and proposals show each file by its name, kind and size.
+- **Reading needs no account.** `GET /api/files/<sha256>` sends the bytes with the type Mosaic found, `X-Content-Type-Options: nosniff`, and a cache that never expires. Images and PDFs open in the browser; anything else downloads. Nothing a file holds can run on Mosaic's own pages. `GET /api/files?ids=<sha256>,...` says what each file is.
+- **What is known about each file** is in `ds.files` (sql/11-files.sql), append-only like the canon, and every upload goes in the event log.
+- **Where the bytes go** is a setting (src/store.ts). With `MOSAIC_S3_BUCKET` they go in that S3 bucket under `files/<sha256>`, signed with the instance's role or `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, in `AWS_REGION`; the app needs `s3:PutObject` and `s3:GetObject` on `files/*`. Without it they go in the folder `MOSAIC_FILES_DIR` (by default `data/files`), as `<sha256>`. Moving them is a copy and a change of setting, since the database only holds sha256s.
 
 ## Preview or real
 
@@ -165,7 +204,7 @@ Each row's page lists everyone whose words or values are still in it, most first
 
 ## The event log
 
-Everything that happens is kept in `ev.events`, append-only like the canon, so later features (profiles, credit, how often data is used) can be built from real history. A write (signing up or in, proposing, merging, accepting, rejecting, withdrawing, commenting, vouching and taking a vouch back) names the account that made it, its target, the rows it touched, and the reason if it was refused. A read never names an account: it carries only a reader id, a hash with a salt that changes every day, so readers can be counted without a record of what any one person looked at. No IP address, full user agent or password is stored. An app can name itself in an `x-mosaic-client` header.
+Everything that happens is kept in `ev.events`, append-only like the canon, so later features (profiles, credit, how often data is used) can be built from real history. A write (signing up or in, proposing, merging, accepting, rejecting, withdrawing, commenting, vouching and taking a vouch back, each emailed code sent and each try at one) names the account that made it, its target, the rows it touched, and the reason if it was refused. A read never names an account: it carries only a reader id, a hash with a salt that changes every day, so readers can be counted without a record of what any one person looked at. Asking for a sign-in code names no account. No IP address, full user agent, password or code is stored. An app can name itself in an `x-mosaic-client` header.
 
 ## Try the browse page
 
@@ -226,7 +265,7 @@ await change(db, { person: 'u_ada', name: 'Ada' }, 'Start with places and laws',
 ]);
 ```
 
-The changes are `type_add`, `type_edit`, `field_add`, `field_edit`, `put` (a new row, or a new version of one with `base`), `delete` and `restore`. Column types are `text`, `number`, `integer`, `boolean`, `date`, `datetime`, `url`, `enum` (a picklist), `list`, `link` and `links`. `src/record.ts` has the details; `src/read.ts` reads tables, rows, history, differences, what links here, and the log.
+The changes are `type_add`, `type_edit`, `field_add`, `field_edit`, `put` (a new row, or a new version of one with `base`), `delete` and `restore`. Column types are `text`, `number`, `integer`, `boolean`, `date`, `datetime`, `url`, `enum` (a picklist), `list`, `link`, `links`, `file` and `files` (a sha256 from an upload, or several). `src/record.ts` has the details; `src/read.ts` reads tables, rows, history, differences, what links here, and the log.
 
 ## Running the tests
 

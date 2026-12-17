@@ -4,7 +4,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { startDb, type TestDb } from './db.ts';
-import { NEED_VOUCH, isVouched, person, revokeVouches, setPassword, signup, vouch, type Account } from '../src/accounts.ts';
+import { NEED_EMAIL, NEED_VOUCH, isVouched, person, revokeVouches, setPassword, signup, vouch, type Account } from '../src/accounts.ts';
 import { MosaicError } from '../src/errors.ts';
 
 let t: TestDb;
@@ -114,23 +114,30 @@ test('anyone can make an account, but proposing needs a vouch, signed in or with
   assert.equal(made.status, 200, made.out.error);
   assert.equal(made.out.vouched, false);
   const id = made.out.current.id as string;
-  assert.equal((await call(ivy, 'me')).out.vouched, false);
+  assert.deepEqual([(await call(ivy, 'me')).out.vouched, made.out.email_verified], [false, false]);
 
+  // Until the email is verified, the account can't be vouched for (test/email.test.ts has the code itself).
   const p = await call(ivy, 'proposals', change('things'));
   assert.equal(p.status, 403);
-  assert.equal(p.out.error, NEED_VOUCH);
+  assert.equal(p.out.error, NEED_EMAIL);
   const key = await call(ivy, 'keys', { label: 'test agent' });
   const viaKey = await call({ cookie: '', key: key.out.key }, 'proposals', change('things'));
-  assert.deepEqual([viaKey.status, viaKey.out.error], [403, NEED_VOUCH]);
+  assert.deepEqual([viaKey.status, viaKey.out.error], [403, NEED_EMAIL]);
   assert.equal((await call({ cookie: '', key: key.out.key }, `vouch/${id}`, {})).status, 403, 'a key can’t vouch');
   assert.equal((await call(ivy, `vouch/${id}`, {})).status, 400, 'nor can anyone for themselves');
 
   const page = await call(null, `person/${id}`);
-  assert.deepEqual([page.out.name, page.out.vouched, page.out.vouched_by], ['Ivy Example', false, []]);
+  assert.deepEqual([page.out.name, page.out.vouched, page.out.vouched_by, page.out.email_verified], ['Ivy Example', false, [], false]);
   assert.equal(JSON.stringify(page.out).includes('ivy@example.com'), false, 'the email is never shown');
 
   const adm: Client = { cookie: '' };
   assert.equal((await call(adm, 'signin', { username: 'admin', password: 'admin-test-pass' })).out.vouched, true);
+  const early = await call(adm, `vouch/${id}`, {});
+  assert.equal(early.status, 409);
+  assert.match(early.out.error, /Ivy Example hasn’t verified their email yet/);
+  assert.equal((await call(null, `person/${id}`)).out.email_verified, false);
+  await t.db.query('UPDATE acct.accounts SET email_verified_at = now() WHERE id = $1', [id]);
+  assert.equal((await call(ivy, 'proposals', change('things'))).out.error, NEED_VOUCH, 'verified, it needs only the vouch');
   const v = await call(adm, `vouch/${id}`, {});
   assert.equal(v.status, 200, v.out.error);
   assert.equal((await call(adm, `vouch/${id}`, {})).status, 409);

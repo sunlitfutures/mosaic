@@ -1,6 +1,6 @@
-// Accounts for the preview: a username, the real name shown with everything the account does, and a password
-// kept only as a scrypt hash. A browser can be signed in to several accounts at once and switch between them.
-// Emailed sign-in codes replace passwords when accounts are built for real (stage 5).
+// Accounts for the preview: a username, the real name shown with everything the account does, an email proven by a
+// code sent to it, and a password kept only as a scrypt hash. People sign in with the password or with a code sent to
+// their email (src/email-codes.ts). A browser can be signed in to several accounts at once and switch between them.
 import { createHash, randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
 import type pg from 'pg';
 import { MosaicError, bad } from './errors.ts';
@@ -11,12 +11,12 @@ export type Account = { id: string; username: string; name: string; admin: boole
 const hashPass = (password: string, salt: Buffer) =>
   new Promise<Buffer>((ok, no) => scrypt(password, salt, 32, { N: 16384, r: 8, p: 1 }, (e, k) => (e ? no(e) : ok(k))));
 
-async function makePass(password: string): Promise<string> {
+export async function makePass(password: string): Promise<string> {
   const salt = randomBytes(16);
   return `scrypt$${salt.toString('base64')}$${(await hashPass(password, salt)).toString('base64')}`;
 }
 
-async function passMatches(password: string, stored: string): Promise<boolean> {
+export async function passMatches(password: string, stored: string): Promise<boolean> {
   const [kind, salt, want] = stored.split('$');
   if (kind !== 'scrypt' || !salt || !want) return false;
   const got = await hashPass(password, Buffer.from(salt, 'base64'));
@@ -105,33 +105,54 @@ export function parsePhoto(v: unknown): { mime: string; bytes: Buffer } | null {
   return { mime: real, bytes };
 }
 
-export type Profile = { first_name: string | null; last_name: string | null; email: string | null; photo: boolean };
+/**
+ * email_verified: whether a code sent to email came back (null when there is no email). email_new: a new email waiting
+ * for its code; email stays until it comes back.
+ */
+export type Profile = { first_name: string | null; last_name: string | null; email: string | null; email_verified: boolean | null; email_new: string | null; photo: boolean };
 
 /** An account's own profile, private fields included: only ever shown to that account. */
 export async function profile(p: pg.Pool, account: string): Promise<Profile> {
-  const r = await p.query<Profile>(
-    'SELECT first_name, last_name, email, EXISTS (SELECT 1 FROM acct.photos WHERE account = a.id) AS photo FROM acct.accounts a WHERE id = $1', [account]);
+  const r = await p.query<Omit<Profile, 'email_verified'> & { verified: boolean }>(
+    `SELECT first_name, last_name, email, email_verified_at IS NOT NULL AS verified, email_new,
+       EXISTS (SELECT 1 FROM acct.photos WHERE account = a.id) AS photo FROM acct.accounts a WHERE id = $1`, [account]);
   const x = r.rows[0];
   if (!x) throw new MosaicError(404, 'no such account');
-  return { first_name: x.first_name, last_name: x.last_name, email: x.email, photo: x.photo };
+  return { first_name: x.first_name, last_name: x.last_name, email: x.email, email_verified: x.email ? x.verified : null, email_new: x.email_new, photo: x.photo };
 }
 
-/** Change your own name, photo or email. An email can be changed but not taken away. */
+/** Whether an account's email is verified: null when it has none (the admin account, accounts made by scripts). */
+export async function emailVerified(p: pg.Pool | pg.PoolClient, account: string): Promise<boolean | null> {
+  const r = await p.query<{ email: string | null; verified: boolean }>('SELECT email, email_verified_at IS NOT NULL AS verified FROM acct.accounts WHERE id = $1', [account]);
+  const x = r.rows[0];
+  return x?.email ? x.verified : null;
+}
+
+/**
+ * Change your own name, photo or email. An email can be changed but not taken away. A new email waits in email_new
+ * until the code sent to it comes back (src/email-codes.ts); the old one stays until then. Giving the old one again
+ * drops the change.
+ */
 export async function updateProfile(p: pg.Pool, account: string, input: SignupIn): Promise<Profile> {
   const now = await profile(p, account);
   const first = input.first_name !== undefined ? personName(input.first_name, 'first name') : now.first_name;
   const last = input.last_name !== undefined ? personName(input.last_name, 'last name') : now.last_name;
-  const email = input.email !== undefined ? parseEmail(input.email) : now.email;
-  if (input.email !== undefined && !email) throw bad(EMAIL_NEEDED);
+  const asked = input.email !== undefined ? parseEmail(input.email) : undefined;
+  if (input.email !== undefined && !asked) throw bad(EMAIL_NEEDED);
+  const email_new = asked === undefined ? now.email_new : asked === now.email ? null : asked;
+  if (email_new && email_new !== now.email_new) {
+    const taken = await p.query('SELECT 1 FROM acct.accounts WHERE lower(email) = lower($1) AND id <> $2', [email_new, account]);
+    if (taken.rowCount) throw new MosaicError(409, EMAIL_TAKEN);
+  }
   const photo = input.photo !== undefined ? parsePhoto(input.photo) : null;
   if (input.photo !== undefined && !photo) throw bad('add a profile photo of yourself');
   const c = await p.connect();
   try {
     await c.query('BEGIN');
     await c.query(
-      `UPDATE acct.accounts SET first_name = $2, last_name = $3, email = $4,
+      `UPDATE acct.accounts SET first_name = $2, last_name = $3, email_new = $4,
          name = CASE WHEN $2::text IS NOT NULL AND $3::text IS NOT NULL THEN $2 || ' ' || $3 ELSE name END
-       WHERE id = $1`, [account, first, last, email]);
+       WHERE id = $1`, [account, first, last, email_new]);
     if (photo) await c.query('INSERT INTO acct.photos (account, mime, bytes) VALUES ($1, $2, $3) ON CONFLICT (account) DO UPDATE SET mime = $2, bytes = $3, at = now()', [account, photo.mime, photo.bytes]);
     await c.query('COMMIT');
   } catch (e) {
@@ -152,6 +173,12 @@ export async function signin(p: pg.Pool, username: unknown, password: unknown): 
   const a = r.rows[0];
   if (!a || !(await passMatches(String(password ?? ''), a.pass))) throw new MosaicError(401, 'that username and password do not match');
   return row(a);
+}
+
+/** An account by its id, or null. */
+export async function accountById(p: pg.Pool, id: string): Promise<Account | null> {
+  const r = await p.query<Account>('SELECT id, username, name, admin FROM acct.accounts WHERE id = $1', [id]);
+  return r.rows[0] ? row(r.rows[0]) : null;
 }
 
 /** Set a new password (the preview's admin account gets its password this way at deploy). */
@@ -233,14 +260,21 @@ export async function isVouched(p: pg.Pool | pg.PoolClient, account: string): Pr
   return (await p.query('SELECT 1 FROM acct.vouched WHERE account = $1', [account])).rowCount === 1;
 }
 
+/** What an account whose email isn't verified yet hears instead: it can't be vouched for until it is. */
+export const NEED_EMAIL = 'to propose, suggest or comment, first verify your email with the code we sent you (on your account page), then get a vouch from someone already vouched';
+
 /** Refuse an account that isn't vouched, with what to do about it. */
 export async function mustBeVouched(p: pg.Pool, account: string) {
-  if (!(await isVouched(p, account))) throw new MosaicError(403, NEED_VOUCH);
+  if (!(await isVouched(p, account))) throw new MosaicError(403, (await emailVerified(p, account)) === false ? NEED_EMAIL : NEED_VOUCH);
 }
 
-export type Person = { id: string; username: string; name: string; admin: boolean; photo: boolean; vouched: boolean; vouched_by: { id: string; name: string }[] };
+/** email_verified is null when the account has no email to verify, like the admin account. */
+export type Person = { id: string; username: string; name: string; admin: boolean; photo: boolean; email_verified: boolean | null; vouched: boolean; vouched_by: { id: string; name: string }[] };
 
-/** What anyone may read about an account: never its email. vouched_by lists the vouched accounts whose vouch stands. */
+/**
+ * What anyone may read about an account: never its email, only whether it is verified. vouched_by lists the vouched
+ * accounts whose vouch stands.
+ */
 export async function person(p: pg.Pool, id: string): Promise<Person> {
   const r = await p.query<{ id: string; username: string; name: string; admin: boolean; photo: boolean }>(
     'SELECT id, username, name, admin, EXISTS (SELECT 1 FROM acct.photos WHERE account = a.id) AS photo FROM acct.accounts a WHERE id = $1', [id]);
@@ -250,7 +284,7 @@ export async function person(p: pg.Pool, id: string): Promise<Person> {
     `SELECT a.id, a.name FROM acct.vouches x JOIN acct.accounts a ON a.id = x.voucher
       WHERE x.vouchee = $1 AND NOT EXISTS (SELECT 1 FROM acct.vouch_revokes r WHERE r.vouch = x.id)
         AND x.voucher IN (SELECT account FROM acct.vouched) ORDER BY x.id`, [id]);
-  return { ...a, vouched: await isVouched(p, id), vouched_by: by.rows };
+  return { ...a, email_verified: await emailVerified(p, id), vouched: await isVouched(p, id), vouched_by: by.rows };
 }
 
 async function nameOf(p: pg.Pool, id: string): Promise<string> {
@@ -259,11 +293,12 @@ async function nameOf(p: pg.Pool, id: string): Promise<string> {
   return r.rows[0].name;
 }
 
-/** Vouch for someone: only a vouched account, never for itself, and once. */
+/** Vouch for someone: only a vouched account, never for itself, once, and only for an account whose email is verified. */
 export async function vouch(p: pg.Pool, voucher: Account, vouchee: string): Promise<{ id: string; name: string; vouched: boolean }> {
   const name = await nameOf(p, vouchee);
   if (voucher.id === vouchee) throw bad('you can’t vouch for yourself');
   if (!(await isVouched(p, voucher.id))) throw new MosaicError(403, 'only someone already vouched can vouch for others');
+  if ((await emailVerified(p, vouchee)) === false) throw new MosaicError(409, `${name} hasn’t verified their email yet; you can vouch for them once they do`);
   const had = await p.query<{ revoked: boolean }>(
     'SELECT EXISTS (SELECT 1 FROM acct.vouch_revokes r WHERE r.vouch = x.id) AS revoked FROM acct.vouches x WHERE voucher = $1 AND vouchee = $2', [voucher.id, vouchee]);
   if (had.rows[0]) throw new MosaicError(409, had.rows[0].revoked ? `your vouch for ${name} was taken back, so it can’t be given again` : `you already vouched for ${name}`);

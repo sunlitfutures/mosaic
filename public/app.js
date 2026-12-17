@@ -108,6 +108,45 @@ function pointers(spec, fields) {
   }
   return [...ids].filter((x) => /^[0-9a-hjkmnp-tv-z]{10}$/.test(x));
 }
+// Files (src/files.ts): what each sha256 is, its name, type and size, fetched once and kept.
+const fileMeta = {};
+const SHA = /^[0-9a-f]{64}$/;
+function fileRefs(spec, fields) {
+  const out = [];
+  for (const f of spec.fields) {
+    const v = fields[f.name];
+    if (f.datatype === 'file' && typeof v === 'string') out.push(v);
+    else if (f.datatype === 'files' && Array.isArray(v)) out.push(...v);
+  }
+  return out.filter((x) => SHA.test(x));
+}
+async function loadFiles(shas) {
+  const want = [...new Set(shas)].filter((x) => SHA.test(x) && !fileMeta[x]);
+  for (let i = 0; i < want.length; i += 200) Object.assign(fileMeta, await get(`files?ids=${want.slice(i, i + 200).join(',')}`).catch(() => ({})));
+}
+const FILE_TYPES = { 'application/pdf': 'PDF', 'image/png': 'PNG image', 'image/jpeg': 'JPEG image', 'image/gif': 'GIF image', 'image/webp': 'WebP image', 'text/plain': 'text', 'text/csv': 'CSV', 'application/json': 'JSON',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'Word', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'Excel', 'application/vnd.openxmlformats-officedocument.presentationml.presentation': 'PowerPoint' };
+const FILE_ACCEPT = '.pdf,.png,.jpg,.jpeg,.gif,.webp,.txt,.md,.csv,.json,.docx,.xlsx,.pptx';
+const MAX_FILE = 25 * 1024 * 1024;
+const bytesWords = (n) => n < 1024 ? plural(n, 'byte') : n < 1024 * 1024 ? `${(n / 1024).toFixed(n < 10240 ? 1 : 0)} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`;
+// A file by its name, type and size. Images and PDFs open in a new tab; anything else downloads.
+function fileLink(sha) {
+  const m = fileMeta[sha];
+  if (!m) return `<span class="mono" title="${esc(sha)}">${esc(String(sha).slice(0, 12))}…</span> <span class="muted small">(a file Mosaic doesn’t have)</span>`;
+  const opens = m.type === 'application/pdf' || m.type.startsWith('image/');
+  return `<a href="/api/files/${m.sha256}" ${opens ? 'target="_blank" rel="noopener"' : `download="${esc(m.name)}"`}>${esc(m.name)}</a> <span class="muted small">${esc(FILE_TYPES[m.type] ?? m.type)} · ${bytesWords(m.size)}</span>`;
+}
+// Upload one file; Mosaic answers with its sha256, name, type and size. The same bytes again are the same file.
+async function uploadFile(file) {
+  if (file.size > MAX_FILE) throw new Error(`${file.name} is ${bytesWords(file.size)}; a file can be at most 25 MB.`);
+  let r;
+  try { r = await fetch(`/api/files?name=${encodeURIComponent(file.name)}`, { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: file }); }
+  catch { throw new Error('Mosaic can’t be reached right now. Check your connection, then try again.'); }
+  const out = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(`${file.name}: ${out.error || `Mosaic answered with an error (${r.status}).`}`);
+  fileMeta[out.sha256] = out;
+  return out;
+}
 async function titlesFor(ids) { const u = [...new Set(ids)]; return u.length ? get(`titles?ids=${u.join(',')}`) : {}; }
 // Names of rows a proposal makes, by their key ($br), so a link to one reads "Brazil (new)".
 let newRowNames = {};
@@ -120,6 +159,8 @@ function show(f, v, t) {
     case 'link': return typeof v === 'string' && (/^[0-9a-hjkmnp-tv-z]{10}$/.test(v) || v.startsWith('$')) ? rowLink(v, t) : `<span class="err">${esc(JSON.stringify(v))}</span>`;
     case 'links': return Array.isArray(v) ? v.map((id) => rowLink(String(id), t)).join(', ') : esc(JSON.stringify(v));
     case 'list': return Array.isArray(v) ? v.map(esc).join(', ') : esc(JSON.stringify(v));
+    case 'file': return typeof v === 'string' && SHA.test(v) ? fileLink(v) : `<span class="err">${esc(JSON.stringify(v))}</span>`;
+    case 'files': return Array.isArray(v) ? v.map((x) => (SHA.test(x) ? fileLink(x) : esc(JSON.stringify(x)))).join('<br>') : esc(JSON.stringify(v));
     case 'boolean': return v ? 'Yes' : 'No';
     case 'url': return typeof v !== 'string' || !/^https?:\/\//i.test(v) ? esc(typeof v === 'string' ? v : JSON.stringify(v)) : `<a href="${esc(v)}" rel="noopener noreferrer" target="_blank">${esc(v)}</a>`;
     case 'number': case 'integer': return `<span class="mono">${esc(Math.abs(v) < 10000 ? String(v) : Number(v).toLocaleString())}</span>`;
@@ -152,6 +193,8 @@ const avatar = (person, name, size = 24) => `<span class="avatar" style="width:$
 // Proposing, suggesting and commenting need an account that someone already vouched for.
 const canWrite = () => Boolean(me.current && me.vouched);
 const needSignIn = () => me.unknown ? `<div class="box">Mosaic can’t be reached right now, so it can’t tell whether you’re signed in. This page tries again by itself.</div>`
+  : me.current && me.email_verified === false && !me.vouched
+  ? `<div class="box">To propose, suggest or comment, first <a href="#/account">verify your email</a> with the code we sent you. Then you need a vouch from someone already vouched.</div>`
   : me.current
   ? `<div class="box">To propose, suggest or comment you need a vouch from someone already vouched. Share <a href="#/people/${esc(me.current.id)}">your page</a> with someone who knows you.</div>`
   : `<div class="box">To propose, suggest or comment, <a href="#/signin">sign in</a> or <a href="#/signup">make an account</a>.</div>`;
@@ -211,32 +254,115 @@ function wirePhoto(id, onPhoto) {
   };
 }
 
-function authPage(kind) {
-  const up = kind === 'signup';
-  if (up) return signupPage();
-  main.innerHTML = `<h1>${up ? 'Make an account' : 'Sign in'}</h1>
-    <p class="muted">${up ? `Your real name shows with everything you propose. ${mode === 'real' ? 'Mosaic uses a password for now; an emailed code will replace it.' : 'This preview uses a password; real Mosaic will sign you in with an emailed code.'}` : `Signing in adds an account to this browser. You can switch between accounts from the top right.`}</p>
-    <form class="stack" id="f">
-      <label>Username<input type="text" name="username" autocomplete="username" required></label>
-      ${up ? '<label>Your real name<input type="text" name="name" autocomplete="name" required></label>' : ''}
-      <label>Password${up ? ' <span class="hint">at least 8 characters</span>' : ''}<input type="password" name="password" autocomplete="${up ? 'new-password' : 'current-password'}" required></label>
-      <div><button class="btn primary">${up ? 'Make the account' : 'Sign in'}</button></div>
-      <div class="err" id="e" hidden></div>
-    </form>
-    <p class="small">${up ? 'Have one? <a href="#/signin">Sign in</a>' : 'New here? <a href="#/signup">Make an account</a>'}</p>`;
-  const f = document.getElementById('f');
+const goBack = () => { location.hash = sessionStorage.getItem('mosaic.back') || '#/'; };
+
+// Sign in with a username and password, or with a code sent to your email.
+function authPage(kind, by) {
+  if (kind === 'signup') return signupPage();
+  const byCode = by === 'code';
+  main.innerHTML = `<h1>Sign in</h1>
+    <p class="muted">Signing in adds an account to this browser. You can switch between accounts from the top right.</p>
+    ${byCode ? `<form class="stack" id="ef">
+        <label>Email <span class="hint">the one on your account</span><input type="email" name="email" autocomplete="email" required></label>
+        <div><button class="btn primary">Email me a code</button></div>
+        <div class="err" id="ee" hidden></div>
+      </form>
+      <form class="stack" id="cf" hidden>
+        <p id="cto"></p>
+        ${codeInput()}
+        <div><button class="btn primary">Sign in</button> <button type="button" class="btn" id="again">Send a new code</button> <span class="muted small" id="csent" hidden></span></div>
+        <div class="err" id="ce" hidden></div>
+      </form>
+      <p class="small"><a href="#/signin">Sign in with your password instead</a></p>`
+    : `<form class="stack" id="f">
+        <label>Username<input type="text" name="username" autocomplete="username" required></label>
+        <label>Password<input type="password" name="password" autocomplete="current-password" required></label>
+        <div><button class="btn primary">Sign in</button></div>
+        <div class="err" id="e" hidden></div>
+      </form>
+      <p class="small"><a href="#/signin?by=code">Sign in with a code sent to your email instead</a></p>`}
+    <p class="small">New here? <a href="#/signup">Make an account</a></p>`;
+  if (!byCode) {
+    const f = document.getElementById('f');
+    f.onsubmit = async (e) => {
+      e.preventDefault();
+      try { me = await api('signin', Object.fromEntries(new FormData(f))); drawAcct(); goBack(); }
+      catch (err) { showError(document.getElementById('e'), err.message); }
+    };
+    return;
+  }
+  const ef = document.getElementById('ef'), cf = document.getElementById('cf');
+  let email = '';
+  const ask = async (errEl) => {
+    const r = await api('signin/code', { email });
+    document.getElementById('cto').innerHTML = `If <b>${esc(r.to)}</b> is the email on a Mosaic account, a 6-digit code is on its way. Enter it here. It works for 15 minutes.`;
+  };
+  ef.onsubmit = async (e) => {
+    e.preventDefault();
+    email = String(new FormData(ef).get('email') ?? '').trim();
+    try { await ask(); ef.hidden = true; cf.hidden = false; cf.querySelector('input').focus(); }
+    catch (x) { showError(document.getElementById('ee'), x.message); }
+  };
+  document.getElementById('again').onclick = async () => {
+    try { await ask(); document.getElementById('ce').hidden = true; const m = document.getElementById('csent'); m.textContent = 'Sent'; m.hidden = false; }
+    catch (x) { showError(document.getElementById('ce'), x.message); }
+  };
+  cf.onsubmit = async (e) => {
+    e.preventDefault();
+    try { me = await api('signin', { email, code: new FormData(cf).get('code') }); drawAcct(); goBack(); }
+    catch (x) { showError(document.getElementById('ce'), x.message); }
+  };
+}
+
+// ---- emailed codes ----------------------------------------------------------------------------------------------
+
+const codeInput = () => `<label>Code <span class="hint">the 6 digits in the email</span><input type="text" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="7" required></label>`;
+
+// The box that asks for the code that verifies your email, with a way to send another. pr is GET /api/account.
+function verifyHtml(pr) {
+  const to = pr.email_new ?? pr.email;
+  const why = pr.email_new ? `Your email stays ${esc(pr.email ?? 'empty')} until you do.`
+    : me.vouched ? 'Your vouch stands meanwhile.' : 'Until you do, nobody can vouch for you, so you can read but not propose.';
+  return `<div class="box" id="verify"><h3>Verify your email</h3>
+    <p class="small">Enter the 6-digit code we emailed to <b>${esc(to)}</b>, or send a new one. ${why}</p>
+    <form class="stack" id="vf">
+      ${codeInput()}
+      <div><button class="btn primary">Verify</button> <button type="button" class="btn" id="resend">Send a new code</button> <span class="muted small" id="vsent" hidden></span></div>
+      <div class="err" id="ve" hidden></div>
+    </form></div>`;
+}
+function wireVerify(done) {
+  const f = document.getElementById('vf');
+  if (!f) return;
+  const err = document.getElementById('ve');
   f.onsubmit = async (e) => {
     e.preventDefault();
-    const d = Object.fromEntries(new FormData(f));
-    try { me = await api(kind, d); drawAcct(); location.hash = sessionStorage.getItem('mosaic.back') || '#/'; }
-    catch (err) { showError(document.getElementById('e'), err.message); }
+    try { await api('email/verify', { code: new FormData(f).get('code') }); await loadMe(); done(); }
+    catch (x) { showError(err, x.message); }
   };
+  document.getElementById('resend').onclick = async () => {
+    try { const r = await api('email/send', {}); err.hidden = true; const m = document.getElementById('vsent'); m.textContent = `Sent to ${r.to}`; m.hidden = false; }
+    catch (x) { showError(err, x.message); }
+  };
+}
+
+// Right after making an account: the code that verifies the email.
+async function verifyPage() {
+  if (!me.current) { main.innerHTML = `<h1>Verify your email</h1>${needSignIn()}`; return; }
+  const pr = await get('account');
+  if (pr.email_verified !== false && !pr.email_new) {
+    main.innerHTML = `<h1>Verify your email</h1><p>${pr.email ? 'Your email is verified.' : 'This account has no email to verify.'}</p><p><a href="${esc(sessionStorage.getItem('mosaic.back') || '#/')}">Go on</a></p>`;
+    return;
+  }
+  main.innerHTML = `<h1>Check your email</h1>${verifyHtml(pr)}
+    <p class="small">Wrong address? Change it on <a href="#/account">your account page</a>.</p>`;
+  wireVerify(goBack);
 }
 
 function signupPage() {
   let photo = null;
   main.innerHTML = `<h1>Make an account</h1>
-    <p class="muted">Register with your real first and last name and a photo of yourself: they show with everything you propose. Your email is never shown to anyone else. To propose, you then need a vouch from someone already vouched.</p>
+    <p class="muted">Register with your real first and last name and a photo of yourself: they show with everything you propose. Your email is never shown to anyone else; we send it a code to check it is yours. To propose, you then need a vouch from someone already vouched.</p>
     <form class="stack" id="f">
       <div class="row2"><label>First name<input type="text" name="first_name" autocomplete="given-name" required maxlength="60"></label>
         <label>Last name<input type="text" name="last_name" autocomplete="family-name" required maxlength="60"></label></div>
@@ -255,22 +381,24 @@ function signupPage() {
     e.preventDefault();
     if (!photo) return showError(err, 'add a profile photo of yourself');
     const d = Object.fromEntries(new FormData(f));
-    try { me = await api('signup', { ...d, photo }); drawAcct(); location.hash = sessionStorage.getItem('mosaic.back') || '#/'; }
+    try { me = await api('signup', { ...d, photo }); drawAcct(); location.hash = '#/verify'; }
     catch (x) { showError(err, x.message); }
   };
 }
 
-async function accountPage() {
+async function accountPage(note) {
   if (!me.current) { main.innerHTML = `<h1>Your account</h1>${needSignIn()}`; return; }
   const pr = await get('account');
   let photo;
   main.innerHTML = `<h1>Your account</h1>
     <p class="muted">@${esc(me.current.username)}${me.current.admin ? ' · admin' : ''}. Your name and photo show with everything you do. Your email is only ever shown to you. <a href="#/people/${me.current.id}">Your public page</a></p>
+    ${pr.email_verified === false || pr.email_new ? verifyHtml(pr) : ''}
+    ${note ? `<p class="err">${esc(note)}</p>` : ''}
     <form class="stack" id="af">
       <div><div class="label">Profile photo</div>${photoPicker('aph', pr.photo ? `/api/photo/${me.current.id}?t=${Date.now()}` : '')}</div>
       <div class="row2"><label>First name<input type="text" name="first_name" value="${esc(pr.first_name ?? '')}" maxlength="60" ${pr.first_name ? 'required' : ''}></label>
         <label>Last name<input type="text" name="last_name" value="${esc(pr.last_name ?? '')}" maxlength="60" ${pr.last_name ? 'required' : ''}></label></div>
-      <label>Email <span class="hint">never shown to anyone else</span><input type="email" name="email" autocomplete="email" value="${esc(pr.email ?? '')}" required></label>
+      <label>Email <span class="hint">never shown to anyone else; ${pr.email_new ? `waiting for the code sent to ${esc(pr.email_new)}` : pr.email_verified ? 'verified' : pr.email ? 'not verified yet' : 'a new one gets a code to check it'}</span><input type="email" name="email" autocomplete="email" value="${esc(pr.email ?? '')}" ${pr.email ? 'required' : ''}></label>
       <div><button class="btn primary">Save</button> <span class="muted small" id="saved" hidden>Saved</span></div>
       <div class="err" id="ae" hidden></div>
     </form>
@@ -284,9 +412,15 @@ async function accountPage() {
     const body = {};
     for (const k of ['first_name', 'last_name', 'email']) if ((d[k] ?? '') !== (pr[k] ?? '')) body[k] = d[k];
     if (photo) body.photo = photo;
-    try { await api('account', body); err.hidden = true; await loadMe(); document.getElementById('saved').hidden = false; }
-    catch (x) { showError(err, x.message); }
+    try {
+      const r = await api('account', body);
+      await loadMe();
+      // A new email: draw the page again with the box for its code.
+      if ('code_sent' in r) return accountPage(r.code_error ? `Saved, but the code couldn’t be sent: ${r.code_error}` : undefined);
+      err.hidden = true; document.getElementById('saved').hidden = false;
+    } catch (x) { showError(err, x.message); }
   };
+  wireVerify(() => accountPage());
 }
 
 // ---- tables, rows and the log ------------------------------------------------------------------------------------
@@ -349,7 +483,7 @@ async function tablePage(name, q) {
   if (!spec) throw new Error(`No table named “${name}”.`);
   const data = await get(`rows?table=${encodeURIComponent(name)}&limit=500${q ? `&q=${encodeURIComponent(q)}` : ''}`);
   const shown = spec.fields.slice(0, 4);
-  const t = await titlesFor(data.rows.flatMap((r) => pointers({ fields: shown }, r.fields)));
+  const [t] = await Promise.all([titlesFor(data.rows.flatMap((r) => pointers({ fields: shown }, r.fields))), loadFiles(data.rows.flatMap((r) => fileRefs({ fields: shown }, r.fields)))]);
   main.innerHTML = `
     <div class="crumbs"><a href="#/">Tables</a></div>
     <h1>${esc(spec.name)}</h1><p class="muted">${esc(spec.description)}</p>
@@ -362,7 +496,7 @@ async function tablePage(name, q) {
       </tbody></table></details>
     <input type="search" id="q" placeholder="Search ${esc(spec.name)}" value="${esc(q ?? '')}">
     <table><thead><tr>${shown.map((f) => `<th>${esc(f.name)}</th>`).join('')}<th class="n hide-narrow">Version</th></tr></thead><tbody>
-    ${data.rows.map((r) => `<tr class="click" data-href="#/r/${r.id}">${shown.map((f, i) => `<td>${i === 0 ? `<a href="#/r/${r.id}">${show(f, r.fields[f.name], t)}</a>` : show(f, r.fields[f.name], t)}</td>`).join('')}
+    ${data.rows.map((r) => `<tr class="click" data-href="#/r/${r.id}">${shown.map((f, i) => `<td>${i === 0 && f.datatype !== 'file' && f.datatype !== 'files' ? `<a href="#/r/${r.id}">${show(f, r.fields[f.name], t)}</a>` : show(f, r.fields[f.name], t)}</td>`).join('')}
       <td class="n hide-narrow mono">v${r.version}</td></tr>`).join('') || `<tr><td colspan="${shown.length + 1}" class="muted">${q ? 'Nothing matches.' : 'No rows yet.'}</td></tr>`}
     </tbody></table>`;
   const box = document.getElementById('q');
@@ -470,7 +604,9 @@ async function rowPage(id, v) {
   const d = r.version > 1 ? await get(`diff/${id}?to=${r.version}`) : null;
   const changed = new Set(d ? d.changes.map((c) => c.column) : []);
   const changedIds = (dd) => (dd ? dd.changes.flatMap((c) => pointers(spec, { [c.column]: c.from }).concat(pointers(spec, { [c.column]: c.to }))) : []);
-  const t = await titlesFor([...pointers(spec, r.fields), ...links.map((l) => l.record), ...changedIds(d), ...perVersion.flatMap(changedIds)]);
+  const changedFiles = (dd) => (dd ? dd.changes.flatMap((c) => fileRefs(spec, { [c.column]: c.from }).concat(fileRefs(spec, { [c.column]: c.to }))) : []);
+  const [t] = await Promise.all([titlesFor([...pointers(spec, r.fields), ...links.map((l) => l.record), ...changedIds(d), ...perVersion.flatMap(changedIds)]),
+    loadFiles([...fileRefs(spec, r.fields), ...changedFiles(d), ...perVersion.flatMap(changedFiles)])]);
   const blame = await rowAuthors(id, spec, hist, perVersion, r.version);
   const old = r.version !== r.latest;
   main.innerHTML = `
@@ -550,7 +686,7 @@ function treeHtml(family, here) {
   return `<ul class="tree">${node(root)}</ul>`;
 }
 
-const KIND_WORDS = { text: 'text', integer: 'whole number', number: 'number', boolean: 'yes or no', date: 'date', datetime: 'date and time', url: 'web address', enum: 'picklist', list: 'list of text', link: 'link', links: 'links' };
+const KIND_WORDS = { text: 'text', integer: 'whole number', number: 'number', boolean: 'yes or no', date: 'date', datetime: 'date and time', url: 'web address', enum: 'picklist', list: 'list of text', link: 'link', links: 'links', file: 'file', files: 'files' };
 const kindWords = (f, all) => `${KIND_WORDS[f.datatype] ?? f.datatype}${f.to ? ` to ${esc(all.find((t) => t.id === f.to || t.name === f.to)?.name ?? f.to)}` : ''}`;
 // A column's limits in words: "between 1000 and 2100", "at most 280 characters".
 function limitWords(f) {
@@ -593,8 +729,12 @@ async function proposalPage(num, viewRev) {
   const byOrder = (table, fields) => { const sp = specOf(all, table); const at = (n) => { const i = sp ? sp.fields.findIndex((f) => f.name === n || (f.aliases || []).includes(n)) : -1; return i < 0 ? 999 : i; }; return [...fields].sort((a, b) => at(a.column) - at(b.column)); };
   const fieldOf = (table, col) => specOf(all, table)?.fields.find((f) => f.name === col) ?? { datatype: 'text' };
   const ids = [];
-  for (const c of p.changes) for (const fv of c.fields ?? []) { const f = fieldOf(c.table, fv.column); ids.push(...pointers({ fields: [f] }, { [f.name ?? fv.column]: fv.before }), ...pointers({ fields: [f] }, { [f.name ?? fv.column]: fv.after })); }
-  const t = await titlesFor(ids);
+  const shas = [];
+  for (const c of p.changes) for (const fv of c.fields ?? []) {
+    const f = fieldOf(c.table, fv.column);
+    for (const v of [fv.before, fv.after]) { ids.push(...pointers({ fields: [f] }, { [f.name ?? fv.column]: v })); shas.push(...fileRefs({ fields: [f] }, { [f.name ?? fv.column]: v })); }
+  }
+  const [t] = await Promise.all([titlesFor(ids), loadFiles(shas)]);
   newRowNames = {};
   const newLabel = (op) => { const sp = specOf(all, op.type); return sp ? titleOf(sp, op.fields ?? {}, '') : ''; };
   for (const op of p.raw) if (op.op === 'put' && op.record === undefined && op.key) newRowNames[`$${op.key}`] = newLabel(op) || op.key;
@@ -764,8 +904,59 @@ function inputFor(f, v, opts, name) {
     case 'list': return `<textarea name="${name}" rows="3" placeholder="One per line">${esc(Array.isArray(val) ? val.join('\n') : val)}</textarea>`;
     case 'link': return `<select name="${name}"><option value="">—</option>${opts.map((o) => `<option value="${esc(o.value)}" ${o.value === val ? 'selected' : ''}>${esc(o.label)}</option>`).join('')}${val && !opts.some((o) => o.value === val) ? `<option value="${esc(val)}" selected>${esc(val)}</option>` : ''}</select>`;
     case 'links': return `<div class="checks-list">${opts.map((o) => `<label><input type="checkbox" name="${name}" value="${esc(o.value)}" ${Array.isArray(val) && val.includes(o.value) ? 'checked' : ''}> ${esc(o.label)}</label>`).join('') || '<span class="muted small">No rows to link yet.</span>'}</div>`;
+    // A file column: pick files to upload; the hidden field holds the sha256 (or a list of them) the form sends.
+    case 'file': case 'files': return `<div class="filefield"><input type="file" accept="${FILE_ACCEPT}"${f.datatype === 'files' ? ' multiple' : ''}>
+      <input type="hidden" name="${name}" value="${esc(val === '' ? '' : JSON.stringify(val))}"><div class="files-list"></div><span class="muted small" data-uploading hidden></span></div>`;
     default: return `<input type="text" name="${name}" value="${esc(typeof val === 'string' ? val : JSON.stringify(val))}">`;
   }
+}
+
+// File columns in a form: upload what is picked, list what is set, and remove one. The value is the hidden field's.
+function fileValue(box) { try { return JSON.parse(box.querySelector('input[type=hidden]').value || 'null'); } catch { return null; } }
+function drawFileField(box) {
+  const v = fileValue(box);
+  const list = Array.isArray(v) ? v : typeof v === 'string' ? [v] : [];
+  box.querySelector('.files-list').innerHTML = list.map((sha) => `<div class="file-item">${fileLink(sha)} <button type="button" class="linkbtn" data-unfile="${esc(sha)}">Remove</button></div>`).join('');
+}
+async function drawFileFields(form) {
+  const boxes = [...form.querySelectorAll('.filefield')];
+  await loadFiles(boxes.flatMap((b) => { const v = fileValue(b); return Array.isArray(v) ? v : v ? [v] : []; }));
+  boxes.forEach(drawFileField);
+}
+function wireFiles(form) {
+  const set = (box, v) => {
+    box.querySelector('input[type=hidden]').value = v == null || (Array.isArray(v) && !v.length) ? '' : JSON.stringify(v);
+    drawFileField(box);
+    form.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  form.addEventListener('change', async (e) => {
+    const input = e.target;
+    if (!input.matches?.('.filefield input[type=file]') || !input.files.length) return;
+    const box = input.closest('.filefield');
+    const ferr = box.closest('[data-part]')?.querySelector('.ferr');
+    const note = box.querySelector('[data-uploading]');
+    const many = box.querySelector('input[type=file]').multiple;
+    if (ferr) { ferr.hidden = true; ferr.textContent = ''; }
+    for (const file of [...input.files]) {
+      note.textContent = `Uploading ${file.name}…`;
+      note.hidden = false;
+      try {
+        const f = await uploadFile(file);
+        const v = fileValue(box);
+        set(box, many ? [...new Set([...(Array.isArray(v) ? v : []), f.sha256])] : f.sha256);
+      } catch (x) { if (ferr) { ferr.textContent = x.message; ferr.hidden = false; } }
+    }
+    note.hidden = true;
+    input.value = '';
+  });
+  form.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-unfile]');
+    if (!b) return;
+    e.preventDefault();
+    const box = b.closest('.filefield');
+    const v = fileValue(box);
+    set(box, Array.isArray(v) ? v.filter((x) => x !== b.dataset.unfile) : null);
+  });
 }
 
 function readInput(form, f, name) {
@@ -773,6 +964,7 @@ function readInput(form, f, name) {
   const raw = form.elements[name]?.value ?? '';
   if (raw === '') return null;
   switch (f.datatype) {
+    case 'file': case 'files': try { return JSON.parse(raw); } catch { return null; }
     case 'integer': case 'number': return Number(raw);
     case 'boolean': return raw === 'true';
     case 'list': return raw.split('\n').map((s) => s.trim()).filter(Boolean);
@@ -800,7 +992,7 @@ function valueIssue(f, v) {
 }
 
 // One column of a table, as form fields. prefix names its inputs; col fills them in.
-const KINDS = [['text', 'Text'], ['integer', 'Whole number'], ['number', 'Number'], ['boolean', 'Yes or no'], ['date', 'Date'], ['datetime', 'Date and time'], ['url', 'Web address'], ['enum', 'Picklist'], ['list', 'List of text'], ['link', 'Link to a row'], ['links', 'Links to rows']];
+const KINDS = [['text', 'Text'], ['integer', 'Whole number'], ['number', 'Number'], ['boolean', 'Yes or no'], ['date', 'Date'], ['datetime', 'Date and time'], ['url', 'Web address'], ['enum', 'Picklist'], ['list', 'List of text'], ['link', 'Link to a row'], ['links', 'Links to rows'], ['file', 'File'], ['files', 'Files']];
 function columnForm(prefix, tables, col = {}, all = []) {
   const to = col.to ? all.find((t) => t.id === col.to)?.name ?? col.to : '';
   return `<div class="colrow" data-prefix="${prefix}">
@@ -824,7 +1016,7 @@ function showColumnParts(root) {
     const range = row.querySelector('[data-for="range"]');
     range.hidden = !['integer', 'number', 'date', 'datetime'].includes(k);
     for (const i of range.querySelectorAll('input')) i.placeholder = k === 'date' || k === 'datetime' ? 'like 1900-01-01' : 'like 0';
-    row.querySelector('[data-for="len"]').hidden = !['text', 'list', 'links'].includes(k);
+    row.querySelector('[data-for="len"]').hidden = !['text', 'list', 'links', 'files'].includes(k);
   }
   for (const box of root.querySelectorAll('.cols')) [...box.querySelectorAll('.colhead b')].forEach((b, j) => { b.textContent = `Column ${j + 1}`; });
 }
@@ -857,7 +1049,7 @@ function readColumn(form, prefix, problems, newTable) {
     }
     if (col.min !== undefined && col.max !== undefined && col.min > col.max) problems.push({ el: part('cmax'), msg: 'The largest is smaller than the smallest.' });
   }
-  if (['text', 'list', 'links'].includes(kind) && el('cml').value.trim()) {
+  if (['text', 'list', 'links', 'files'].includes(kind) && el('cml').value.trim()) {
     const n = Number(el('cml').value);
     if (!Number.isSafeInteger(n) || n < 1) problems.push({ el: part('cml'), msg: 'Write a whole number, 1 or more.' }); else col.max_length = n;
   }
@@ -1050,6 +1242,7 @@ async function proposeForm({ heading, intro, ops, message, parent, revise, back,
   const all = await specs(true);
   const cards = await editorCards(all, ops);
   const showCount = parent || revise;
+  await loadFiles(cards.flatMap((c) => (c.spec ? fileRefs(c.spec, { ...c.base, ...Object.fromEntries(Object.entries(c.op.fields ?? {})) }) : [])));
   main.innerHTML = `<div class="crumbs">${back}</div><h1>${esc(heading)}</h1><p class="muted">${intro}</p>
     ${note ?? ''}
     <form class="stack" id="f" novalidate>
@@ -1062,6 +1255,7 @@ async function proposeForm({ heading, intro, ops, message, parent, revise, back,
     </form>`;
   const form = document.getElementById('f');
   wireColumns(form, all);
+  wireFiles(form);
   form.addEventListener('click', (e) => {
     const t = e.target.closest('[data-toggle-out]');
     if (t) { t.closest('[data-left-out]').classList.toggle('out'); form.dispatchEvent(new Event('change', { bubbles: true })); return; }
@@ -1073,6 +1267,7 @@ async function proposeForm({ heading, intro, ops, message, parent, revise, back,
   growForDraft(form, all);
   restoreDraft(form);
   showColumnParts(form);
+  await drawFileFields(form);
   mark();
   form.onsubmit = async (e) => {
     e.preventDefault();
@@ -1310,7 +1505,7 @@ async function route() {
   hideStaleBar();
   const params = new URLSearchParams(query ?? '');
   const parts = (path || '').split('/').filter(Boolean).map((x) => { try { return decodeURIComponent(x); } catch { return x; } });
-  if (parts[0] !== 'signin' && parts[0] !== 'signup') sessionStorage.setItem('mosaic.back', location.hash || '#/');
+  if (parts[0] !== 'signin' && parts[0] !== 'signup' && parts[0] !== 'verify') sessionStorage.setItem('mosaic.back', location.hash || '#/');
   for (const a of document.querySelectorAll('nav a')) a.classList.toggle('on', a.dataset.nav === ({ p: 'proposals', proposals: 'proposals', propose: 'proposals', log: 'log', commit: 'log', guide: 'guide' }[parts[0]] ?? (parts[0] === undefined || parts[0] === 't' || parts[0] === 'r' ? 'tables' : '')));
   const n = (x) => /^\d+$/.test(x ?? '') ? Number(x) : NaN;
   // ?v= and ?rev= are whole numbers from 1; anything else is a page that can't exist.
@@ -1332,7 +1527,8 @@ async function route() {
     else if (parts[0] === 'proposals' && parts.length === 1) await proposalsPage(params.get('state') ?? '', params.get('person'));
     else if (parts[0] === 'propose' && parts.length === 1) await proposeTablesPage(params.get('mode'));
     else if (parts[0] === 'guide' && parts.length === 1) await guidePage();
-    else if ((parts[0] === 'signin' || parts[0] === 'signup') && parts.length === 1) authPage(parts[0]);
+    else if ((parts[0] === 'signin' || parts[0] === 'signup') && parts.length === 1) authPage(parts[0], params.get('by'));
+    else if (parts[0] === 'verify' && parts.length === 1) await verifyPage();
     else if (parts[0] === 'log' && parts.length === 1) await logPage();
     else if (parts[0] === 'keys' && parts.length === 1) await keysPage();
     else if (parts[0] === 'cli' && parts[1] && parts.length === 2) await cliPage(parts[1]);
@@ -1360,13 +1556,15 @@ async function route() {
 async function personPage(id) {
   const [p, props] = await Promise.all([get(`person/${encodeURIComponent(id)}`), get(`proposals?person=${encodeURIComponent(id)}`)]);
   const self = me.current?.id === p.id;
-  const canVouch = canWrite() && !self && !p.vouched_by.some((x) => x.id === me.current.id);
+  const canVouch = canWrite() && !self && p.email_verified !== false && !p.vouched_by.some((x) => x.id === me.current.id);
   const canRevoke = me.current?.admin && p.vouched_by.length > 0;
   const by = p.vouched_by.map((x) => `<a href="#/people/${esc(x.id)}">${esc(x.name)}</a>`).join(', ');
   main.innerHTML = `<div class="person-head">${avatar(p.photo ? p.id : null, p.name, 64)}<div><h1>${esc(p.name)}</h1>
       <div class="muted small">@${esc(p.username)}${p.admin ? ' · admin' : ''}</div></div></div>
     <p>${p.admin ? 'An admin account, vouched from the start.' : by ? `Vouched by ${by}.` : 'Not vouched yet.'}</p>
-    ${self && !p.vouched ? `<div class="box">To propose, suggest or comment you need a vouch from someone already vouched. Share this page with someone who knows you: <code>${esc(location.href)}</code></div>` : ''}
+    ${p.email_verified === false ? `<p class="muted">Hasn’t verified their email yet${p.vouched ? '' : ', so nobody can vouch for them until they do'}.</p>` : ''}
+    ${self && p.email_verified === false ? `<div class="box">Verify your email: enter the code we sent you on <a href="#/account">your account page</a>.${p.vouched ? '' : ' Then share this page with someone who knows you, for a vouch.'}</div>`
+      : self && !p.vouched ? `<div class="box">To propose, suggest or comment you need a vouch from someone already vouched. Share this page with someone who knows you: <code>${esc(location.href)}</code></div>` : ''}
     <div class="actions">
       ${canVouch ? `<button class="btn primary" id="vouch">Vouch for ${esc(p.name)}</button>` : ''}
       ${canRevoke ? `<button class="btn danger" id="revoke">Take back vouches for ${esc(p.name)}</button>` : ''}
@@ -1489,7 +1687,7 @@ window.addEventListener('hashchange', async () => {
 const isField = (el) => el && el.matches?.('input, textarea, select') && !el.matches('[data-live-ok]');
 main.addEventListener('focusin', (e) => { if (isField(e.target)) touched = true; });
 main.addEventListener('input', (e) => { if (isField(e.target)) touched = true; });
-const FORM_ROUTES = /^(signin|signup|propose)$|\/(edit|delete|new|suggest|update)$/;
+const FORM_ROUTES = /^(signin|signup|verify|account|propose)$|\/(edit|delete|new|suggest|update)$/;
 function heldStill() {
   if (touched || FORM_ROUTES.test(current)) return true;
   if (isField(document.activeElement) && main.contains(document.activeElement)) return true;
