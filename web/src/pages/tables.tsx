@@ -13,10 +13,11 @@ import { Loaded, usePage } from '@/app/load';
 import { get } from '@/lib/api';
 import { fileMeta, fileRefs, isRedacted, loadFiles, pointers, specOf, specs, titleOf, titlesFor, type Column, type Spec, type TableInfo, type Titles } from '@/lib/data';
 import { textDiff } from '@/lib/diff';
+import { count as countText } from '@/lib/word-diff.js';
 import { plural, when } from '@/lib/words';
 import { cn } from '@/lib/utils';
 
-const countChars = (s: string): number => (globalThis as any).mosaicDiff.count(s);
+const countChars = (s: string): number => countText(s);
 const enc = encodeURIComponent;
 
 // ---- home ---------------------------------------------------------------------------------------------------
