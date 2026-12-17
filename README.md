@@ -34,15 +34,25 @@ Every action is one transaction under the canon's lock, so two merges at once ca
 
 ## Accounts (preview)
 
-An account is a username, a real name shown with everything it does, and a password stored only as a scrypt hash. A browser can be signed in to several accounts and switch between them. A new account may open one proposal a minute. Emailed sign-in codes replace passwords when accounts are built for real.
+Anyone can read Mosaic without an account, and anyone can make one. An account is a username, a real name shown with everything it does, a profile photo, an email and a password stored only as a scrypt hash. A browser can be signed in to several accounts and switch between them. A new account may open one proposal a minute. Emailed sign-in codes replace passwords when accounts are built for real.
 
 ## Registering
 
-A new account needs a first and last name, a profile photo and a phone number, verified with a code sent by text (the texts start once a sender is set up; until then numbers are kept unverified and checked at the next sign-in). An email can be added later from the account page. The name and photo show with everything the account does; the phone number and email are shown only to the account itself and never go in the event log.
+A new account needs a username, a first and last name, a profile photo, a password and an email. One email belongs to one account, whatever its case. The name and photo show with everything the account does; the email is shown only to the account itself and never goes in the event log. It can be changed from the account page but not removed.
+
+## Vouching
+
+To propose, suggest, comment, accept, withdraw or do anything else to proposals, an account needs a vouch from an account that is already vouched. The admin account is vouched from the start, so every vouch traces back to it. One vouch is enough.
+
+- **Every account has a page** (`#/people/<id>` on the site, `GET /api/person/<id>` in the API) with its name, photo, who vouched for it and its proposals. A new account shares its page with someone who knows it.
+- **Only a vouched account vouches**, never for itself, and once for each person: `POST /api/vouch/<id>`. A key can't vouch.
+- **Vouches are kept like the canon.** Nothing changes or removes one. An admin account takes vouches back with `POST /api/vouch/<id>/revoke`, which adds a revoke beside each vouch for that account. Everyone vouched only through it loses their vouch too; anyone another vouched account vouched for keeps theirs.
+- **The database holds the same rules**: no vouching for yourself, only a vouched account vouches, only an admin account revokes. Who may write to proposals is checked by the app.
+- An unvouched account, signed in or with a key, is refused with: "to propose, suggest or comment you need a vouch from someone already vouched; share your page with someone who knows you". `GET /api/me` says whether the current account is vouched.
 
 ## Keys for agents
 
-A key lets a program or an AI agent act as an account: send `Authorization: Bearer mk_...` with any request the page makes. Everything a key does shows under its account's name, and the event log notes which key. A key can propose, suggest, comment, merge if its account is an admin, and so on, but can't sign in, change the account or make keys. It is shown once, kept only as a hash, and stops working the moment it is revoked. Make and revoke them from Keys for agents in the account menu.
+A key lets a program or an AI agent act as an account: send `Authorization: Bearer mk_...` with any request the page makes. Everything a key does shows under its account's name, and the event log notes which key. A key can propose, suggest, comment, merge if its account is an admin, and so on, if its account is vouched, but can't sign in, change the account, make keys or vouch. It is shown once, kept only as a hash, and stops working the moment it is revoked. Make and revoke them from Keys for agents in the account menu. Agents should use the `mosaic` command line (coming soon) rather than keys.
 
 ## Preview or real
 
@@ -58,7 +68,7 @@ Each row's page lists everyone whose words or values are still in it, most first
 
 ## The event log
 
-Everything that happens is kept in `ev.events`, append-only like the canon, so later features (profiles, credit, how often data is used) can be built from real history. A write (signing up or in, proposing, merging, accepting, rejecting, withdrawing, commenting) names the account that made it, its target, the rows it touched, and the reason if it was refused. A read never names an account: it carries only a reader id, a hash with a salt that changes every day, so readers can be counted without a record of what any one person looked at. No IP address, full user agent or password is stored. An app can name itself in an `x-mosaic-client` header.
+Everything that happens is kept in `ev.events`, append-only like the canon, so later features (profiles, credit, how often data is used) can be built from real history. A write (signing up or in, proposing, merging, accepting, rejecting, withdrawing, commenting, vouching and taking a vouch back) names the account that made it, its target, the rows it touched, and the reason if it was refused. A read never names an account: it carries only a reader id, a hash with a salt that changes every day, so readers can be counted without a record of what any one person looked at. No IP address, full user agent or password is stored. An app can name itself in an `x-mosaic-client` header.
 
 ## Try the browse page
 

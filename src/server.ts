@@ -1,12 +1,13 @@
 // The preview's server: a small web API over the canon and its edit proposals, and the page itself (public/).
-// Reading needs no account. Proposing, suggesting, commenting, accepting, merging and rejecting need one; a
-// browser can be signed in to several accounts and switch between them. Run:
+// Reading needs no account, and anyone can make one. Proposing, suggesting, commenting, accepting, merging and
+// rejecting need an account that is vouched for (README.md, "Vouching"); a browser can be signed in to several
+// accounts and switch between them. Run:
 //   DATABASE_URL=postgres://... node src/server.ts  (PORT, default 8080)
 import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import pg from 'pg';
-import { endSession, keyAccount, listKeys, newKey, newSession, photoOf, profile, revokeKey, sessions, signin, signup, updateProfile, type Account } from './accounts.ts';
+import { endSession, isVouched, keyAccount, listKeys, mustBeVouched, newKey, newSession, person, photoOf, profile, revokeKey, revokeVouches, sessions, signin, signup, updateProfile, vouch, type Account } from './accounts.ts';
 import { MosaicError, bad } from './errors.ts';
 import { logEvent, readerId, type Event } from './events.ts';
 import { ROW_ID } from './ids.ts';
@@ -67,9 +68,15 @@ function actor(me: Me): proposals.Actor {
   return { person: me.current.id, name: me.current.name, admin: me.current.admin };
 }
 
-// New accounts stay closed until phone numbers can be verified by a texted code. MOSAIC_SIGNUPS=open opens them.
-const SIGNUPS_OPEN = process.env.MOSAIC_SIGNUPS === 'open';
-const publicMe = (me: Me) => ({ current: me.current, accounts: me.accounts, signups_open: SIGNUPS_OPEN });
+/** Whoever writes to proposals: signed in or with a key, and vouched for. */
+async function writer(me: Me): Promise<proposals.Actor> {
+  const a = actor(me);
+  await mustBeVouched(pool, a.person);
+  return a;
+}
+
+/** Who is signed in here, and whether the current account is vouched for. */
+const meOut = async (current: Account | null, accounts: Account[]) => ({ current, accounts, vouched: current ? await isVouched(pool, current.id) : false });
 
 // New accounts from one address: a few an hour, so the preview can't be flooded. Only accounts actually made count,
 // so a typo or a taken username never uses up a turn; tries of any kind have a looser limit of their own.
@@ -122,7 +129,8 @@ async function getApi(parts: string[], u: URLSearchParams, me: Me): Promise<unkn
       const x = pr.rows[0]!;
       return { build, seq: Number(r.rows[0]?.seq ?? 0), hash: r.rows[0]?.hash ?? null, activity: `${x.n ?? 0}.${x.c ?? 0}.${x.o ?? 0}`, mode: (await settings()).mode };
     }
-    case 'me': return { ...publicMe(me), key: me.key ? { label: me.key.label } : undefined };
+    case 'me': return { ...(await meOut(me.current, me.accounts)), key: me.key ? { label: me.key.label } : undefined };
+    case 'person': return person(pool, String(id ?? ''));
     case 'keys': return listKeys(pool, actor(me).person);
     case 'account': return profile(pool, actor(me).person);
     case 'settings': return settings();
@@ -145,6 +153,7 @@ async function postApi(parts: string[], b: Record<string, unknown>, me: Me, ip: 
   const [what, id, action] = parts;
   // A key acts only within its account: it can't sign in or out, switch, or make and revoke keys.
   if (me.key && ['signup', 'signin', 'switch', 'signout', 'keys', 'account'].includes(what ?? '')) throw new MosaicError(403, 'a key can propose, suggest, comment and the like, but not manage accounts or keys; do that signed in on the site');
+  if (me.key && what === 'vouch') throw new MosaicError(403, 'a key can’t vouch for anyone; vouch signed in on the site');
   switch (what) {
     case 'account': return updateProfile(pool, actor(me).person, b);
     case 'keys': {
@@ -153,8 +162,14 @@ async function postApi(parts: string[], b: Record<string, unknown>, me: Me, ip: 
       if (!id) return newKey(pool, a.person, b.label);
       break;
     }
+    case 'vouch': {
+      if (!me.current) throw new MosaicError(401, 'sign in first');
+      if (!id || !/^u_[0-9a-hjkmnp-tv-z]{10}$/.test(id)) throw new MosaicError(404, 'no such account');
+      if (action === 'revoke') return revokeVouches(pool, me.current, id);
+      if (!action) return vouch(pool, me.current, id);
+      break;
+    }
     case 'signup': {
-      if (!SIGNUPS_OPEN) throw new MosaicError(403, 'new accounts are closed for now; they open once phone numbers can be verified');
       if (recent(signups, ip).length >= 5) throw new MosaicError(429, 'five new accounts from here in the last hour is the most for now; try again later');
       const tries = recent(signupTries, ip);
       if (tries.length >= 30) throw new MosaicError(429, 'too many tries from here; wait a little and try again');
@@ -163,7 +178,7 @@ async function postApi(parts: string[], b: Record<string, unknown>, me: Me, ip: 
       recent(signups, ip).push(Date.now());
       const t = await newSession(pool, a.id);
       setSession(me, [...me.tokens, t], a.id);
-      return { current: a, accounts: [...me.accounts, a] };
+      return meOut(a, [...me.accounts, a]);
     }
     case 'signin': {
       const who = `u:${String(b.username ?? '').trim().toLowerCase()}`;
@@ -174,37 +189,38 @@ async function postApi(parts: string[], b: Record<string, unknown>, me: Me, ip: 
         throw e;
       }
       const already = me.accounts.find((x) => x.id === a.id);
-      if (already) { setSession(me, me.tokens, a.id); return { current: a, accounts: me.accounts }; }
+      if (already) { setSession(me, me.tokens, a.id); return meOut(a, me.accounts); }
       const t = await newSession(pool, a.id);
       setSession(me, [...me.tokens, t], a.id);
-      return { current: a, accounts: [...me.accounts, a] };
+      return meOut(a, [...me.accounts, a]);
     }
     case 'switch': {
       const a = me.accounts.find((x) => x.id === b.account);
       if (!a) throw bad('this browser is not signed in to that account');
       setSession(me, me.tokens, a.id);
-      return { current: a, accounts: me.accounts };
+      return meOut(a, me.accounts);
     }
     case 'signout': {
-      if (!me.current) return publicMe(me);
+      if (!me.current) return meOut(null, me.accounts);
       const i = me.accounts.findIndex((x) => x.id === me.current!.id);
       await endSession(pool, me.tokens[i]!);
       const tokens = me.tokens.filter((_, j) => j !== i);
       const accounts = me.accounts.filter((_, j) => j !== i);
       setSession(me, tokens, accounts[0]?.id ?? null);
-      return { current: accounts[0] ?? null, accounts };
+      return meOut(accounts[0] ?? null, accounts);
     }
-    case 'proposals': return proposals.open(pool, actor(me), { message: b.message, changes: b.changes, parent: b.parent ?? undefined });
+    case 'proposals': return proposals.open(pool, await writer(me), { message: b.message, changes: b.changes, parent: b.parent ?? undefined });
     case 'proposal': {
       const num = int(id ?? null);
+      const a = await writer(me);
       switch (action) {
-        case 'merge': return proposals.merge(pool, actor(me), num);
-        case 'accept': return proposals.accept(pool, actor(me), num);
-        case 'reject': return proposals.reject(pool, actor(me), num, b.reason);
-        case 'withdraw': return proposals.withdraw(pool, actor(me), num);
-        case 'comment': return proposals.comment(pool, actor(me), num, { body: b.body, change: b.change, column: b.column });
-        case 'revise': return proposals.revise(pool, actor(me), num, { message: b.message, changes: b.changes });
-        case 'decline': return proposals.decline(pool, actor(me), num, b.reason);
+        case 'merge': return proposals.merge(pool, a, num);
+        case 'accept': return proposals.accept(pool, a, num);
+        case 'reject': return proposals.reject(pool, a, num, b.reason);
+        case 'withdraw': return proposals.withdraw(pool, a, num);
+        case 'comment': return proposals.comment(pool, a, num, { body: b.body, change: b.change, column: b.column });
+        case 'revise': return proposals.revise(pool, a, num, { message: b.message, changes: b.changes });
+        case 'decline': return proposals.decline(pool, a, num, b.reason);
       }
     }
   }
@@ -215,7 +231,7 @@ async function postApi(parts: string[], b: Record<string, unknown>, me: Me, ip: 
 
 // The page polls these to stay current; they say nothing about what anyone read or did.
 const QUIET = new Set(['head', 'me', 'titles', 'photo', 'account']);
-const WRITES: Record<string, string> = { signup: 'signup', signin: 'signin', switch: 'switch', signout: 'signout', proposals: 'propose', account: 'account_update' };
+const WRITES: Record<string, string> = { signup: 'signup', signin: 'signin', switch: 'switch', signout: 'signout', proposals: 'propose', account: 'account_update', vouch: 'vouch' };
 
 // Which app asked: its own name if it gives one (x-mosaic-client), else "browser", else the first word of its
 // user agent (like curl/8.5.0). Never the whole user agent, which could tell people apart.
@@ -243,13 +259,15 @@ function eventOf(req: IncomingMessage, parts: string[], q: URLSearchParams, me: 
   }
   // Writes name the account that made them, or for a refused sign-in or sign-up, only the reader id.
   const account = (what === 'signup' || what === 'signin') ? (o.current?.id ?? null) : (me.current?.id ?? null);
-  const kind = what === 'proposal' ? (action ?? 'proposal').replace(/[^a-z_]/g, '_') : what === 'keys' ? (action === 'revoke' ? 'key_revoke' : 'key_make') : WRITES[what] ?? 'unknown';
-  const target = what === 'proposal' ? id : what === 'proposals' ? (o.num != null ? String(o.num) : null) : what === 'switch' ? account : null;
+  const kind = what === 'proposal' ? (action ?? 'proposal').replace(/[^a-z_]/g, '_') : what === 'keys' ? (action === 'revoke' ? 'key_revoke' : 'key_make')
+    : what === 'vouch' ? (action === 'revoke' ? 'vouch_revoke' : 'vouch') : WRITES[what] ?? 'unknown';
+  const target = what === 'proposal' || what === 'vouch' ? (id ?? null) : what === 'proposals' ? (o.num != null ? String(o.num) : null) : what === 'switch' ? account : null;
   const extra: Record<string, unknown> = {};
   if (what === 'proposals' && o.checks) extra.checks_ok = o.checks.ok;
   if (action === 'merge' && o.commit) { extra.commit = o.commit.seq; }
   if (action === 'accept' && o.into) { extra.into = o.into; extra.rev = o.rev; }
   if (action === 'revise' && o.rev) { extra.rev = o.rev; extra.checks_ok = o.checks?.ok; }
+  if (what === 'vouch' && !err) { extra.vouched = o.vouched; if (o.revoked) extra.revoked = o.revoked; }
   const ids = action === 'merge' && o.commit ? o.commit.records.map((r: { id: string }) => r.id) : undefined;
   return { kind, account, reader: account ? null : reader, target, ids, ...base, detail: err ? { error: err.message } : Object.keys(extra).length ? extra : undefined };
 }
