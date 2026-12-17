@@ -10,9 +10,16 @@ let me = { current: null, accounts: [], vouched: false };
 
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 async function api(path, body) {
-  const r = await fetch(`/api/${path}`, body === undefined ? {} : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  let r;
+  try { r = await fetch(`/api/${path}`, body === undefined ? {} : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }); }
+  catch { throw Object.assign(new Error('Mosaic can’t be reached right now. Check your connection, then try again.'), { status: 0 }); }
   const out = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(out.error || r.statusText);
+  if (!r.ok) {
+    // A server error or a page from a proxy says nothing useful: say it plainly instead.
+    const msg = r.status >= 500 && (!out.error || out.error === 'something went wrong') ? 'Something went wrong on Mosaic’s side. Try again in a moment.'
+      : out.error || (r.status === 429 ? 'Too many tries; wait a moment and try again.' : `Mosaic answered with an error (${r.status}). Try again in a moment.`);
+    throw Object.assign(new Error(msg), { status: r.status });
+  }
   return out;
 }
 const get = (path) => api(path);
@@ -144,13 +151,17 @@ const initials = (name) => esc(String(name || '?').split(/\s+/).filter(Boolean).
 const avatar = (person, name, size = 24) => `<span class="avatar" style="width:${size}px;height:${size}px;font-size:${Math.round(size * 0.42)}px"><span>${initials(name)}</span>${person ? `<img src="/api/photo/${esc(person)}" alt="" loading="lazy" onerror="this.remove()">` : ''}</span>`;
 // Proposing, suggesting and commenting need an account that someone already vouched for.
 const canWrite = () => Boolean(me.current && me.vouched);
-const needSignIn = () => me.current
+const needSignIn = () => me.unknown ? `<div class="box">Mosaic can’t be reached right now, so it can’t tell whether you’re signed in. This page tries again by itself.</div>`
+  : me.current
   ? `<div class="box">To propose, suggest or comment you need a vouch from someone already vouched. Share <a href="#/people/${esc(me.current.id)}">your page</a> with someone who knows you.</div>`
   : `<div class="box">To propose, suggest or comment, <a href="#/signin">sign in</a> or <a href="#/signup">make an account</a>.</div>`;
 
 // ---- accounts --------------------------------------------------------------------------------------------------
 
 async function loadMe() { me = await get('me'); drawAcct(); }
+// On first load a failed /api/me still draws the page, signed out; poll() says Offline.
+// poll() tries again once Mosaic answers.
+const firstMe = () => loadMe().catch(() => { me = { current: null, accounts: [], unknown: true }; drawAcct(); });
 function drawAcct() {
   if (!me.current) { acct.innerHTML = `<a class="btn" href="#/signin">Sign in</a>`; return; }
   acct.innerHTML = `<button class="who" id="who">${avatar(me.current.id, me.current.name, 22)}<span class="who-name">${esc(me.current.name)}${me.current.admin ? ' · admin' : ''}</span> ▾</button>
@@ -158,13 +169,16 @@ function drawAcct() {
       ${me.accounts.map((a) => `<button data-switch="${a.id}" class="${a.id === me.current.id ? 'cur' : ''}">${esc(a.name)} <span class="muted small">@${esc(a.username)}${a.admin ? ' · admin' : ''}</span></button>`).join('')}
       <hr><a href="#/signin">Add another account</a><a href="#/people/${me.current.id}">Your page</a><a href="#/proposals?person=${me.current.id}">My proposals</a><a href="#/account">Your account</a><a href="#/keys">Keys for agents</a>
       <button id="signout">Sign out of ${esc(me.current.name)}</button>
+      <div class="err small" id="menuerr" hidden></div>
     </div>`;
   const menu = document.getElementById('menu');
   document.getElementById('who').onclick = (e) => { e.stopPropagation(); menu.hidden = !menu.hidden; };
   menu.onclick = async (e) => {
     const b = e.target.closest('[data-switch]');
-    if (b) { me = await api('switch', { account: b.dataset.switch }); drawAcct(); route(); }
-    if (e.target.id === 'signout') { me = await api('signout', {}); drawAcct(); route(); }
+    try {
+      if (b) { me = await api('switch', { account: b.dataset.switch }); drawAcct(); route(); }
+      if (e.target.id === 'signout') { me = await api('signout', {}); drawAcct(); route(); }
+    } catch (x) { const m = document.getElementById('menuerr'); if (m) { m.textContent = x.message; m.hidden = false; menu.hidden = false; } }
   };
 }
 document.addEventListener('click', () => { const m = document.getElementById('menu'); if (m) m.hidden = true; });
@@ -282,14 +296,14 @@ async function home() {
   const [all, commits, props] = await Promise.all([specs(true), get('log?limit=6'), get('proposals?state=open')]);
   main.innerHTML = `
     <p class="lede">Mosaic is an open set of facts, kept in tables. Anyone can propose a change, nothing changes until it is merged, and nothing is ever erased. ${guideSeen() ? '<a href="#/guide">How it works</a>' : ''}</p>
-    ${guideSeen() ? '' : `<div class="box guide-banner"><b>New here?</b> The <a href="#/guide">guide</a> shows everything in about two minutes${mode === 'real' ? '' : ', using the example data'}. <button class="linkbtn" id="hideGuide">Hide</button></div>`}
+    ${guideSeen() ? '' : `<div class="box guide-banner"><b>New here?</b> The <a href="#/guide">guide</a> shows everything in about two minutes${mode === 'real' || !all.length ? '' : ', using the example data'}. <button class="linkbtn" id="hideGuide">Hide</button></div>`}
     <h1>Tables</h1>
     <p class="muted">Each table holds one kind of thing. Every column says what it means. Nothing changes here except through an edit proposal.</p>
     <table><thead><tr><th>Table</th><th class="hide-narrow">What it holds</th><th class="n">Rows</th></tr></thead><tbody>
     ${all.map((t) => `<tr class="click" data-href="#/t/${encodeURIComponent(t.name)}"><td><a href="#/t/${encodeURIComponent(t.name)}">${esc(t.name)}</a></td>
-      <td class="hide-narrow muted">${esc(t.description)}</td><td class="n">${t.rows.toLocaleString()}</td></tr>`).join('') || '<tr><td colspan="3" class="muted">No tables yet.</td></tr>'}
+      <td class="hide-narrow muted">${esc(t.description)}</td><td class="n">${t.rows.toLocaleString()}</td></tr>`).join('') || '<tr><td colspan="3" class="muted">No tables yet. <a href="#/propose">Propose the first one</a>.</td></tr>'}
     </tbody></table>
-    <h2>Open proposals</h2>${proposalTable(props.slice(0, 6))}
+    <h2>Open proposals</h2>${proposalTable(props.slice(0, 6), 'None open right now.')}
     <p class="small"><a href="#/proposals">All proposals</a> · <a href="#/propose">Propose table changes</a></p>
     <h2>Latest commits</h2>${commitTable(commits)}
     <p class="small"><a href="#/log">The whole log</a></p>`;
@@ -297,7 +311,7 @@ async function home() {
 }
 
 function commitTable(commits) {
-  if (!commits.length) return '<p class="muted">Nothing yet.</p>';
+  if (!commits.length) return '<p class="muted">No commits yet. Each proposal that merges lands here as one commit.</p>';
   return `<table><thead><tr><th class="n">#</th><th>Why</th><th>Who</th><th class="hide-narrow">When</th></tr></thead><tbody>
     ${commits.map((c) => `<tr class="click" data-href="#/commit/${c.seq}"><td class="n mono"><a href="#/commit/${c.seq}">${c.seq}</a></td><td><a class="quiet" href="#/commit/${c.seq}">${esc(c.why.split('\n')[0])}</a>${c.kind === 'schema' ? ' <span class="kind">tables</span>' : ''}</td>
       <td>${(c.authors ?? [c.by]).map((a) => esc(a.name)).join(', ')}</td>
@@ -326,7 +340,7 @@ async function logPage() {
   const commits = await get('log?limit=200');
   main.innerHTML = `<h1>Log</h1><p class="muted">Every commit, newest first. Each is the merge of one edit proposal, and records the fingerprint of the commit before it, so the history can't be quietly changed. Open one to see every row it changed.</p>
     ${commitTable(commits)}
-    <details><summary>Fingerprints</summary><ul class="plain mono small">${commits.map((c) => `<li>#${c.seq} ${esc(c.hash)}</li>`).join('')}</ul></details>`;
+    ${commits.length ? `<details><summary>Fingerprints</summary><ul class="plain mono small">${commits.map((c) => `<li>#${c.seq} ${esc(c.hash)}</li>`).join('')}</ul></details>` : '<p class="small"><a href="#/proposals?state=open">See open proposals</a></p>'}`;
 }
 
 async function tablePage(name, q) {
@@ -504,8 +518,8 @@ async function rowPage(id, v) {
 
 // ---- proposals -----------------------------------------------------------------------------------------------
 
-function proposalTable(list) {
-  if (!list.length) return '<p class="muted">None.</p>';
+function proposalTable(list, none = 'None.') {
+  if (!list.length) return `<p class="muted">${none}</p>`;
   return `<table><thead><tr><th class="n">#</th><th>Proposal</th><th class="hide-narrow">By</th><th>State</th></tr></thead><tbody>
     ${list.map((p) => `<tr class="click" data-href="#/p/${p.num}"><td class="n mono">${p.num}</td>
       <td><a href="#/p/${p.num}">${esc(p.title)}</a>${p.parent ? ` <span class="kind">on #${p.parent}</span>` : ''}${p.suggestions ? ` <span class="muted small">${plural(p.suggestions, 'suggestion')}</span>` : ''}
@@ -515,6 +529,7 @@ function proposalTable(list) {
 }
 
 async function proposalsPage(state, person) {
+  if (state && !STATES[state]) state = '';
   const qs = new URLSearchParams();
   if (state) qs.set('state', state);
   if (person) qs.set('person', person);
@@ -524,7 +539,7 @@ async function proposalsPage(state, person) {
     <p class="muted">Every change starts here, and stays here whatever happens to it. <a href="#/guide">How proposals work</a></p>
     <div class="tabs">${tab('', 'All')}${Object.entries(STATES).map(([k, v]) => tab(k, v)).join('')}</div>
     ${canWrite() ? '<div class="actions"><a class="btn" href="#/propose">Propose table changes</a><span class="muted small">To change a row, open it and choose Propose an edit.</span></div>' : needSignIn()}
-    ${proposalTable(list)}`;
+    ${proposalTable(list, `No ${state ? `${STATES[state].toLowerCase()} ` : ''}proposals${person ? ' by this person' : ''} yet.`)}`;
 }
 
 function treeHtml(family, here) {
@@ -1092,17 +1107,23 @@ async function newRowPage(table) {
   return proposeForm({ heading: `Propose a new row in ${table}`, intro: 'Fill in what you know. Required columns must be filled in.', ops: [{ op: 'put', type: table, fields: {} }], message: '', back: `<a href="#/t/${encodeURIComponent(table)}">${esc(table)}</a>` });
 }
 
+// A form that can't be used on this proposal: say why, and link back to it.
+function cantPage(heading, why, links) {
+  main.innerHTML = `<h1>${esc(heading)}</h1><p class="muted">${esc(why)}</p><div class="actions">${links}</div>`;
+}
+const backTo = (p) => `<a href="#/p/${p.num}">Back to #${p.num} ${esc(p.title)}</a>`;
+
 async function suggestPage(num) {
   const p = await get(`proposal/${num}`);
-  if (p.state !== 'open') throw new Error(`#${num} is ${STATES[p.state]?.toLowerCase() ?? p.state}, so it takes no more suggestions.`);
+  if (p.state !== 'open') return cantPage(`Suggest a revision of #${num}`, `#${num} is ${STATES[p.state]?.toLowerCase() ?? p.state}, so it takes no more suggestions.`, backTo(p));
   return proposeForm({ heading: `Suggest a revision of #${num}`, intro: `Change anything in ${esc(p.by.name)}’s proposal. What you change turns blue. Your suggestion stacks on it; ${esc(p.by.name)} or the admin account can accept it, and then it becomes #${num}’s next revision with your changes credited to you.`, ops: p.raw, message: '', placeholder: 'Say what you changed and why', parent: num, back: `<a href="#/p/${num}">#${num} ${esc(p.title)}</a>` });
 }
 
 // The author edits their own open proposal or suggestion: the same form, filled in with its newest revision.
 async function editProposalPage(num) {
   const p = await get(`proposal/${num}`);
-  if (p.state !== 'open') throw new Error(`#${num} is ${STATES[p.state]?.toLowerCase() ?? p.state}, so it can’t be edited.`);
-  if (me.current && me.current.id !== p.by.person) throw new Error(`Only ${p.by.name} can edit #${num}. You can suggest a revision instead.`);
+  if (p.state !== 'open') return cantPage(`Edit #${num}`, `#${num} is ${STATES[p.state]?.toLowerCase() ?? p.state}, so it can’t be edited.`, backTo(p));
+  if (me.current && me.current.id !== p.by.person) return cantPage(`Edit #${num}`, `Only ${p.by.name} can edit #${num}. You can suggest a revision instead.`, `<a class="btn" href="#/p/${num}/suggest">Suggest a revision</a> ${backTo(p)}`);
   return proposeForm({ heading: `Edit #${num}`, intro: `Change anything, then save. It becomes revision ${p.latest_rev + 1}; the earlier ones stay readable.`, ops: p.raw, message: p.message, revise: num, back: `<a href="#/p/${num}">#${num} ${esc(p.title)}</a>`, button: `Save as revision ${p.latest_rev + 1}` });
 }
 
@@ -1147,8 +1168,10 @@ function rebuild(was, now, mine) {
 
 async function updateSuggestionPage(num) {
   const s = await get(`proposal/${num}`);
-  if (s.parent === null || s.state !== 'open') throw new Error(`#${num} is not an open suggestion.`);
+  if (s.state !== 'open') return cantPage(`Bring #${num} up to date`, `#${num} is ${STATES[s.state]?.toLowerCase() ?? s.state}, so there is nothing to bring up to date.`, backTo(s));
+  if (s.parent === null) return cantPage(`Bring #${num} up to date`, `#${num} isn’t a suggestion on another proposal, so there is nothing to bring up to date.`, backTo(s));
   if (!s.stale) { location.replace(`#/p/${num}/edit`); return; }
+  if (me.current && me.current.id !== s.by.person) return cantPage(`Bring #${num} up to date`, `Only ${s.by.name} can bring #${num} up to date.`, backTo(s));
   const [now, was] = await Promise.all([get(`proposal/${s.parent}`), get(`proposal/${s.parent}?rev=${s.parent_rev}`)]);
   const { ops, clashes } = rebuild(was.raw, now.raw, s.raw);
   const note = `<div class="note">This starts from #${s.parent}’s newest revision (${now.latest_rev}) with your changes from #${num} carried over.${clashes.length ? ` <b>${plural(clashes.length, 'part')} changed in both</b>; #${s.parent}’s newest version of ${clashes.length === 1 ? 'it is' : 'them is'} kept, so check ${clashes.length === 1 ? 'it' : 'them'} and put your change back if it still matters.` : ' Nothing clashed.'}</div>`;
@@ -1255,14 +1278,15 @@ async function proposeTablesPage(mode) {
 async function guidePage() {
   localStorage.setItem('mosaic.guide', '1');
   // The example links point at the preview's example data; real Mosaic has its own rows, so they go.
-  const ex = (html) => (mode === 'real' ? '' : html);
   const laws = await get('rows?table=laws&limit=100').catch(() => ({ rows: [] }));
+  const examples = mode !== 'real' && laws.rows.length > 0;
+  const ex = (html) => (examples ? html : '');
   const find = (name) => laws.rows.find((r) => r.fields.name === name)?.id;
   const ccpa = find('California Consumer Privacy Act');
   const gdpr = find('General Data Protection Regulation');
   const step = (n, title, text, links) => `<div class="step"><div class="num">${n}</div><div><h3>${title}</h3><p>${text}</p>${links ? `<p class="small">${links}</p>` : ''}</div></div>`;
   main.innerHTML = `<h1>How Mosaic works</h1>
-    <p class="muted">Mosaic is an open set of facts, kept in tables. Anyone can propose a change, nothing changes until it is merged, and nothing is ever erased.${mode === 'real' ? '' : ' This preview has example data to try it on.'}</p>
+    <p class="muted">Mosaic is an open set of facts, kept in tables. Anyone can propose a change, nothing changes until it is merged, and nothing is ever erased.${examples ? ' This preview has example data to try it on.' : ''}</p>
     ${step(1, 'Tables hold the facts', 'Each table holds one kind of thing, and every column says what it means, so everyone fills it in the same way. A column can be text, a number, a date, a picklist, or a link to a row in another table.', ex('<a href="#/t/laws">Open the laws table</a> and its list of columns.'))}
     ${step(2, 'Every version is kept', 'A change never overwrites a row. It adds a version that says who made it, when, and why, and you can read any row as it was.', ex(ccpa ? `<a href="#/r/${ccpa}">The California Consumer Privacy Act</a> has three versions. Scroll down to Every version.` : ''))}
     ${step(3, 'Rows link to rows', 'A law points at the place it applies in, and text can mention other rows. Every row shows what links to it.', ex(gdpr ? `<a href="#/r/${gdpr}">The GDPR</a>: see What links here, below Every version and above Who wrote this row.` : ''))}
@@ -1289,17 +1313,22 @@ async function route() {
   if (parts[0] !== 'signin' && parts[0] !== 'signup') sessionStorage.setItem('mosaic.back', location.hash || '#/');
   for (const a of document.querySelectorAll('nav a')) a.classList.toggle('on', a.dataset.nav === ({ p: 'proposals', proposals: 'proposals', propose: 'proposals', log: 'log', commit: 'log', guide: 'guide' }[parts[0]] ?? (parts[0] === undefined || parts[0] === 't' || parts[0] === 'r' ? 'tables' : '')));
   const n = (x) => /^\d+$/.test(x ?? '') ? Number(x) : NaN;
+  // ?v= and ?rev= are whole numbers from 1; anything else is a page that can't exist.
+  const ver = (k) => { const x = params.get(k); return x === null || x === '' ? undefined : /^\d+$/.test(x) && Number(x) > 0 ? Number(x) : null; };
+  if (parts[0] === 'r' && parts[1] && !/^[0-9a-hjkmnp-tv-z]{10}$/.test(parts[1])) return notFound(`there’s no row “${parts[1]}”`);
+  if (parts[0] === 'r' && parts.length === 2 && ver('v') === null) return notFound(`a row has no version “${params.get('v')}”`, `<a href="#/r/${parts[1]}">See the row as it is now</a>`);
+  if (parts[0] === 'p' && parts.length === 2 && n(parts[1]) && ver('rev') === null) return notFound(`#${parts[1]} has no revision “${params.get('rev')}”`, `<a href="#/p/${parts[1]}">See #${parts[1]} as it is now</a>`);
   try {
     if (parts.length === 0) await home();
     else if (parts[0] === 't' && parts[1] && parts[2] === 'new' && parts.length === 3) await newRowPage(parts[1]);
     else if (parts[0] === 't' && parts[1] && parts.length === 2) await tablePage(parts[1], params.get('q'));
     else if (parts[0] === 'r' && parts[1] && parts[2] === 'edit' && parts.length === 3) await editRowPage(parts[1], false);
     else if (parts[0] === 'r' && parts[1] && parts[2] === 'delete' && parts.length === 3) await editRowPage(parts[1], true);
-    else if (parts[0] === 'r' && parts[1] && parts.length === 2) await rowPage(parts[1], params.get('v') ? Number(params.get('v')) : undefined);
+    else if (parts[0] === 'r' && parts[1] && parts.length === 2) await rowPage(parts[1], ver('v'));
     else if (parts[0] === 'p' && n(parts[1]) && parts[2] === 'suggest' && parts.length === 3) await suggestPage(n(parts[1]));
     else if (parts[0] === 'p' && n(parts[1]) && parts[2] === 'edit' && parts.length === 3) await editProposalPage(n(parts[1]));
     else if (parts[0] === 'p' && n(parts[1]) && parts[2] === 'update' && parts.length === 3) await updateSuggestionPage(n(parts[1]));
-    else if (parts[0] === 'p' && n(parts[1]) && parts.length === 2) await proposalPage(n(parts[1]), params.get('rev') ? Number(params.get('rev')) : undefined);
+    else if (parts[0] === 'p' && n(parts[1]) && parts.length === 2) await proposalPage(n(parts[1]), ver('rev'));
     else if (parts[0] === 'proposals' && parts.length === 1) await proposalsPage(params.get('state') ?? '', params.get('person'));
     else if (parts[0] === 'propose' && parts.length === 1) await proposeTablesPage(params.get('mode'));
     else if (parts[0] === 'guide' && parts.length === 1) await guidePage();
@@ -1311,8 +1340,18 @@ async function route() {
     else if (parts[0] === 'commit' && n(parts[1]) && parts.length === 2) await commitPage(n(parts[1]));
     else notFound();
   } catch (e) {
-    if (/^(no such|no commit|no row|no proposal)|not found|has no revision|does not exist/i.test(e.message)) notFound(e.message);
-    else main.innerHTML = `<h1>Can't show this</h1><p class="muted">${await richText(e.message)}</p><p><a href="#/">Back to Mosaic’s tables</a></p>`;
+    // Where to go instead of a page that isn't there.
+    const next = parts[0] === 'p' && /has no revision/.test(e.message) ? `<a href="#/p/${n(parts[1])}">See #${n(parts[1])} as it is now</a>`
+      : parts[0] === 'r' && /has no version/.test(e.message) ? `<a href="#/r/${parts[1]}">See the row as it is now</a>`
+      : parts[0] === 'p' || parts[0] === 'proposals' ? '<a href="#/proposals">See all proposals</a>'
+      : parts[0] === 'commit' ? '<a href="#/log">See the log</a>' : '';
+    if (e.status === 404 || /^(no such|no commit|no row|no proposal|no table)|not found|has no revision|has no version|does not exist/i.test(e.message)) {
+      notFound(/has no version/.test(e.message) ? `that row has no version ${ver('v')}` : e.message, next);
+    } else {
+      // Anything else, a server error or no connection included: say it plainly and offer to try again.
+      main.innerHTML = `<h1>Can't show this</h1><p class="muted">${await richText(e.message)}</p><p><button type="button" class="btn" id="retry">Try again</button> ${next || '<a href="#/">Back to Mosaic’s tables</a>'}</p>`;
+      document.getElementById('retry').onclick = () => route();
+    }
   }
 }
 // ---- a person's page --------------------------------------------------------------------------------------------
@@ -1332,7 +1371,7 @@ async function personPage(id) {
       ${canRevoke ? `<button class="btn danger" id="revoke">Take back vouches for ${esc(p.name)}</button>` : ''}
     </div>
     <div class="err" id="e" hidden></div>
-    <h2>Proposals</h2>${proposalTable(props)}`;
+    <h2>Proposals</h2>${proposalTable(props, `${esc(p.name)} has no proposals yet.`)}`;
   const err = document.getElementById('e');
   document.getElementById('vouch')?.addEventListener('click', async () => {
     if (!confirm(`Vouch for ${p.name}? Vouch only for people you know are who they say.`)) return;
@@ -1380,13 +1419,13 @@ async function keysPage(made) {
   main.onclick = async (e) => {
     const b = e.target.closest('[data-revoke]');
     if (!b || !confirm('Revoke this key? Anything using it stops working.')) return;
-    await api(`keys/${b.dataset.revoke}/revoke`, {});
-    await keysPage();
+    try { await api(`keys/${b.dataset.revoke}/revoke`, {}); await keysPage(); }
+    catch (x) { showError(document.getElementById('ke'), x.message); }
   };
 }
 
-function notFound(why) {
-  main.innerHTML = `<h1>Not found</h1><p class="muted">${why ? `${esc(plainWords(why).replace(/^./, (c) => c.toUpperCase()))}. ` : ''}There’s no page at this address.</p><p><a href="#/">Go to Mosaic’s home page</a></p>`;
+function notFound(why, next) {
+  main.innerHTML = `<h1>Not found</h1><p class="muted">${why ? `${esc(plainWords(why).replace(/^./, (c) => c.toUpperCase()).replace(/\.$/, ''))}.` : 'There’s no page at this address.'}</p><p>${next ? `${next} · ` : ''}<a href="#/">Go to Mosaic’s home page</a></p>`;
 }
 
 main.addEventListener('click', (e) => {
@@ -1449,6 +1488,7 @@ async function poll() {
   try {
     const h = await get('head');
     setMode(h.mode);
+    if (me.unknown) { await loadMe(); if (!heldStill()) await route(); }
     live.classList.remove('off');
     setHeaderHeight();
     live.innerHTML = `Live${h.seq ? `<span class="seq"> · commit ${h.seq}</span>` : ''}`;
@@ -1476,6 +1516,6 @@ const setHeaderHeight = () => document.documentElement.style.setProperty('--hdr'
 window.addEventListener('resize', setHeaderHeight);
 setHeaderHeight();
 stampEntry();
-Promise.all([loadMe(), get('head').then((h) => setMode(h.mode)).catch(() => {})]).then(route).then(() => { if (history.state?.key && scrolls[history.state.key]) window.scrollTo(0, scrolls[history.state.key]); });
+Promise.all([firstMe(), get('head').then((h) => setMode(h.mode)).catch(() => {})]).then(route).then(() => { if (history.state?.key && scrolls[history.state.key]) window.scrollTo(0, scrolls[history.state.key]); });
 poll();
 setInterval(poll, 3000);
