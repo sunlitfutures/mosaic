@@ -31,7 +31,7 @@ tr.click:hover td { background: color-mix(in srgb, var(--accent) 5%, var(--surfa
 .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 13px; }
 .kind { font-size: 12px; color: var(--ink2); border: 1px solid var(--line); border-radius: 4px; padding: 0 6px; white-space: nowrap; }
 input[type=search] { width: 100%; max-width: 320px; padding: 6px 10px; font: inherit; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--ink); margin: 8px 0 12px; }
-dl.fields { display: grid; grid-template-columns: minmax(120px, 200px) 1fr; gap: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; margin: 16px 0 0; }
+dl.fields { display: grid; grid-template-columns: minmax(120px, 200px) minmax(0, 1fr); gap: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; margin: 16px 0 0; }
 dl.fields dt, dl.fields dd { margin: 0; padding: 10px 12px; border-bottom: 1px solid var(--line); }
 dl.fields dt { color: var(--ink2); font-size: 13px; }
 dl.fields dt:nth-last-of-type(1), dl.fields dd:last-child { border-bottom: 0; }
@@ -44,7 +44,7 @@ details { margin-top: 12px; }
 summary { cursor: pointer; color: var(--ink2); font-size: 13px; }
 ul.plain { list-style: none; padding: 0; margin: 0; }
 ul.plain li { padding: 4px 0; }
-@media (max-width: 600px) { header { padding: 10px 16px; } main { padding: 16px; } dl.fields { grid-template-columns: 1fr; } dl.fields dt { border-bottom: 0; padding-bottom: 0; } .hide-narrow { display: none; } }
+@media (max-width: 600px) { header { padding: 10px 16px; } main { padding: 16px; } dl.fields { grid-template-columns: minmax(0, 1fr); } dl.fields dt { border-bottom: 0; padding-bottom: 0; } .hide-narrow { display: none; } }
 /* Accounts, proposals and forms */
 #live { margin-left: auto; }
 #acct { position: relative; }
@@ -109,7 +109,7 @@ textarea { min-height: 70px; resize: vertical; }
   #acct .btn { padding: 4px 10px; }
 }
 .msg, .comment { overflow-wrap: anywhere; }
-td { overflow-wrap: break-word; }
+td { overflow-wrap: anywhere; }
 
 /* Polish: labels on one line, changed fields marked, the guide */
 form.stack label .lab { color: var(--ink2); font-size: 13px; }
@@ -212,3 +212,8 @@ code.keytext { display: block; word-break: break-all; padding: 8px; background: 
 @media (max-width: 520px) { .row2 { grid-template-columns: 1fr; } .who-name { max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } }
 .person-head { display: flex; align-items: center; gap: 14px; margin-bottom: 8px; }
 .person-head h1 { margin: 0; }
+/* Long words, names and links never push the page wider than the screen. */
+main, #acct .menu { overflow-wrap: anywhere; }
+dl.fields > *, .stack > *, label, select { min-width: 0; }
+.who-name { display: inline-block; max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
+.kind { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
