@@ -425,12 +425,10 @@ async function accountPage(note) {
 
 // ---- tables, rows and the log ------------------------------------------------------------------------------------
 
-const guideSeen = () => localStorage.getItem('mosaic.guide') === '1';
 async function home() {
   const [all, commits, props] = await Promise.all([specs(true), get('log?limit=6'), get('proposals?state=open')]);
   main.innerHTML = `
-    <p class="lede">Mosaic is an open set of facts, kept in tables. Anyone can propose a change, nothing changes until it is merged, and nothing is ever erased. ${guideSeen() ? '<a href="#/guide">How it works</a>' : ''}</p>
-    ${guideSeen() ? '' : `<div class="box guide-banner"><b>New here?</b> The <a href="#/guide">guide</a> shows everything in about two minutes${mode === 'real' || !all.length ? '' : ', using the example data'}. <button class="linkbtn" id="hideGuide">Hide</button></div>`}
+    <p class="lede">Mosaic is an open set of facts, kept in tables. Anyone can propose a change, nothing changes until it is merged, and nothing is ever erased.</p>
     <h1>Tables</h1>
     <p class="muted">Each table holds one kind of thing. Every column says what it means. Nothing changes here except through an edit proposal.</p>
     <table><thead><tr><th>Table</th><th class="hide-narrow">What it holds</th><th class="n">Rows</th></tr></thead><tbody>
@@ -441,7 +439,6 @@ async function home() {
     <p class="small"><a href="#/proposals">All proposals</a> · <a href="#/propose">Propose table changes</a></p>
     <h2>Latest commits</h2>${commitTable(commits)}
     <p class="small"><a href="#/log">The whole log</a></p>`;
-  document.getElementById('hideGuide')?.addEventListener('click', () => { localStorage.setItem('mosaic.guide', '1'); home(); });
 }
 
 function commitTable(commits) {
@@ -672,7 +669,7 @@ async function proposalsPage(state, person) {
   const list = await get(`proposals?${qs}`);
   const tab = (s, label) => `<a href="#/proposals${s ? `?state=${s}` : ''}${person ? `${s ? '&' : '?'}person=${person}` : ''}" class="${(state || '') === s ? 'on' : ''}">${label}</a>`;
   main.innerHTML = `<h1>${person ? (person === me.current?.id ? 'My proposals' : 'Proposals by one person') : 'Edit proposals'}</h1>
-    <p class="muted">Every change starts here, and stays here whatever happens to it. <a href="#/guide">How proposals work</a></p>
+    <p class="muted">Every change starts here, and stays here whatever happens to it.</p>
     <div class="tabs">${tab('', 'All')}${Object.entries(STATES).map(([k, v]) => tab(k, v)).join('')}</div>
     ${canWrite() ? '<div class="actions"><a class="btn" href="#/propose">Propose table changes</a><span class="muted small">To change a row, open it and choose Propose an edit.</span></div>' : needSignIn()}
     ${proposalTable(list, `No ${state ? `${STATES[state].toLowerCase()} ` : ''}proposals${person ? ' by this person' : ''} yet.`)}`;
@@ -1468,31 +1465,6 @@ async function proposeTablesPage(mode) {
   };
 }
 
-// ---- the guide ----------------------------------------------------------------------------------------------------
-
-async function guidePage() {
-  localStorage.setItem('mosaic.guide', '1');
-  // The example links point at the preview's example data; real Mosaic has its own rows, so they go.
-  const laws = await get('rows?table=laws&limit=100').catch(() => ({ rows: [] }));
-  const examples = mode !== 'real' && laws.rows.length > 0;
-  const ex = (html) => (examples ? html : '');
-  const find = (name) => laws.rows.find((r) => r.fields.name === name)?.id;
-  const ccpa = find('California Consumer Privacy Act');
-  const gdpr = find('General Data Protection Regulation');
-  const step = (n, title, text, links) => `<div class="step"><div class="num">${n}</div><div><h3>${title}</h3><p>${text}</p>${links ? `<p class="small">${links}</p>` : ''}</div></div>`;
-  main.innerHTML = `<h1>How Mosaic works</h1>
-    <p class="muted">Mosaic is an open set of facts, kept in tables. Anyone can propose a change, nothing changes until it is merged, and nothing is ever erased.${examples ? ' This preview has example data to try it on.' : ''}</p>
-    ${step(1, 'Tables hold the facts', 'Each table holds one kind of thing, and every column says what it means, so everyone fills it in the same way. A column can be text, a number, a date, a picklist, or a link to a row in another table.', ex('<a href="#/t/laws">Open the laws table</a> and its list of columns.'))}
-    ${step(2, 'Every version is kept', 'A change never overwrites a row. It adds a version that says who made it, when, and why, and you can read any row as it was.', ex(ccpa ? `<a href="#/r/${ccpa}">The California Consumer Privacy Act</a> has three versions. Scroll down to Every version.` : ''))}
-    ${step(3, 'Rows link to rows', 'A law points at the place it applies in, and text can mention other rows. Every row shows what links to it.', ex(gdpr ? `<a href="#/r/${gdpr}">The GDPR</a>: see What links here, below Every version and above Who wrote this row.` : ''))}
-    ${step(4, 'Every change is an edit proposal', 'A proposal is a set of changes with a message saying what, why, and where it comes from. Checks run on what it would leave behind and show pass or fail with the reason.', ex('<a href="#/p/5">#5 adds the Digital Services Act</a> and passes.'))}
-    ${step(5, 'Anyone can suggest a fix', 'A failing proposal stays visible with its reason. Its author can edit it, and anyone can suggest a revision, which stacks on it. Its author or the admin account accepts the suggestion or declines it with a reason, and each value keeps the name of whoever wrote it.', ex('<a href="#/p/6">#6</a> fails because Brazil isn’t a row yet; <a href="#/p/7">#7</a> is stacked on it and fixes that.'))}
-    ${step(6, 'Out of date, column by column', 'If someone else changes the same column first, a proposal goes out of date, and its author edits it to build on that change. Changes to other columns carry forward on their own.', ex('<a href="#/p/9">#9</a> went out of date when #10 changed the same summary first.'))}
-    ${step(7, 'Only the admin account merges', 'It can’t merge while checks fail, and a merge lands the whole proposal or nothing. It can also reject, with a reason that stays on the proposal.', ex('<a href="#/p/8">#8</a> was rejected; read why.'))}
-    ${step(8, 'Your turn', 'Make an account, open any row and choose Propose an edit. Then add a second account from the top right, switch to it, and suggest a revision on your first proposal. Switch back and accept it.', me.current ? `You’re signed in as ${esc(me.current.name)}.` : '<a href="#/signup">Make an account</a>')}
-    ${step(9, 'The log can’t be rewritten', 'Every merge is one commit, and each commit carries the fingerprint of the one before it, so changing old history would break every fingerprint after it.', '<a href="#/log">Open the log</a>')}`;
-}
-
 // ---- routing and live updates -------------------------------------------------------------------------------------
 
 let current = '';
@@ -1506,7 +1478,7 @@ async function route() {
   const params = new URLSearchParams(query ?? '');
   const parts = (path || '').split('/').filter(Boolean).map((x) => { try { return decodeURIComponent(x); } catch { return x; } });
   if (parts[0] !== 'signin' && parts[0] !== 'signup' && parts[0] !== 'verify') sessionStorage.setItem('mosaic.back', location.hash || '#/');
-  for (const a of document.querySelectorAll('nav a')) a.classList.toggle('on', a.dataset.nav === ({ p: 'proposals', proposals: 'proposals', propose: 'proposals', log: 'log', commit: 'log', guide: 'guide' }[parts[0]] ?? (parts[0] === undefined || parts[0] === 't' || parts[0] === 'r' ? 'tables' : '')));
+  for (const a of document.querySelectorAll('nav a')) a.classList.toggle('on', a.dataset.nav === ({ p: 'proposals', proposals: 'proposals', propose: 'proposals', log: 'log', commit: 'log' }[parts[0]] ?? (parts[0] === undefined || parts[0] === 't' || parts[0] === 'r' ? 'tables' : '')));
   const n = (x) => /^\d+$/.test(x ?? '') ? Number(x) : NaN;
   // ?v= and ?rev= are whole numbers from 1; anything else is a page that can't exist.
   const ver = (k) => { const x = params.get(k); return x === null || x === '' ? undefined : /^\d+$/.test(x) && Number(x) > 0 ? Number(x) : null; };
@@ -1526,7 +1498,6 @@ async function route() {
     else if (parts[0] === 'p' && n(parts[1]) && parts.length === 2) await proposalPage(n(parts[1]), ver('rev'));
     else if (parts[0] === 'proposals' && parts.length === 1) await proposalsPage(params.get('state') ?? '', params.get('person'));
     else if (parts[0] === 'propose' && parts.length === 1) await proposeTablesPage(params.get('mode'));
-    else if (parts[0] === 'guide' && parts.length === 1) await guidePage();
     else if ((parts[0] === 'signin' || parts[0] === 'signup') && parts.length === 1) authPage(parts[0], params.get('by'));
     else if (parts[0] === 'verify' && parts.length === 1) await verifyPage();
     else if (parts[0] === 'log' && parts.length === 1) await logPage();
