@@ -76,10 +76,11 @@ function Columns({ fields, all }: { fields: any[]; all: TableInfo[] }) {
 
 const LABELS: Record<string, string> = { name: 'name', description: 'what it means', datatype: 'kind', required: 'every row must have it', options: 'choices', to: 'points at', min: 'smallest', max: 'largest', max_length: 'longest' };
 // A table change, in words: a new table and its columns, a new column, or what a rename or new description changes.
-export function SchemaChange({ op, all }: { op: any; all: TableInfo[] }) {
+export function SchemaChange({ op, all, was: before }: { op: any; all: TableInfo[]; was?: any }) {
   if (op.op === 'type_add') return <>{op.description ? <div className="text-muted-foreground border-b px-3 py-2 text-sm">{op.description}</div> : null}<Columns fields={op.fields ?? []} all={all} /></>;
   if (op.op === 'field_add') return <Columns fields={[op]} all={all} />;
-  const t = specOf(all, op.type);
+  // The table as the change read it, when known, so a merged change still shows what it changed.
+  const t: any = before ?? specOf(all, op.type);
   if (op.op === 'type_remove' || op.op === 'type_restore') {
     const back = op.op === 'type_restore';
     return <div className="px-3 py-2 text-sm">{back ? <Ins>{t?.name ?? op.type}</Ins> : <Del>{t?.name ?? op.type}</Del>}{t?.description ? <span className="text-muted-foreground"> · {t.description}</span> : null}
@@ -90,11 +91,11 @@ export function SchemaChange({ op, all }: { op: any; all: TableInfo[] }) {
       <div className="text-muted-foreground mt-1 text-[13px]">The column comes back. Rows not edited since it was removed show their values in it again.</div></div>;
   }
   if (op.op === 'field_remove') {
-    const f: any = t?.fields.find((f) => f.name === op.field || (f.aliases || []).includes(op.field));
+    const f: any = t?.fields.find((f: any) => f.name === op.field || (f.aliases || []).includes(op.field));
     return <div className="px-3 py-2 text-sm"><Del>{op.field}</Del>{f?.description ? <span className="text-muted-foreground"> · {f.description}</span> : null}
       <div className="text-muted-foreground mt-1 text-[13px]">The column stops showing and taking values. Its values stay in every row's history.</div></div>;
   }
-  const was: any = op.op === 'field_edit' ? t?.fields.find((f) => f.name === op.field || (f.aliases || []).includes(op.field)) : t;
+  const was: any = op.op === 'field_edit' ? t?.fields.find((f: any) => f.name === op.field || (f.aliases || []).includes(op.field)) : t;
   const word = (k: string, v: any) => v === undefined || v === null || v === '' ? '—' : k === 'datatype' ? KIND_WORDS[v] ?? v : k === 'to' ? all.find((x) => x.id === v || x.name === v)?.name ?? v
     : k === 'required' ? (v ? 'Yes' : 'No') : Array.isArray(v) ? v.join(', ') : String(v);
   const rows: [string, string, string][] = [];
@@ -208,6 +209,6 @@ export function ProposalCard({ c, ctx, problems }: { c: any; ctx: CardContext; p
         </TableCell>
       </TableRow>;
     })}</TableBody></Table> : null}
-    {c.raw && !c.fields ? <SchemaChange op={c.raw} all={all} /> : null}
+    {c.raw && !c.fields ? <SchemaChange op={c.raw} all={all} was={c.was} /> : null}
   </Card>;
 }

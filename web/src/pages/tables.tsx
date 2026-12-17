@@ -148,13 +148,14 @@ function Rulings({ log }: { log: ArbLog }) {
 
 // ---- the log and one commit ------------------------------------------------------------------------------------
 
-function CommitTable({ commits }: { commits: any[] }) {
+function CommitTable({ commits, byDay = false }: { commits: any[]; byDay?: boolean }) {
   if (!commits.length) return <Muted>No commits yet. Each proposal that merges lands here as one commit.</Muted>;
   return <DataTable rows={commits} href={(c) => `#/commit/${c.seq}`} columns={[
     { head: '#', num: true, className: 'w-12', cell: (c) => <Mono><A href={`#/commit/${c.seq}`}>{c.seq}</A></Mono> },
-    { head: 'Why', cell: (c) => <><QuietA href={`#/commit/${c.seq}`}>{c.why.split('\n')[0]}</QuietA>{c.kind === 'schema' ? <> <Tag>tables</Tag></> : null}</> },
+    { head: 'Why', cell: (c) => <><QuietA href={`#/commit/${c.seq}`}>{c.why.split('\n')[0]}</QuietA>
+      <div className="text-muted-foreground mt-0.5 text-[13px]">{[c.tables ? plural(c.tables, 'table') : '', c.rows ? plural(c.rows, 'row') : ''].filter(Boolean).join(' · ')}{byDay ? <span className="sm:hidden"> · {clock(c.at)}</span> : null}</div></> },
     { head: 'Who', cell: (c) => (c.authors ?? [c.by]).map((a: any) => a.name).join(', ') },
-    { head: 'When', hideNarrow: true, className: 'text-muted-foreground', cell: (c) => when(c.at) },
+    { head: 'When', hideNarrow: true, className: 'text-muted-foreground whitespace-nowrap', cell: (c) => byDay ? clock(c.at) : when(c.at) },
   ]} />;
 }
 
@@ -168,11 +169,24 @@ function Folded({ label, children }: { label: ReactNode; children: ReactNode }) 
   </Collapsible>;
 }
 
+const clock = (at: string) => new Date(at).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+/** Commits by the day they were made, newest day first, each day labeled like "Today" or "Thursday, Dec 17". */
+function days(commits: any[]): [string, any[]][] {
+  const key = (d: Date) => d.toLocaleDateString(undefined, { weekday: 'long', month: 'short', day: 'numeric', year: d.getFullYear() === new Date().getFullYear() ? undefined : 'numeric' });
+  const today = key(new Date()), yesterday = key(new Date(Date.now() - 864e5));
+  const out = new Map<string, any[]>();
+  for (const c of commits) { const k = key(new Date(c.at)); (out.get(k) ?? out.set(k, []).get(k)!).push(c); }
+  return [...out].map(([k, cs]) => [k === today ? `Today · ${k}` : k === yesterday ? `Yesterday · ${k}` : k, cs]);
+}
+
 export function LogPage() {
   const st = usePage(() => get<any[]>('log?limit=200'), []);
   return <Loaded state={st}>{(commits) => <>
     <PageHeader title="Log" lede={<span className="text-sm">Every commit, newest first. Each is the merge of one edit proposal, and records the fingerprint of the commit before it, so the history can't be quietly changed. Open one to see every row it changed.</span>} />
-    <CommitTable commits={commits} />
+    {commits.length ? days(commits).map(([day, cs]) => <section key={day} className="mt-6 first:mt-0">
+      <H3 className="mb-2 flex items-baseline gap-2 text-base">{day} <span className="text-muted-foreground text-sm font-normal">{plural(cs.length, 'commit')}</span></H3>
+      <CommitTable commits={cs} byDay />
+    </section>) : <CommitTable commits={commits} />}
     {commits.length
       ? <Folded label="Fingerprints"><ul className="space-y-1 font-mono text-xs break-all">{commits.map((c) => <li key={c.seq}>#{c.seq} {c.hash}</li>)}</ul></Folded>
       : <p className="mt-3 text-sm"><A href="#/proposals?state=open">See open proposals</A></p>}

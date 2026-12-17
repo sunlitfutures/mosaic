@@ -182,3 +182,13 @@ test('accounts: sign up, sign in, several sessions, wrong password refused', asy
   await endSession(t.db, ta);
   assert.deepEqual((await sessions(t.db, [ta, tb])).map((s) => s.account.username), ['ben_x']);
 });
+
+test('a merged table change still shows the table as it read it; a long title ends at its first sentence', async () => {
+  const msg = 'Say more about what a place is, so people know which places belong here and which do not belong at all. It was too short to tell, and two people asked about cities this week alone.';
+  const p = await open(t.db, cy, { message: msg, changes: [{ op: 'type_edit', type: 'places', base: 1, description: 'A country, state, city or other place that makes its own laws' }] }, fast);
+  assert.equal(p.checks.ok, true, JSON.stringify(p.checks.problems));
+  await merge(t.db, admin, p.num);
+  const g = await get(t.db, p.num);
+  assert.equal(g.changes[0].was.description, 'A country, state or other place that makes its own laws');
+  assert.equal(g.title, 'Say more about what a place is, so people know which places belong here and which do not belong at all.');
+});
