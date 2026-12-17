@@ -9,7 +9,7 @@ Mosaic is being built in stages. Each stage is one pull request, reviewed before
 | 1 | The record: tables, rows, links and versions | Done |
 | — | A browse page: tables, rows, versions, what changed, what links here, the log | Done |
 | 2 | Edit proposals: every change is proposed, checked, discussed and merged whole or not at all; suggestions stack on proposals | Done (with preview accounts) |
-| 3 | A web API and a `mosaic` command line | |
+| 3 | A web API and a `mosaic` command line | Partly done: the command line, on the API the page uses (not yet documented or versioned on its own) |
 | 4 | Stamps: every change signed by its author | |
 | 5 | Accounts and levels | |
 | 6 | Pages to browse and review | |
@@ -52,7 +52,104 @@ To propose, suggest, comment, accept, withdraw or do anything else to proposals,
 
 ## Keys for agents
 
-A key lets a program or an AI agent act as an account: send `Authorization: Bearer mk_...` with any request the page makes. Everything a key does shows under its account's name, and the event log notes which key. A key can propose, suggest, comment, merge if its account is an admin, and so on, if its account is vouched, but can't sign in, change the account, make keys or vouch. It is shown once, kept only as a hash, and stops working the moment it is revoked. Make and revoke them from Keys for agents in the account menu. Agents should use the `mosaic` command line (coming soon) rather than keys.
+A key lets a program or an AI agent act as an account: send `Authorization: Bearer mk_...` with any request the page makes. Everything a key does shows under its account's name, and the event log notes which key. A key can propose, suggest, comment, merge if its account is an admin, and so on, if its account is vouched, but can't sign in, change the account, make keys or vouch. It is shown once, kept only as a hash, and stops working the moment it is revoked. Make and revoke them from Keys for agents in the account menu. Agents should use the `mosaic` command line rather than keys: it makes its own key when the person approves it, and keeps it safe.
+
+## Command line
+
+`mosaic` reads Mosaic and proposes changes from a terminal, for people and for AI agents. It is one file (`cli/mosaic.mjs`) that needs Node 20 or newer and nothing else. Install it:
+
+```sh
+curl -fsSL https://mosaic.sunlitfutures.com/install | sh
+```
+
+That puts the program in `~/.local/share/mosaic` and a `mosaic` command in `~/.local/bin` (or `$MOSAIC_BIN`), and says how to add it to your `PATH` if it isn't there. Run it again to update. From a copy of this repository, `node cli/mosaic.mjs` works the same.
+
+**Signing in** works like `gh auth login`. `mosaic login` prints a link and a short code. Open the link, sign in to Mosaic, check that the code matches, and approve. The command line then gets a key for your account and keeps it in `config.json` in `$XDG_CONFIG_HOME/mosaic` (by default `.config/mosaic` in your home folder), readable only by you. The key shows under Keys for agents, where you can revoke it, and `mosaic logout` revokes it too. An agent that can't wait can run `mosaic login --no-wait`, hand the link to its person, and run `mosaic login` again to finish. A key made on the site still works: `mosaic login --with-key < key.txt`, or `MOSAIC_KEY=mk_...` for one command.
+
+Everything the command line does is what the page does, under your name, with the same rules: an account needs a vouch to propose, suggest or comment, and the command line says so in the server's words.
+
+```
+$ mosaic login
+Open this link, sign in to Mosaic, and approve the code:
+
+  https://mosaic.sunlitfutures.com/#/cli/PRMD-VVSN
+
+Code: PRMD-VVSN (expires in 10 minutes)
+Waiting for approval...
+Signed in to https://mosaic.sunlitfutures.com as Ada Example (@ada). The key is saved in /home/ada/.config/mosaic/config.json.
+
+$ mosaic table laws
+laws: A law, regulation or order in force or proposed somewhere
+5 rows, version 1, id t_2kr4pnr25b
+
+Columns:
+  name     text, required                                                 Its official name
+  where    link to places, required                                       The place it applies in
+  kind     enum (statute, regulation, executive_order, treaty), required  What sort of law it is
+  year     integer, min 1000, max 2100                                    The year it passed
+  summary  text, at most 600 long                                         What it does, in a few sentences
+
+$ mosaic search privacy
+laws  2t8nrcmcxv  California Consumer Privacy Act
+
+$ mosaic propose --example > changes.json     # a changes file that fits the tables as they are now
+$ $EDITOR changes.json
+$ mosaic propose --file changes.json --message "Add the Colorado AI Act
+
+Source: https://leg.colorado.gov/bills/sb24-205"
+Opened #12: https://mosaic.sunlitfutures.com/#/p/12
+checks pass
+
+$ mosaic comment 12 "Is this its official name?" --change 1 --column name
+Commented on #12.
+```
+
+A changes file is a list of changes, or `{"message": "...", "changes": [...]}`, in the shape under "Changes, by example" below. `mosaic proposal 12 --changes` prints a proposal's own changes file, to edit and pass to `mosaic edit 12` (your own) or `mosaic suggest 12` (anyone's). A proposal is kept even when its checks fail; `propose` lists the problems and exits 0, and `mosaic edit` fixes it.
+
+### For agents
+
+Every command takes `--json` and then prints the API's own JSON; errors go to stderr as `{"error", "status", "hint"}`. Exit codes: 0 done, 1 refused or failed (the message says why), 2 the command was typed wrong. `mosaic --help`:
+
+```
+Sign in
+  login                 Sign in through the site; keeps a key for this computer
+  logout                Forget this computer's key and revoke it
+  whoami                Who you are signed in as, and whether you are vouched
+
+Read
+  tables                Every table and what it means
+  table <name>          A table's columns and what each means
+  rows <table>          Rows of a table, newest change first (--q words, --limit n)
+  show <row id>         One row as it is now, or at an older version (--version n)
+  history <row id>      Every version of a row: who, when, why, what changed
+  links <row id>        Rows that link to a row or mention it
+  search <words>        Rows in any table with these words in any value
+  log                   The newest commits to the record (--limit n)
+
+Propose
+  proposals             Proposals, newest first (--state open|merged|..., --mine)
+  proposal <num>        One proposal whole: message, checks, changes, comments (--changes)
+  propose               Open a proposal from a changes file (--file, --message; --example)
+  edit <num>            Save a new revision of your own proposal
+  suggest <num>         Suggest a revision of someone's proposal
+  comment <num> <text>  Comment on a proposal, or on one column of one change (--change n --column c)
+  withdraw <num>        Withdraw your own open proposal
+
+Every command takes --json (machine output), --url (another Mosaic) and --help.
+Settings: /home/ada/.config/mosaic/config.json. MOSAIC_URL and MOSAIC_KEY override them.
+```
+
+Read `mosaic table <name>` before proposing: every column says what it means. Changes are numbered from 1, as checks and `mosaic proposal` show them.
+
+### How the sign-in works
+
+- `POST /api/cli/start` with `{"client": "<computer name>"}` needs no account and returns `{code, link, poll_token, expires_in, interval}`. A code is eight consonants like `PRMD-VVSN` and lasts 10 minutes. One address can start 30 an hour.
+- The link opens `#/cli/<code>` on the site. Signed out, it asks you to sign in first and comes back. Signed in, it shows the code and the name the command line gave, with Approve and Deny. Only a person signed in on the site can approve, never a key.
+- The command line polls `POST /api/cli/poll` with `{"poll_token"}` and gets `pending`, `denied`, `expired`, or once, `approved` with a new key and the account. After that the request is `used`. The key is made at that moment, labeled like "mosaic CLI on ada-laptop, 2026-12-17", so it is never stored anywhere but on your computer. Requests are kept in `acct.cli_logins` (sql/09-cli.sql) with only a hash of the poll token.
+- `POST /api/cli/logout` with a key revokes that key.
+- The event log keeps each start, approval, denial, collected key and logout, never a poll still waiting and never a key.
+
+`GET /api/search?q=words` finds live rows in every table with those words in any value; the command line's `search` uses it.
 
 ## Preview or real
 

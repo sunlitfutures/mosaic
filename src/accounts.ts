@@ -185,10 +185,10 @@ export async function endSession(p: pg.Pool, token: string) {
 // ---- keys ---------------------------------------------------------------------------------------------------
 
 export type Key = { id: string; label: string; created_at: string; used_at: string | null; revoked_at: string | null };
-const MAX_KEYS = 10;
+export const MAX_KEYS = 10;
 
 /** A new key for an account. The key is returned once; only its hash is kept. */
-export async function newKey(p: pg.Pool, account: string, label: unknown): Promise<{ id: string; label: string; key: string }> {
+export async function newKey(p: pg.Pool | pg.PoolClient, account: string, label: unknown): Promise<{ id: string; label: string; key: string }> {
   if (typeof label !== 'string' || !label.trim() || label.trim().length > 60) throw bad('name the key (1 to 60 characters), like "my research agent"');
   const live = Number((await p.query<{ n: string }>('SELECT count(*) AS n FROM acct.keys WHERE account = $1 AND revoked_at IS NULL', [account])).rows[0]!.n);
   if (live >= MAX_KEYS) throw new MosaicError(409, `an account has at most ${MAX_KEYS} keys; revoke one first`);

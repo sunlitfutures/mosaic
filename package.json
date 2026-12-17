@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "engines": { "node": ">=22.18" },
+  "bin": { "mosaic": "cli/mosaic.mjs" },
   "scripts": {
     "test": "node --test --test-concurrency=1 test/*.test.ts",
     "check": "tsc -p tsconfig.json"

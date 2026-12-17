@@ -2,17 +2,19 @@
 // Reading needs no account, and anyone can make one. Proposing, suggesting, commenting, accepting, merging and
 // rejecting need an account that is vouched for (README.md, "Vouching"); a browser can be signed in to several
 // accounts and switch between them. Run:
-//   DATABASE_URL=postgres://... node src/server.ts  (PORT, default 8080)
+//   DATABASE_URL=postgres://... node src/server.ts  (PORT, default 8080; PUBLIC_URL, the address people reach it at,
+//   when the Host and X-Forwarded-Proto headers don't say it)
 import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import pg from 'pg';
 import { endSession, isVouched, keyAccount, listKeys, mustBeVouched, newKey, newSession, person, photoOf, profile, revokeKey, revokeVouches, sessions, signin, signup, updateProfile, vouch, type Account } from './accounts.ts';
+import { decideLogin, loginRequest, pollLogin, startLogin } from './cli-login.ts';
 import { MosaicError, bad } from './errors.ts';
 import { logEvent, readerId, type Event } from './events.ts';
 import { ROW_ID } from './ids.ts';
 import * as proposals from './proposals.ts';
-import { commit, diff, history, linksHere, log, row, rows, tables, titles } from './read.ts';
+import { commit, diff, history, linksHere, log, row, rows, search, tables, titles } from './read.ts';
 
 const pub = new URL('../public/', import.meta.url);
 const TYPES: Record<string, string> = { html: 'text/html; charset=utf-8', js: 'text/javascript; charset=utf-8', css: 'text/css; charset=utf-8', svg: 'image/svg+xml' };
@@ -23,6 +25,10 @@ for (const f of readdirSync(pub)) {
 }
 // The page reloads itself when this changes, so a new version shows without a refresh.
 const build = createHash('sha256').update([...files.values()].map((f) => f.body.toString('base64')).join()).digest('hex').slice(0, 12);
+// The command line, one file, and the script that installs it (README.md, "Command line").
+const cliFile = readFileSync(new URL('../cli/mosaic.mjs', import.meta.url));
+const installSh = readFileSync(new URL('../cli/install.sh', import.meta.url), 'utf8');
+const DEFAULT_URL = 'https://mosaic.sunlitfutures.com';
 
 const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 8 });
 const int = (v: string | null) => (v === null || v === '' ? undefined : Number.isInteger(Number(v)) ? Number(v) : NaN);
@@ -84,6 +90,8 @@ const signups = new Map<string, number[]>();
 const signupTries = new Map<string, number[]>();
 // Wrong passwords: a few an hour from one address and against one username, so a password can't be guessed.
 const signinMisses = new Map<string, number[]>();
+// Command line sign-ins started from one address: plenty for anyone, too few to fill the table.
+const cliStarts = new Map<string, number[]>();
 function recent(m: Map<string, number[]>, ip: string): number[] {
   const now = Date.now();
   const r = (m.get(ip) ?? []).filter((t) => now - t < 3_600_000);
@@ -142,6 +150,8 @@ async function getApi(parts: string[], u: URLSearchParams, me: Me): Promise<unkn
     case 'links': return linksHere(pool, id);
     case 'log': return log(pool, { limit: int(u.get('limit')), before: int(u.get('before')) });
     case 'commit': return commit(pool, int(id ?? null));
+    case 'search': return search(pool, u.get('q') ?? '', { limit: int(u.get('limit')) });
+    case 'cli': { actor(me); return loginRequest(pool, id); }
     case 'titles': return titles(pool, (u.get('ids') ?? '').split(',').filter((x) => ROW_ID.test(x)).slice(0, 200));
     case 'proposals': return proposals.list(pool, { state: u.get('state') ?? undefined, person: u.get('person') ?? undefined, touches: u.get('touches') ?? undefined });
     case 'proposal': return proposals.get(pool, int(id ?? null), { rev: int(u.get('rev')) });
@@ -149,7 +159,7 @@ async function getApi(parts: string[], u: URLSearchParams, me: Me): Promise<unkn
   }
 }
 
-async function postApi(parts: string[], b: Record<string, unknown>, me: Me, ip: string): Promise<unknown> {
+async function postApi(parts: string[], b: Record<string, unknown>, me: Me, ip: string, origin: string): Promise<unknown> {
   const [what, id, action] = parts;
   // A key acts only within its account: it can't sign in or out, switch, or make and revoke keys.
   if (me.key && ['signup', 'signin', 'switch', 'signout', 'keys', 'account'].includes(what ?? '')) throw new MosaicError(403, 'a key can propose, suggest, comment and the like, but not manage accounts or keys; do that signed in on the site');
@@ -209,6 +219,29 @@ async function postApi(parts: string[], b: Record<string, unknown>, me: Me, ip: 
       setSession(me, tokens, accounts[0]?.id ?? null);
       return meOut(accounts[0] ?? null, accounts);
     }
+    case 'cli': {
+      // Signing in the command line (src/cli-login.ts). Starting and polling need no account; approving needs the
+      // person signed in on the site, never a key.
+      if (id === 'start' && !action) {
+        const r = recent(cliStarts, ip);
+        if (r.length >= 30) throw new MosaicError(429, 'too many sign-ins started from here in the last hour; wait a little and try again');
+        r.push(Date.now());
+        const s = await startLogin(pool, b.client);
+        return { ...s, link: `${origin}/#/cli/${s.code}` };
+      }
+      if (id === 'poll' && !action) return pollLogin(pool, b.poll_token);
+      if (id === 'logout' && !action) {
+        if (!me.key || !me.current) throw bad('send the key to forget as "Authorization: Bearer mk_..."');
+        await revokeKey(pool, me.current.id, me.key.id);
+        return { revoked: me.key.label };
+      }
+      if (id && (action === 'approve' || action === 'deny')) {
+        if (me.key) throw new MosaicError(403, 'a key can’t approve a sign-in; approve it signed in on the site');
+        if (!me.current) throw new MosaicError(401, 'sign in first');
+        return decideLogin(pool, me.current, id, action === 'approve');
+      }
+      break;
+    }
     case 'proposals': return proposals.open(pool, await writer(me), { message: b.message, changes: b.changes, parent: b.parent ?? undefined });
     case 'proposal': {
       const num = int(id ?? null);
@@ -230,7 +263,7 @@ async function postApi(parts: string[], b: Record<string, unknown>, me: Me, ip: 
 // ---- the log of what happens (sql/04-events.sql) ------------------------------------------------------------
 
 // The page polls these to stay current; they say nothing about what anyone read or did.
-const QUIET = new Set(['head', 'me', 'titles', 'photo', 'account']);
+const QUIET = new Set(['head', 'me', 'titles', 'photo', 'account', 'cli']);
 const WRITES: Record<string, string> = { signup: 'signup', signin: 'signin', switch: 'switch', signout: 'signout', proposals: 'propose', account: 'account_update', vouch: 'vouch' };
 
 // Which app asked: its own name if it gives one (x-mosaic-client), else "browser", else the first word of its
@@ -254,8 +287,17 @@ function eventOf(req: IncomingMessage, parts: string[], q: URLSearchParams, me: 
   if (req.method === 'GET' || req.method === 'HEAD') {
     if (QUIET.has(what)) return null;
     const one = id && ROW_ID.test(id) ? [id] : undefined;
-    const ids = what === 'rows' && Array.isArray(o.rows) ? o.rows.map((r: { id: string }) => r.id).filter((x: unknown) => typeof x === 'string') : one;
+    const ids = (what === 'rows' || what === 'search') && Array.isArray(o.rows) ? o.rows.map((r: { id: string }) => r.id).filter((x: unknown) => typeof x === 'string') : one;
     return { kind: `read_${what}`.slice(0, 40).replace(/[^a-z_]/g, '_'), reader, target: id ?? q.get('table') ?? null, ids, ...base };
+  }
+  // The command line's sign-in: polls that find it still waiting are not kept, and the key itself never is.
+  if (what === 'cli') {
+    if (id === 'poll' && o.state === 'pending') return null;
+    const kind = id === 'start' ? 'cli_start' : id === 'poll' ? 'cli_poll' : id === 'logout' ? 'cli_logout' : action === 'approve' ? 'cli_approve' : action === 'deny' ? 'cli_deny' : 'unknown';
+    const account = id === 'poll' ? (o.account?.id ?? null) : id === 'start' ? null : (me.current?.id ?? null);
+    const target = id === 'start' ? (o.code ?? null) : action ? (id ?? null) : null;
+    const detail = err ? { error: err.message } : id === 'poll' ? { state: o.state, key: o.key_id } : undefined;
+    return { kind, account, reader: account ? null : reader, target, ...base, detail };
   }
   // Writes name the account that made them, or for a refused sign-in or sign-up, only the reader id.
   const account = (what === 'signup' || what === 'signin') ? (o.current?.id ?? null) : (me.current?.id ?? null);
@@ -274,6 +316,14 @@ function eventOf(req: IncomingMessage, parts: string[], q: URLSearchParams, me: 
 
 function record(e: Event | null) {
   if (e) logEvent(pool, e).catch((x) => console.error('event log:', x instanceof Error ? x.message : x));
+}
+
+/** Where people reach this server: PUBLIC_URL if set, else what the request says, if it is a plain address. */
+function originOf(req: IncomingMessage): string {
+  if (process.env.PUBLIC_URL) return process.env.PUBLIC_URL.replace(/\/+$/, '');
+  const proto = String(req.headers['x-forwarded-proto'] ?? '').split(',').pop()?.trim() || 'http';
+  const host = String(req.headers.host ?? '');
+  return /^https?$/.test(proto) && /^[A-Za-z0-9.-]+(:\d{1,5})?$/.test(host) ? `${proto}://${host}` : DEFAULT_URL;
 }
 
 function send(res: ServerResponse, status: number, type: string, payload: string | Buffer, extra: string[] = []) {
@@ -307,7 +357,7 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
         const origin = req.headers.origin;
         if (origin && new URL(origin).host !== req.headers.host) throw new MosaicError(403, 'requests come from this page only');
         if (!(req.headers['content-type'] ?? '').startsWith('application/json')) throw bad('send JSON');
-        out = await postApi(parts, await body(req), me, ip);
+        out = await postApi(parts, await body(req), me, ip, originOf(req));
       } else throw new MosaicError(405, 'GET or POST');
       send(res, 200, 'application/json', JSON.stringify(out), me.cookies);
       return record(eventOf(req, parts, url.searchParams, me, ip, out, 200, Date.now() - started));
@@ -322,6 +372,8 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
     }
   }
   if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, 'text/plain', 'GET only');
+  if (url.pathname === '/cli/mosaic.mjs') return send(res, 200, 'text/javascript; charset=utf-8', cliFile);
+  if (url.pathname === '/install') return send(res, 200, 'text/plain; charset=utf-8', installSh.replaceAll('__ORIGIN__', originOf(req)));
   const f = files.get(url.pathname === '/' ? '/index.html' : url.pathname) ?? (url.pathname.includes('.') ? undefined : files.get('/index.html'));
   if (!f) return send(res, 404, 'text/plain', 'not found');
   send(res, 200, f.type, f.body);
