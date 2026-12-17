@@ -49,6 +49,7 @@ ul.plain li { padding: 4px 0; }
 /* Accounts, proposals and forms */
 #live { margin-left: auto; }
 #acct { position: relative; }
+#live[hidden] + #acct { margin-left: auto; }
 #acct button.who { font: inherit; font-size: 14px; background: var(--surface); color: var(--ink); border: 1px solid var(--line); border-radius: 999px; padding: 3px 12px; cursor: pointer; }
 #acct .menu { position: absolute; right: 0; top: calc(100% + 6px); background: var(--surface); border: 1px solid var(--line); border-radius: 8px; min-width: 240px; padding: 6px; z-index: 5; box-shadow: 0 8px 24px rgb(0 0 0 / 0.12); }
 #acct .menu button, #acct .menu a { display: block; width: 100%; text-align: left; font: inherit; font-size: 14px; background: none; border: 0; padding: 8px 10px; border-radius: 6px; color: var(--ink); cursor: pointer; text-decoration: none; }
