@@ -10,10 +10,10 @@ export const ROW_ID_IN_TEXT = /\b[0-9a-hjkmnp-tv-z]{10}\b/g;
 export const SHA = /^[0-9a-f]{64}$/;
 
 // Words people read: no "canon", no op names.
-export const OP_WORDS: Record<string, string> = { type_add: 'New table', type_edit: 'Change table', field_add: 'New column', field_edit: 'Change column', field_remove: 'Remove column', put: 'Edit', delete: 'Delete', restore: 'Restore' };
+export const OP_WORDS: Record<string, string> = { type_add: 'New table', type_edit: 'Change table', field_add: 'New column', field_edit: 'Change column', field_remove: 'Remove column', field_restore: 'Restore column', type_remove: 'Remove table', type_restore: 'Restore table', put: 'Edit', delete: 'Delete', restore: 'Restore' };
 export const plainWords = (s: unknown) => String(s)
   .replace(/\bthe canon\b/gi, 'Mosaic').replace(/\bcanon\b/gi, 'Mosaic')
-  .replace(/\b(type_add|type_edit|field_add|field_edit|field_remove)\b/g, (m) => OP_WORDS[m]!.toLowerCase())
+  .replace(/\b(type_add|type_edit|type_remove|type_restore|field_add|field_edit|field_remove|field_restore)\b/g, (m) => OP_WORDS[m]!.toLowerCase())
   .replace(/"(put|delete|restore)"/g, (_, m) => `"${OP_WORDS[m]!.toLowerCase()}"`);
 
 export const bytesWords = (n: number) => n < 1024 ? plural(n, 'byte') : n < 1024 * 1024 ? `${(n / 1024).toFixed(n < 10240 ? 1 : 0)} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`;

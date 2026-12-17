@@ -182,7 +182,7 @@ async function getApi(parts: string[], u: URLSearchParams, me: Me): Promise<unkn
     case 'keys': return listKeys(pool, actor(me).person);
     case 'account': return profile(pool, actor(me).person);
     case 'settings': return settings();
-    case 'tables': return tables(pool);
+    case 'tables': return tables(pool, { removed: u.get('removed') === '1' });
     case 'rows': return rows(pool, u.get('table') ?? '', { q: u.get('q') ?? undefined, limit: int(u.get('limit')), offset: int(u.get('offset')), where: u.getAll('where'), sort: u.get('sort') ?? undefined });
     case 'row': return row(pool, id, int(u.get('version')));
     case 'history': return history(pool, id);

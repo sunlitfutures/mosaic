@@ -223,9 +223,38 @@ test('removing a column: it stops showing and taking values, its values stay in 
   assert.deepEqual(r.fields, { text: 'A note' });
   assert.equal((await tables(t.db)).find((x) => x.name === 'notes')!.spec.removed![0]!.name, 'source');
   await refused(change(t.db, ben, 'put it back', [{ op: 'put', record: id, base: r.version, fields: { source: 'x' } }]), 400, /no column "source"/);
-  await refused(change(t.db, ada, 'the last one', [{ op: 'field_remove', type: 'notes', base: await tv('notes'), field: 'text' }]), 400, /only column/);
+  await refused(change(t.db, ada, 'the last one', [{ op: 'field_remove', type: 'notes', base: await tv('notes'), field: 'text' }]), 400, /no columns left/);
   // The name is free again, as a new column with its own id.
   await change(t.db, ada, 'Sources again', [{ op: 'field_add', type: 'notes', name: 'source', datatype: 'url', description: 'A link to where it comes from' }]);
   assert.deepEqual((await row(t.db, id)).fields, { text: 'A note' });
   assert.equal((await row(t.db, id, 1)).fields.text, 'A note');
+});
+
+test('removing a table: only once it has no rows and nothing points at it; restoring brings it back', async () => {
+  const w = await change(t.db, ada, 'Tags and things', [
+    { op: 'type_add', name: 'tags', description: 'A short label', fields: [{ name: 'label', datatype: 'text', description: 'The words' }] },
+    { op: 'type_add', name: 'things', description: 'Something tagged', fields: [{ name: 'tag', datatype: 'link', to: 'tags', description: 'Its tag' }] },
+    { op: 'put', type: 'tags', key: 'a', fields: { label: 'old' } }]);
+  const tag = w.records[0]!.id;
+  await refused(change(t.db, ada, 'go', [{ op: 'type_remove', type: 'tags', base: await tv('tags') }]), 400, /while it has rows: 1 left/);
+  await refused(change(t.db, ada, 'go', [{ op: 'delete', record: tag, base: 1 }, { op: 'type_remove', type: 'tags', base: await tv('tags') }]), 400, /things\.tag points at it/);
+  await change(t.db, ada, 'Tags are not needed', [
+    { op: 'field_remove', type: 'things', base: await tv('things'), field: 'tag' },
+    { op: 'field_add', type: 'things', name: 'note', datatype: 'text', description: 'A note' },
+    { op: 'field_add', type: 'things', name: 'size', datatype: 'integer', description: 'How big' },
+    { op: 'delete', record: tag, base: 1 },
+    { op: 'type_remove', type: 'tags', base: await tv('tags') }]);
+  assert.ok(!(await tables(t.db)).some((x) => x.name === 'tags'));
+  assert.equal((await tables(t.db, { removed: true })).find((x) => x.name === 'tags')!.spec.deleted, true);
+  await refused(change(t.db, ben, 'a new tag', [{ op: 'put', type: 'tags', fields: { label: 'x' } }]), 400, /was removed; restore it first/);
+  await refused(rows(t.db, 'tags'), 400, /no table "tags"/);
+  const gone = (await tables(t.db, { removed: true })).find((x) => x.name === 'tags')!.version;
+  await change(t.db, ada, 'Tags are back', [{ op: 'type_restore', type: 'tags', base: gone }, { op: 'restore', record: tag, base: 2, version: 1 }]);
+  assert.equal((await row(t.db, tag)).fields.label, 'old');
+  // A removed column comes back with the values rows still hold in it.
+  const thing = (await change(t.db, ada, 'a thing', [{ op: 'put', type: 'things', fields: { note: 'hi' } }])).records[0]!.id;
+  await change(t.db, ada, 'drop note', [{ op: 'field_remove', type: 'things', base: await tv('things'), field: 'note' }]);
+  assert.deepEqual((await row(t.db, thing)).fields, {});
+  await change(t.db, ada, 'note back', [{ op: 'field_restore', type: 'things', base: await tv('things'), field: 'note' }]);
+  assert.equal((await row(t.db, thing)).fields.note, 'hi');
 });
