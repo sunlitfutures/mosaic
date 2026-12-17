@@ -1,4 +1,4 @@
-// The preview's server: a small web API over the canon and its edit proposals, and the page itself (public/).
+// The preview's server: a small web API over the canon and its edit proposals, and the page itself (web/, built into web/dist).
 // Reading needs no account, and anyone can make one. Proposing, suggesting, commenting, accepting, merging and
 // rejecting need an account that is vouched for (README.md, "Vouching"); a browser can be signed in to several
 // accounts and switch between them. Run:
@@ -6,7 +6,7 @@
 //   when the Host and X-Forwarded-Proto headers don't say it; RESEND_API_KEY and MOSAIC_MAIL_FROM, src/mail.ts;
 //   MOSAIC_S3_BUCKET or MOSAIC_FILES_DIR, where file bytes go: src/store.ts)
 import { createHash } from 'node:crypto';
-import { readFileSync, readdirSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import pg from 'pg';
 import { accountById, emailVerified, endSession, isVouched, keyAccount, listKeys, mustBeVouched, newKey, newSession, person, photoOf, profile, revokeKey, revokeVouches, sessions, signin, signup, updateProfile, vouch, type Account } from './accounts.ts';
@@ -25,10 +25,11 @@ import { feed, type FeedEvent } from './feed.ts';
 import { verifyChain } from './verify.ts';
 import * as agentlog from './agentlog.ts';
 
-const pub = new URL('../public/', import.meta.url);
-const TYPES: Record<string, string> = { html: 'text/html; charset=utf-8', js: 'text/javascript; charset=utf-8', css: 'text/css; charset=utf-8', svg: 'image/svg+xml' };
+// The page is the React app in web/, built into web/dist (cd web && npm run build). Every file in it is served.
+const pub = new URL('../web/dist/', import.meta.url);
+const TYPES: Record<string, string> = { html: 'text/html; charset=utf-8', js: 'text/javascript; charset=utf-8', css: 'text/css; charset=utf-8', svg: 'image/svg+xml', woff2: 'font/woff2', png: 'image/png', ico: 'image/x-icon' };
 const files = new Map<string, { body: Buffer; type: string }>();
-for (const f of readdirSync(pub)) {
+for (const f of existsSync(pub) ? readdirSync(pub) : []) {
   const ext = f.split('.').pop() ?? '';
   if (TYPES[ext]) files.set(`/${f}`, { body: readFileSync(new URL(f, pub)), type: TYPES[ext]! });
 }
@@ -631,10 +632,17 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
   if (url.pathname === '/cli/mosaic.mjs') return send(res, 200, 'text/javascript; charset=utf-8', cliFile);
   if (url.pathname === '/install') return send(res, 200, 'text/plain; charset=utf-8', installSh.replaceAll('__ORIGIN__', originOf(req)));
   const f = files.get(url.pathname === '/' ? '/index.html' : url.pathname) ?? (url.pathname.includes('.') ? undefined : files.get('/index.html'));
-  if (!f) return send(res, 404, 'text/plain', 'not found');
-  send(res, 200, f.type, f.body);
+  if (!f) return files.size || url.pathname.includes('.') ? send(res, 404, 'text/plain', 'not found') : send(res, 503, 'text/plain', 'The page is not built: run npm run web');
+  // Vite names each built file by its content, so those keep for good; index.html always comes fresh.
+  if (f.type.startsWith('text/html')) return send(res, 200, f.type, f.body);
+  res.writeHead(200, { 'content-type': f.type, 'cache-control': 'public, max-age=31536000, immutable' });
+  res.end(f.body);
 }
 
 const port = Number(process.env.PORT ?? 8080);
 createServer((req, res) => { handle(req, res).catch(() => send(res, 500, 'text/plain', 'error')); })
-  .listen(port, () => { console.log(`mosaic preview on :${port}, build ${build}, files in ${store.where}`); console.log(mailer.note); });
+  .listen(port, () => {
+    console.log(`mosaic preview on :${port}, build ${build}, files in ${store.where}`);
+    if (!files.size) console.log('the page is not built (web/dist is missing): run npm run web');
+    console.log(mailer.note);
+  });

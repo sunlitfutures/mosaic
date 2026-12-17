@@ -323,8 +323,9 @@ test('mosaic watch --json prints one line per event as it happens, and the agent
   assert.match((await api(adminKey, 'arbitration/log', { entries: [{ kind: 'system', text: 'x', usage: { input: -1 } }] })).out.error, /entry 1: usage\.input is a count of tokens/);
   assert.match((await api(adminKey, 'arbitration/log', { entries: [{ kind: 'system', text: 'x', usage: 'lots' }] })).out.error, /entry 1: usage is/);
 
-  // The page has its own place in the header, and nothing on the server takes words for the agent.
-  const html = await (await fetch(`${srv.base}/`)).text();
-  assert.match(html, /<a href="#\/arbitration" data-nav="arbitration">Arbitration<\/a>/);
+  // The page is served from its build, or says plainly that it isn't built; nothing on the server takes words for the agent.
+  const page = await fetch(`${srv.base}/`);
+  if (page.status === 200) assert.match(await page.text(), /<div id="root"><\/div>/);
+  else assert.deepEqual([page.status, await page.text()], [503, 'The page is not built: run npm run web']);
   for (const path of ['arbitration/message', 'arbitration/steer', 'arbitration/log/1']) assert.equal((await api(adminKey, path, { text: 'hello' })).status, 404, path);
 });
