@@ -13,7 +13,7 @@ import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
-const VERSION = '0.4.0';
+const VERSION = '0.5.0';
 const DEFAULT_URL = 'https://mosaic.sunlitfutures.com';
 const STATES = ['open', 'merged', 'accepted', 'rejected', 'withdrawn', 'declined', 'closed'];
 
@@ -860,7 +860,7 @@ Source: https://leg.colorado.gov/bills/sb24-205"`,
   propose: {
     args: '', group: 'Propose', summary: 'Open a proposal from a changes file',
     help: `A changes file is a list of changes, or {"message": "...", "changes": [...]}. The changes are type_add,
-type_edit, field_add, field_edit, put (a new row, or a new version of one with "record" and "base"), delete and
+type_edit, field_add, field_edit, field_remove, put (a new row, or a new version of one with "record" and "base"), delete and
 restore. mosaic propose --example prints one built from Mosaic's tables as they are now.
 A proposal is kept even when its checks fail; fix it with mosaic edit <num>.
 --attach text=law.pdf uploads law.pdf and sets the file column text of the one new row or edit in the file to it;
@@ -1631,7 +1631,8 @@ function changeLines(c, all = [], files = {}, comments = []) {
     head = op === 'type_add' ? `new table ${rest.name}: ${rest.description} (columns: ${(rest.fields ?? []).map((x) => x.name).join(', ')})`
       : op === 'field_add' ? `new column ${rest.name} in ${rest.type}: ${rest.datatype}, ${rest.description}`
         : op === 'type_edit' ? `change table ${rest.type}: ${JSON.stringify(rest)}`
-          : op === 'field_edit' ? `change column ${rest.field} in ${rest.type}: ${JSON.stringify(rest)}` : JSON.stringify(c.raw ?? c);
+          : op === 'field_edit' ? `change column ${rest.field} in ${rest.type}: ${JSON.stringify(rest)}`
+            : op === 'field_remove' ? `remove column ${rest.field} from ${rest.type} (its values stay in history)` : JSON.stringify(c.raw ?? c);
   }
   const said = (x) => `> ${x.by.name}, ${when(x.at)}, comment:${x.id}${x.note ?? ''}: ${x.body.replace(/\n/g, '\n           ')}`;
   const lines = [head, ...comments.filter((x) => !x.column || !(c.fields ?? []).some((f) => f.column === x.column)).map((x) => `   ${said(x)}`)];

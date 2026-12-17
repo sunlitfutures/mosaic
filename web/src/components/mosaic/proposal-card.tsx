@@ -80,6 +80,11 @@ export function SchemaChange({ op, all }: { op: any; all: TableInfo[] }) {
   if (op.op === 'type_add') return <>{op.description ? <div className="text-muted-foreground border-b px-3 py-2 text-sm">{op.description}</div> : null}<Columns fields={op.fields ?? []} all={all} /></>;
   if (op.op === 'field_add') return <Columns fields={[op]} all={all} />;
   const t = specOf(all, op.type);
+  if (op.op === 'field_remove') {
+    const f: any = t?.fields.find((f) => f.name === op.field || (f.aliases || []).includes(op.field));
+    return <div className="px-3 py-2 text-sm"><Del>{op.field}</Del>{f?.description ? <span className="text-muted-foreground"> · {f.description}</span> : null}
+      <div className="text-muted-foreground mt-1 text-[13px]">The column stops showing and taking values. Its values stay in every row's history.</div></div>;
+  }
   const was: any = op.op === 'field_edit' ? t?.fields.find((f) => f.name === op.field || (f.aliases || []).includes(op.field)) : t;
   const word = (k: string, v: any) => v === undefined || v === null || v === '' ? '—' : k === 'datatype' ? KIND_WORDS[v] ?? v : k === 'to' ? all.find((x) => x.id === v || x.name === v)?.name ?? v
     : k === 'required' ? (v ? 'Yes' : 'No') : Array.isArray(v) ? v.join(', ') : String(v);
@@ -98,7 +103,7 @@ export function ChangeHead({ c, label }: { c: any; label?: string }) {
   if (c.op === 'put') return <span><b>Edit</b> {row(c.record, c.title)} <Tag>{c.table}</Tag> <span className="text-muted-foreground text-sm">from version {c.base ?? '?'}</span></span>;
   if (c.op === 'delete') return <span><b>Delete</b> {row(c.record, c.title ?? c.record)} <Tag>{c.table ?? ''}</Tag></span>;
   if (c.op === 'restore') return <span><b>Restore</b> {row(c.record, c.title ?? c.record)} to version {c.version}</span>;
-  const what = ({ type_add: 'New table', field_add: 'New column in', type_edit: 'Change table', field_edit: `Change column ${c.raw?.field ?? ''} in` } as Record<string, string>)[c.op] ?? 'Change';
+  const what = ({ type_add: 'New table', field_add: 'New column in', type_edit: 'Change table', field_edit: `Change column ${c.raw?.field ?? ''} in`, field_remove: `Remove column ${c.raw?.field ?? ''} from` } as Record<string, string>)[c.op] ?? 'Change';
   return <span><b>{what}</b> <Tag>{c.table ?? ''}</Tag></span>;
 }
 

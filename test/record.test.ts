@@ -209,3 +209,23 @@ test('nothing is ever changed or removed, not even by a superuser', async () => 
     `INSERT INTO ds.commits (seq, hash, parent, header, at, person, name, kind, message) VALUES ($1, $2, $3, '{}', now(), 'x', 'x', 'change', 'x')`,
     [Number(head.seq) + 1, 'a'.repeat(64), head.hash]), /hash must be the sha256/);
 });
+
+test('removing a column: it stops showing and taking values, its values stay in history', async () => {
+  const [made] = await change(t.db, ada, 'Notes on places', [
+    { op: 'type_add', name: 'notes', description: 'A short note', fields: [
+      { name: 'text', datatype: 'text', description: 'What it says' },
+      { name: 'source', datatype: 'text', description: 'Where it comes from' }] },
+    { op: 'put', type: 'notes', key: 'n', fields: { text: 'A note', source: 'A book' } }]).then((w) => w.records);
+  const id = made!.id;
+  await refused(change(t.db, ada, 'no base', [{ op: 'field_remove', type: 'notes', field: 'source' }]), 409, /say which version of table notes/);
+  await change(t.db, ada, 'Sources go in files', [{ op: 'field_remove', type: 'notes', base: await tv('notes'), field: 'source' }]);
+  const r = await row(t.db, id);
+  assert.deepEqual(r.fields, { text: 'A note' });
+  assert.equal((await tables(t.db)).find((x) => x.name === 'notes')!.spec.removed![0]!.name, 'source');
+  await refused(change(t.db, ben, 'put it back', [{ op: 'put', record: id, base: r.version, fields: { source: 'x' } }]), 400, /no column "source"/);
+  await refused(change(t.db, ada, 'the last one', [{ op: 'field_remove', type: 'notes', base: await tv('notes'), field: 'text' }]), 400, /only column/);
+  // The name is free again, as a new column with its own id.
+  await change(t.db, ada, 'Sources again', [{ op: 'field_add', type: 'notes', name: 'source', datatype: 'url', description: 'A link to where it comes from' }]);
+  assert.deepEqual((await row(t.db, id)).fields, { text: 'A note' });
+  assert.equal((await row(t.db, id, 1)).fields.text, 'A note');
+});
