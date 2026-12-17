@@ -3,9 +3,12 @@
 // beside it, so any person or agent can run it. `mosaic login` signs in through the site, like `gh auth login`, and
 // keeps a key for this computer in config.json in $XDG_CONFIG_HOME/mosaic (by default .config/mosaic in the home folder).
 // It uses the same web API the page uses.
-import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { chmodSync, createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { parseArgs } from 'node:util';
 
 const VERSION = '0.1.0';
@@ -46,12 +49,14 @@ function context(flags) {
 
 // ---- the API -------------------------------------------------------------------------------------------------
 
-async function api(ctx, path, body, { key = ctx.key } = {}) {
+/** One API request. body is JSON to send; raw is bytes to send as they are (an upload). */
+async function api(ctx, path, body, { key = ctx.key, raw } = {}) {
   const headers = { 'x-mosaic-client': `mosaic-cli/${VERSION}`, 'user-agent': `mosaic-cli/${VERSION}` };
   if (key) headers.authorization = `Bearer ${key}`;
   if (body !== undefined) headers['content-type'] = 'application/json';
+  if (raw) headers['content-type'] = 'application/octet-stream';
   let r;
-  try { r = await fetch(`${ctx.url}/api/${path}`, body === undefined ? { headers } : { method: 'POST', headers, body: JSON.stringify(body) }); }
+  try { r = await fetch(`${ctx.url}/api/${path}`, raw ? { method: 'POST', headers, body: raw } : body === undefined ? { headers } : { method: 'POST', headers, body: JSON.stringify(body) }); }
   catch (e) { throw new Fail(`can't reach ${ctx.url}: ${e.cause?.code || e.cause?.message || e.message}`); }
   const text = await r.text();
   let out;
@@ -88,11 +93,29 @@ const pad = (rows) => {
   for (const r of rows) r.forEach((c, i) => { w[i] = Math.max(w[i] ?? 0, String(c).length); });
   return rows.map((r) => r.map((c, i) => (i === r.length - 1 ? String(c) : String(c).padEnd(w[i]))).join('  ').trimEnd());
 };
-function value(v) {
+/** A value in words. A file's sha256 shows as its name and size when files (from fileNames) knows it. */
+function value(v, files = {}) {
   if (v === null || v === undefined) return '(empty)';
-  if (Array.isArray(v)) return v.length ? v.map(value).join(', ') : '(none)';
+  if (Array.isArray(v)) return v.length ? v.map((x) => value(x, files)).join(', ') : '(none)';
   if (typeof v === 'object') return JSON.stringify(v);
+  if (typeof v === 'string' && files[v]) return `${files[v].name} (${bytesWords(files[v].size)}, ${v.slice(0, 12)})`;
   return String(v);
+}
+const SHA = /^[0-9a-f]{64}$/;
+const MAX_FILE = 25 * 1024 * 1024;
+const FILE_WORDS = { 'application/pdf': 'PDF', 'image/png': 'PNG image', 'image/jpeg': 'JPEG image', 'image/gif': 'GIF image', 'image/webp': 'WebP image', 'text/plain': 'text', 'text/csv': 'CSV', 'application/json': 'JSON',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'Word', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'Excel', 'application/vnd.openxmlformats-officedocument.presentationml.presentation': 'PowerPoint' };
+const ATTACH = 'Upload a file and set a file column to it: column=path, or n:column=path for change n. Repeat for more';
+const bytesWords = (n) => (n < 1024 ? plural(n, 'byte') : n < 1024 * 1024 ? `${(n / 1024).toFixed(n < 10240 ? 1 : 0)} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`);
+/** What Mosaic knows of every file named anywhere in these values, by sha256. */
+async function fileNames(ctx, values) {
+  const shas = new Set();
+  const walk = (v) => { if (typeof v === 'string' && SHA.test(v)) shas.add(v); else if (Array.isArray(v)) v.forEach(walk); else if (v && typeof v === 'object') Object.values(v).forEach(walk); };
+  walk(values);
+  const out = {};
+  const all = [...shas];
+  for (let i = 0; i < all.length; i += 200) Object.assign(out, await get(ctx, `files${q({ ids: all.slice(i, i + 200).join(',') })}`));
+  return out;
 }
 function checksLine(c) {
   if (!c) return 'checks not run yet';
@@ -306,11 +329,12 @@ The key shows on the site under Keys for agents, where you can revoke it.`,
         if (fl.datatype === 'links' && Array.isArray(v)) linked.push(...v);
       }
       const t = linked.length ? await get(ctx, `titles${q({ ids: [...new Set(linked)].slice(0, 200).join(',') })}`) : {};
+      const files = await fileNames(ctx, r.fields);
       const named = (x) => (t[x] ? `${t[x].title} (${x})` : x);
       out(`${r.table} ${r.id}, version ${r.version} of ${r.latest}${r.deleted ? ', deleted' : ''}`);
       const lines = inOrder(r.fields, spec).map(([k, v]) => {
         const fl = spec?.fields.find((x) => x.name === k);
-        const shown = fl?.datatype === 'link' && typeof v === 'string' ? named(v) : fl?.datatype === 'links' && Array.isArray(v) ? v.map(named).join(', ') : value(v);
+        const shown = fl?.datatype === 'link' && typeof v === 'string' ? named(v) : fl?.datatype === 'links' && Array.isArray(v) ? v.map(named).join(', ') : value(v, files);
         return [`  ${k}`, shown.replace(/\n/g, '\n    ')];
       });
       for (const l of pad(lines)) out(l);
@@ -394,7 +418,8 @@ The key shows on the site under Keys for agents, where you can revoke it.`,
       out();
       out('Changes:');
       const all = await get(ctx, 'tables');
-      p.changes.forEach((c, i) => out(`  ${i + 1}. ${describe(c, all)}`));
+      const files = await fileNames(ctx, p.changes.map((c) => c.fields ?? []));
+      p.changes.forEach((c, i) => out(`  ${i + 1}. ${describe(c, all, files)}`));
       if (p.comments.length) {
         out();
         out('Comments:');
@@ -413,14 +438,17 @@ The key shows on the site under Keys for agents, where you can revoke it.`,
     help: `A changes file is a list of changes, or {"message": "...", "changes": [...]}. The changes are type_add,
 type_edit, field_add, field_edit, put (a new row, or a new version of one with "record" and "base"), delete and
 restore. mosaic propose --example prints one built from Mosaic's tables as they are now.
-A proposal is kept even when its checks fail; fix it with mosaic edit <num>.`,
-    options: { file: 'The changes file (- for stdin)', message: 'What it changes and why, and where it comes from', example: 'Print an example changes file and stop' },
+A proposal is kept even when its checks fail; fix it with mosaic edit <num>.
+--attach text=law.pdf uploads law.pdf and sets the file column text of the one new row or edit in the file to it;
+2:sources=scan.png names change 2. A files column keeps the files it has and adds the new one.`,
+    options: { file: 'The changes file (- for stdin)', message: 'What it changes and why, and where it comes from', attach: ATTACH, example: 'Print an example changes file and stop' },
     run: async (ctx, a, f) => {
       if (f.example) return printJson(await example(ctx));
       const c = changesFile(f);
       needKey(ctx);
+      const uploads = await attach(ctx, c.changes, f.attach);
       const r = await api(ctx, 'proposals', c);
-      if (ctx.json) return printJson(r);
+      if (ctx.json) return printJson(uploads.length ? { ...r, uploads } : r);
       out(`Opened #${r.num}: ${ctx.url}/#/p/${r.num}`);
       printChecks(r.checks);
     },
@@ -428,14 +456,15 @@ A proposal is kept even when its checks fail; fix it with mosaic edit <num>.`,
   edit: {
     args: '<num>', group: 'Propose', summary: 'Save a new revision of your own proposal',
     help: 'The changes file replaces the whole set of changes. mosaic proposal <num> --changes prints the current one.',
-    options: { file: 'The changes file (- for stdin)', message: 'A new message (default: keep the one it has)' },
+    options: { file: 'The changes file (- for stdin)', message: 'A new message (default: keep the one it has)', attach: ATTACH },
     run: async (ctx, [n], f) => {
       const id = num(n);
       const c = changesFile(f, { needMessage: false });
       needKey(ctx);
       const message = c.message ?? (await get(ctx, `proposal/${id}`)).message;
+      const uploads = await attach(ctx, c.changes, f.attach);
       const r = await api(ctx, `proposal/${id}/revise`, { message, changes: c.changes });
-      if (ctx.json) return printJson(r);
+      if (ctx.json) return printJson(uploads.length ? { ...r, uploads } : r);
       out(`#${r.num} is at revision ${r.rev}.`);
       printChecks(r.checks);
     },
@@ -444,13 +473,14 @@ A proposal is kept even when its checks fail; fix it with mosaic edit <num>.`,
     args: '<num>', group: 'Propose', summary: "Suggest a revision of someone's proposal",
     help: `A suggestion is the whole set of changes as you would have it. Start from mosaic proposal <num> --changes.
 Its author or an admin can accept it, and it becomes the proposal's next revision.`,
-    options: { file: 'The changes file (- for stdin)', message: 'What you changed and why' },
+    options: { file: 'The changes file (- for stdin)', message: 'What you changed and why', attach: ATTACH },
     run: async (ctx, [n], f) => {
       const parent = num(n);
       const c = changesFile(f);
       needKey(ctx);
+      const uploads = await attach(ctx, c.changes, f.attach);
       const r = await api(ctx, 'proposals', { ...c, parent });
-      if (ctx.json) return printJson(r);
+      if (ctx.json) return printJson(uploads.length ? { ...r, uploads } : r);
       out(`Suggested #${r.num} on #${parent}: ${ctx.url}/#/p/${r.num}`);
       printChecks(r.checks);
     },
@@ -480,13 +510,130 @@ Its author or an admin can accept it, and it becomes the proposal's next revisio
       out(`Withdrew #${r.num}.`);
     },
   },
+  upload: {
+    args: '<path>', group: 'Files', summary: 'Upload a file; prints its sha256, which a file column takes',
+    help: `A file is named by the sha256 of its bytes, so the same bytes uploaded again are the same file. Uploading
+changes no row: a proposal sets a file column to the sha256 (or mosaic propose --attach does both at once).
+Files can be PDF, PNG, JPEG, GIF, WebP, plain text, CSV, JSON, docx, xlsx or pptx, up to 25 MB.`,
+    options: { name: 'The name to keep it under (default: the file\'s own name)' },
+    run: async (ctx, [path], f) => {
+      if (!path) throw usage('name the file to upload, like: mosaic upload report.pdf');
+      needKey(ctx);
+      const r = await uploadPath(ctx, path, f.name);
+      if (ctx.json) return printJson(r);
+      out(`${r.sha256}  ${r.name}`);
+      if (!process.stdout.isTTY) return;
+      out(`${FILE_WORDS[r.type] ?? r.type}, ${bytesWords(r.size)}${r.existed ? `; Mosaic had these bytes already, uploaded by ${r.by.name}` : ''}`);
+    },
+  },
+  download: {
+    args: '<sha256>', group: 'Files', summary: 'Download a file by its sha256',
+    help: 'Saves it under its own name in this folder, or where -o says (-o - writes it to stdout). Its bytes are checked against the sha256.',
+    options: { output: 'Where to save it (- for stdout)' },
+    run: async (ctx, [sha], f) => {
+      if (!sha || !SHA.test(sha)) throw usage(sha ? `"${sha}" is not a sha256; it is 64 characters, 0-9 and a-f` : 'name the file by its sha256, like: mosaic download 9f86d0...');
+      const meta = (await get(ctx, `files${q({ ids: sha })}`))[sha];
+      if (!meta) throw new Fail(`Mosaic has no file ${sha}`, { status: 404 });
+      const to = f.output ?? (basename(meta.name.replace(/\\/g, '/')) || sha);
+      if (to !== '-' && !f.output && existsSync(to)) throw new Fail(`${to} is already here; say where to save it with -o`);
+      let r;
+      try { r = await fetch(`${ctx.url}/api/files/${sha}`, { headers: { 'x-mosaic-client': `mosaic-cli/${VERSION}`, 'user-agent': `mosaic-cli/${VERSION}` } }); }
+      catch (e) { throw new Fail(`can't reach ${ctx.url}: ${e.cause?.code || e.cause?.message || e.message}`); }
+      if (!r.ok || !r.body) { const e = await r.json().catch(() => ({})); throw new Fail(e.error || `Mosaic answered with an error (${r.status})`, { status: r.status }); }
+      const hash = createHash('sha256');
+      const tmp = to === '-' ? null : `${to}.part`;
+      const body = Readable.fromWeb(r.body);
+      body.on('data', (c) => hash.update(c));
+      try { await pipeline(body, tmp ? createWriteStream(tmp) : process.stdout); }
+      catch (e) { if (tmp && existsSync(tmp)) unlinkSync(tmp); throw new Fail(`the download stopped: ${e.message}`); }
+      if (hash.digest('hex') !== sha) { if (tmp) unlinkSync(tmp); throw new Fail('the bytes that came are not the file asked for (their sha256 differs); nothing was saved'); }
+      if (!tmp) return;
+      renameSync(tmp, to);
+      if (ctx.json) return printJson({ ...meta, saved: to });
+      out(`Saved ${to} (${FILE_WORDS[meta.type] ?? meta.type}, ${bytesWords(meta.size)})`);
+    },
+  },
 };
 
+
+/** Upload the file at path; Mosaic answers with its sha256, name, type and size. */
+async function uploadPath(ctx, path, name) {
+  let st;
+  try { st = statSync(path); } catch (e) { throw new Fail(`can't read ${path}: ${e.code === 'ENOENT' ? 'no such file' : e.message}`); }
+  if (!st.isFile()) throw new Fail(`${path} is not a file`);
+  if (st.size > MAX_FILE) throw new Fail(`${path} is ${bytesWords(st.size)}; a file can be at most 25 MB`);
+  return api(ctx, `files${q({ name: name || basename(path) })}`, undefined, { raw: readFileSync(path) });
+}
+
+/**
+ * --attach column=path (or n:column=path): upload each file and set the column of that change to it. A file column
+ * takes the file; a files column gets it added to what the change sets, or, for an edit, to what the row holds.
+ */
+async function attach(ctx, changes, list = []) {
+  if (!list.length) return [];
+  const all = await get(ctx, 'tables');
+  const puts = changes.map((c, i) => [c, i]).filter(([c]) => c && c.op === 'put');
+  const plan = list.map((a) => {
+    const m = /^(?:(\d+):)?([^=]+)=(.+)$/.exec(a);
+    if (!m) throw usage(`--attach is column=path or n:column=path, like --attach source=report.pdf; not "${a}"`);
+    let target;
+    if (m[1]) {
+      target = changes[Number(m[1]) - 1];
+      if (!target || target.op !== 'put') throw usage(`--attach ${a}: change ${m[1]} is not a new row or an edit of one`);
+    } else {
+      if (puts.length !== 1) throw usage(`--attach ${a}: the changes file has ${puts.length === 0 ? 'no new row or edit' : `${puts.length} new rows or edits`}; say which with n:${m[2]}=${m[3]}`);
+      target = puts[0][0];
+    }
+    return { arg: a, change: target, column: m[2].trim(), path: m[3] };
+  });
+  const rowOf = new Map();
+  const one = new Set();
+  for (const p of plan) {
+    const c = p.change;
+    let table = c.type, row = null;
+    if (typeof c.record === 'string' && !c.record.startsWith('$')) {
+      if (!rowOf.has(c.record)) rowOf.set(c.record, await get(ctx, `row/${c.record}${q({ version: c.base })}`));
+      row = rowOf.get(c.record);
+      table = row.table;
+    } else if (typeof c.record === 'string') table = changes.find((x) => x?.key === c.record.slice(1))?.type;
+    const t = all.find((x) => x.name === table || x.id === table || x.spec.aliases.includes(table));
+    const fl = t?.spec.fields.find((x) => x.name === p.column || x.aliases.includes(p.column));
+    if (!fl) throw new Fail(`--attach ${p.arg}: ${t ? `${t.name} has no column "${p.column}"` : `no table "${table}"`}`);
+    if (fl.datatype !== 'file' && fl.datatype !== 'files') throw new Fail(`--attach ${p.arg}: ${p.column} is a ${fl.datatype} column, not a file or files column`);
+    Object.assign(p, { field: fl, row });
+    if (fl.datatype === 'file') {
+      const k = `${changes.indexOf(c)}.${fl.id}`;
+      if (one.has(k)) throw usage(`--attach: ${fl.name} holds one file; for several, it would need to be a files column`);
+      one.add(k);
+    }
+  }
+  const uploads = [];
+  const done = new Map();
+  for (const p of plan) {
+    if (!done.has(p.path)) {
+      const r = await uploadPath(ctx, p.path);
+      done.set(p.path, r);
+      uploads.push({ path: p.path, sha256: r.sha256, name: r.name, type: r.type, size: r.size, existed: r.existed });
+      if (!ctx.json) out(`Uploaded ${p.path}: ${r.sha256}`);
+    }
+    const sha = done.get(p.path).sha256;
+    const fields = (p.change.fields ??= {});
+    const key = Object.keys(fields).find((k) => k === p.field.name || p.field.aliases.includes(k)) ?? p.field.name;
+    if (p.field.datatype === 'file') {
+      fields[key] = sha;
+    } else {
+      const had = Array.isArray(fields[key]) ? fields[key] : fields[key] === undefined && Array.isArray(p.row?.fields[p.field.name]) ? p.row.fields[p.field.name] : [];
+      fields[key] = [...new Set([...had, sha])];
+    }
+  }
+  return uploads;
+}
+
 // One change of a proposal in a line (the API describes each: src/proposals.ts, describe).
-function describe(c, all = []) {
+function describe(c, all = [], files = {}) {
   const spec = all.find((t) => t.name === c.table)?.spec;
   const names = spec ? spec.fields.map((f) => f.name) : [];
-  const cols = (fs) => [...fs].sort((a, b) => (names.indexOf(a.column) + 1 || 1e9) - (names.indexOf(b.column) + 1 || 1e9)).map((x) => (x.before !== null && x.before !== undefined ? `${x.column}: ${value(x.before)} -> ${value(x.after)}` : `${x.column}: ${value(x.after)}`)).join('; ');
+  const cols = (fs) => [...fs].sort((a, b) => (names.indexOf(a.column) + 1 || 1e9) - (names.indexOf(b.column) + 1 || 1e9)).map((x) => (x.before !== null && x.before !== undefined ? `${x.column}: ${value(x.before, files)} -> ${value(x.after, files)}` : `${x.column}: ${value(x.after, files)}`)).join('; ');
   if (c.missing) return `${c.op} ${c.record}, a row that doesn't exist`;
   if (c.op === 'put' && c.new) return `new row in ${c.table}${c.key ? ` (${c.key})` : ''}: ${cols(c.fields)}`;
   if (c.op === 'put') return `edit ${c.table} ${c.record} "${c.title}"${c.base ? `, read at version ${c.base}` : ''}: ${cols(c.fields)}`;
@@ -541,7 +688,7 @@ function mainHelp() {
   const lines = ['mosaic: read Mosaic and propose changes to it from the command line.', '', 'Usage: mosaic <command> [options]'];
   const all = Object.entries(COMMANDS);
   const padded = pad(all.map(([n, c]) => [`  ${n}${c.args ? ` ${c.args}` : ''}`, c.summary]));
-  for (const g of ['Sign in', 'Read', 'Propose']) {
+  for (const g of ['Sign in', 'Read', 'Propose', 'Files']) {
     lines.push('', g);
     all.forEach(([, c], i) => { if (c.group === g) lines.push(padded[i]); });
   }
@@ -567,6 +714,7 @@ const OPTIONS = {
   rev: { type: 'string' }, changes: { type: 'boolean' }, file: { type: 'string', short: 'f' }, message: { type: 'string', short: 'm' },
   example: { type: 'boolean' }, change: { type: 'string' }, column: { type: 'string' },
   'no-wait': { type: 'boolean' }, name: { type: 'string' }, 'with-key': { type: 'boolean' },
+  attach: { type: 'string', multiple: true }, output: { type: 'string', short: 'o' },
 };
 
 async function main(argv) {

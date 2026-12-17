@@ -19,7 +19,7 @@ import { canon, sha } from './canon.ts';
 import { bad, MosaicError } from './errors.ts';
 import { shortId, ROW_ID } from './ids.ts';
 import {
-  checkUniqueNames, editField, editType, findField, isLinkType, lookAlikes, MAX_VALUE, newField, newType, pointsAt, valueProblem, type TypeSpec,
+  checkUniqueNames, editField, editType, filesIn, findField, isLinkType, lookAlikes, MAX_VALUE, newField, newType, pointsAt, valueProblem, type TypeSpec,
 } from './schema.ts';
 
 /** One lock for every write, so commits go on the chain one at a time. */
@@ -179,6 +179,13 @@ export class Work {
     if (!this.values.has(h)) this.newValues.set(h, text);
     this.values.set(h, text);
     return h;
+  }
+
+  /** Whether a file was uploaded (sql/11-files.sql). Files are never removed, so an answer holds. */
+  fileSeen = new Map<string, boolean>();
+  async fileExists(sha256: string): Promise<boolean> {
+    if (!this.fileSeen.has(sha256)) this.fileSeen.set(sha256, Boolean((await this.c.query('SELECT 1 FROM ds.files WHERE sha256 = $1', [sha256])).rowCount));
+    return this.fileSeen.get(sha256)!;
   }
 
   async value(h: string): Promise<unknown> {
@@ -342,7 +349,7 @@ async function applyOne(w: Work, raw: unknown, where: string) {
 
 // ---- checks at the end of a commit ------------------------------------------------------------------------
 
-/** A row as it will stand: required columns there, every value fits, every link and mention points at a real row. */
+/** A row as it will stand: required columns there, every value fits, every link and mention points at a real row, every file was uploaded. */
 async function checkRecord(w: Work, r: Rec, deep: boolean, fail: (e: MosaicError) => void = (e) => w.fail(e, r.change)) {
   const t = w.types.get(r.type)!;
   const where = await w.label(r);
@@ -358,6 +365,9 @@ async function checkRecord(w: Work, r: Rec, deep: boolean, fail: (e: MosaicError
     const v = await w.value(h);
     const p = valueProblem(f, v);
     if (p) { fail(bad(`${where}: ${f.name} must be ${p} (it holds ${JSON.stringify(v).slice(0, 80)})`)); continue; }
+    for (const sha of filesIn(f, v)) {
+      if (!(await w.fileExists(sha))) fail(bad(`${where}: ${f.name} names file ${sha}, which was never uploaded; upload it first`));
+    }
     for (const id of pointsAt(f, v)) {
       const target = await w.rec(id, `${where}: ${f.name}`, false);
       const what = isLinkType(f.datatype) ? 'points at' : 'mentions';

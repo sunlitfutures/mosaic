@@ -1,15 +1,19 @@
 // For tests: the real server (src/server.ts) on a throwaway database, on a free port, stopped after. It has no
-// RESEND_API_KEY, so it prints emailed codes instead of sending them, and mailed() reads them back.
+// RESEND_API_KEY, so it prints emailed codes instead of sending them, and mailed() reads them back. File bytes go
+// in a throwaway folder (filesDir says which), never S3.
 import { spawn } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
-export type Server = { base: string; stop: () => Promise<void>; mailed: (to: string) => Promise<string> };
+export type Server = { base: string; filesDir: string; stop: () => Promise<void>; mailed: (to: string) => Promise<string> };
 
 export async function startServer(url: string): Promise<Server> {
   const port = 40000 + Math.floor(Math.random() * 20000);
-  const server = spawn(process.execPath, ['src/server.ts'], {
-    env: { ...process.env, DATABASE_URL: url, PORT: String(port), INSECURE_COOKIES: '1', PUBLIC_URL: '', RESEND_API_KEY: '', NODE_ENV: 'test' },
-    stdio: ['ignore', 'pipe', 'ignore'],
-  });
+  const filesDir = mkdtempSync(join(tmpdir(), 'mosaic-files-'));
+  const env: NodeJS.ProcessEnv = { ...process.env, DATABASE_URL: url, PORT: String(port), INSECURE_COOKIES: '1', PUBLIC_URL: '', RESEND_API_KEY: '', NODE_ENV: 'test', MOSAIC_FILES_DIR: filesDir };
+  delete env.MOSAIC_S3_BUCKET;
+  const server = spawn(process.execPath, ['src/server.ts'], { env, stdio: ['ignore', 'pipe', 'ignore'] });
   let printed = '';
   server.stdout!.on('data', (c) => { printed += c; });
   const base = `http://127.0.0.1:${port}`;
@@ -27,9 +31,8 @@ export async function startServer(url: string): Promise<Server> {
     }
     throw new Error(`no code was printed for ${to}`);
   };
-  return { base, mailed, stop: async () => { server.kill('SIGINT'); await new Promise((r) => server.once('exit', r)); } };
+  return { base, filesDir, mailed, stop: async () => { server.kill('SIGINT'); await new Promise((r) => server.once('exit', r)); rmSync(filesDir, { recursive: true, force: true }); } };
 }
-
 /** A browser (its cookies) or an agent (its key); ip, when given, is the address the proxy in front says it saw. */
 export type Client = { cookie: string; key?: string; ip?: string };
 

@@ -108,6 +108,45 @@ function pointers(spec, fields) {
   }
   return [...ids].filter((x) => /^[0-9a-hjkmnp-tv-z]{10}$/.test(x));
 }
+// Files (src/files.ts): what each sha256 is, its name, type and size, fetched once and kept.
+const fileMeta = {};
+const SHA = /^[0-9a-f]{64}$/;
+function fileRefs(spec, fields) {
+  const out = [];
+  for (const f of spec.fields) {
+    const v = fields[f.name];
+    if (f.datatype === 'file' && typeof v === 'string') out.push(v);
+    else if (f.datatype === 'files' && Array.isArray(v)) out.push(...v);
+  }
+  return out.filter((x) => SHA.test(x));
+}
+async function loadFiles(shas) {
+  const want = [...new Set(shas)].filter((x) => SHA.test(x) && !fileMeta[x]);
+  for (let i = 0; i < want.length; i += 200) Object.assign(fileMeta, await get(`files?ids=${want.slice(i, i + 200).join(',')}`).catch(() => ({})));
+}
+const FILE_TYPES = { 'application/pdf': 'PDF', 'image/png': 'PNG image', 'image/jpeg': 'JPEG image', 'image/gif': 'GIF image', 'image/webp': 'WebP image', 'text/plain': 'text', 'text/csv': 'CSV', 'application/json': 'JSON',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'Word', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'Excel', 'application/vnd.openxmlformats-officedocument.presentationml.presentation': 'PowerPoint' };
+const FILE_ACCEPT = '.pdf,.png,.jpg,.jpeg,.gif,.webp,.txt,.md,.csv,.json,.docx,.xlsx,.pptx';
+const MAX_FILE = 25 * 1024 * 1024;
+const bytesWords = (n) => n < 1024 ? plural(n, 'byte') : n < 1024 * 1024 ? `${(n / 1024).toFixed(n < 10240 ? 1 : 0)} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`;
+// A file by its name, type and size. Images and PDFs open in a new tab; anything else downloads.
+function fileLink(sha) {
+  const m = fileMeta[sha];
+  if (!m) return `<span class="mono" title="${esc(sha)}">${esc(String(sha).slice(0, 12))}…</span> <span class="muted small">(a file Mosaic doesn’t have)</span>`;
+  const opens = m.type === 'application/pdf' || m.type.startsWith('image/');
+  return `<a href="/api/files/${m.sha256}" ${opens ? 'target="_blank" rel="noopener"' : `download="${esc(m.name)}"`}>${esc(m.name)}</a> <span class="muted small">${esc(FILE_TYPES[m.type] ?? m.type)} · ${bytesWords(m.size)}</span>`;
+}
+// Upload one file; Mosaic answers with its sha256, name, type and size. The same bytes again are the same file.
+async function uploadFile(file) {
+  if (file.size > MAX_FILE) throw new Error(`${file.name} is ${bytesWords(file.size)}; a file can be at most 25 MB.`);
+  let r;
+  try { r = await fetch(`/api/files?name=${encodeURIComponent(file.name)}`, { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: file }); }
+  catch { throw new Error('Mosaic can’t be reached right now. Check your connection, then try again.'); }
+  const out = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(`${file.name}: ${out.error || `Mosaic answered with an error (${r.status}).`}`);
+  fileMeta[out.sha256] = out;
+  return out;
+}
 async function titlesFor(ids) { const u = [...new Set(ids)]; return u.length ? get(`titles?ids=${u.join(',')}`) : {}; }
 // Names of rows a proposal makes, by their key ($br), so a link to one reads "Brazil (new)".
 let newRowNames = {};
@@ -120,6 +159,8 @@ function show(f, v, t) {
     case 'link': return typeof v === 'string' && (/^[0-9a-hjkmnp-tv-z]{10}$/.test(v) || v.startsWith('$')) ? rowLink(v, t) : `<span class="err">${esc(JSON.stringify(v))}</span>`;
     case 'links': return Array.isArray(v) ? v.map((id) => rowLink(String(id), t)).join(', ') : esc(JSON.stringify(v));
     case 'list': return Array.isArray(v) ? v.map(esc).join(', ') : esc(JSON.stringify(v));
+    case 'file': return typeof v === 'string' && SHA.test(v) ? fileLink(v) : `<span class="err">${esc(JSON.stringify(v))}</span>`;
+    case 'files': return Array.isArray(v) ? v.map((x) => (SHA.test(x) ? fileLink(x) : esc(JSON.stringify(x)))).join('<br>') : esc(JSON.stringify(v));
     case 'boolean': return v ? 'Yes' : 'No';
     case 'url': return typeof v !== 'string' || !/^https?:\/\//i.test(v) ? esc(typeof v === 'string' ? v : JSON.stringify(v)) : `<a href="${esc(v)}" rel="noopener noreferrer" target="_blank">${esc(v)}</a>`;
     case 'number': case 'integer': return `<span class="mono">${esc(Math.abs(v) < 10000 ? String(v) : Number(v).toLocaleString())}</span>`;
@@ -442,7 +483,7 @@ async function tablePage(name, q) {
   if (!spec) throw new Error(`No table named “${name}”.`);
   const data = await get(`rows?table=${encodeURIComponent(name)}&limit=500${q ? `&q=${encodeURIComponent(q)}` : ''}`);
   const shown = spec.fields.slice(0, 4);
-  const t = await titlesFor(data.rows.flatMap((r) => pointers({ fields: shown }, r.fields)));
+  const [t] = await Promise.all([titlesFor(data.rows.flatMap((r) => pointers({ fields: shown }, r.fields))), loadFiles(data.rows.flatMap((r) => fileRefs({ fields: shown }, r.fields)))]);
   main.innerHTML = `
     <div class="crumbs"><a href="#/">Tables</a></div>
     <h1>${esc(spec.name)}</h1><p class="muted">${esc(spec.description)}</p>
@@ -455,7 +496,7 @@ async function tablePage(name, q) {
       </tbody></table></details>
     <input type="search" id="q" placeholder="Search ${esc(spec.name)}" value="${esc(q ?? '')}">
     <table><thead><tr>${shown.map((f) => `<th>${esc(f.name)}</th>`).join('')}<th class="n hide-narrow">Version</th></tr></thead><tbody>
-    ${data.rows.map((r) => `<tr class="click" data-href="#/r/${r.id}">${shown.map((f, i) => `<td>${i === 0 ? `<a href="#/r/${r.id}">${show(f, r.fields[f.name], t)}</a>` : show(f, r.fields[f.name], t)}</td>`).join('')}
+    ${data.rows.map((r) => `<tr class="click" data-href="#/r/${r.id}">${shown.map((f, i) => `<td>${i === 0 && f.datatype !== 'file' && f.datatype !== 'files' ? `<a href="#/r/${r.id}">${show(f, r.fields[f.name], t)}</a>` : show(f, r.fields[f.name], t)}</td>`).join('')}
       <td class="n hide-narrow mono">v${r.version}</td></tr>`).join('') || `<tr><td colspan="${shown.length + 1}" class="muted">${q ? 'Nothing matches.' : 'No rows yet.'}</td></tr>`}
     </tbody></table>`;
   const box = document.getElementById('q');
@@ -563,7 +604,9 @@ async function rowPage(id, v) {
   const d = r.version > 1 ? await get(`diff/${id}?to=${r.version}`) : null;
   const changed = new Set(d ? d.changes.map((c) => c.column) : []);
   const changedIds = (dd) => (dd ? dd.changes.flatMap((c) => pointers(spec, { [c.column]: c.from }).concat(pointers(spec, { [c.column]: c.to }))) : []);
-  const t = await titlesFor([...pointers(spec, r.fields), ...links.map((l) => l.record), ...changedIds(d), ...perVersion.flatMap(changedIds)]);
+  const changedFiles = (dd) => (dd ? dd.changes.flatMap((c) => fileRefs(spec, { [c.column]: c.from }).concat(fileRefs(spec, { [c.column]: c.to }))) : []);
+  const [t] = await Promise.all([titlesFor([...pointers(spec, r.fields), ...links.map((l) => l.record), ...changedIds(d), ...perVersion.flatMap(changedIds)]),
+    loadFiles([...fileRefs(spec, r.fields), ...changedFiles(d), ...perVersion.flatMap(changedFiles)])]);
   const blame = await rowAuthors(id, spec, hist, perVersion, r.version);
   const old = r.version !== r.latest;
   main.innerHTML = `
@@ -643,7 +686,7 @@ function treeHtml(family, here) {
   return `<ul class="tree">${node(root)}</ul>`;
 }
 
-const KIND_WORDS = { text: 'text', integer: 'whole number', number: 'number', boolean: 'yes or no', date: 'date', datetime: 'date and time', url: 'web address', enum: 'picklist', list: 'list of text', link: 'link', links: 'links' };
+const KIND_WORDS = { text: 'text', integer: 'whole number', number: 'number', boolean: 'yes or no', date: 'date', datetime: 'date and time', url: 'web address', enum: 'picklist', list: 'list of text', link: 'link', links: 'links', file: 'file', files: 'files' };
 const kindWords = (f, all) => `${KIND_WORDS[f.datatype] ?? f.datatype}${f.to ? ` to ${esc(all.find((t) => t.id === f.to || t.name === f.to)?.name ?? f.to)}` : ''}`;
 // A column's limits in words: "between 1000 and 2100", "at most 280 characters".
 function limitWords(f) {
@@ -686,8 +729,12 @@ async function proposalPage(num, viewRev) {
   const byOrder = (table, fields) => { const sp = specOf(all, table); const at = (n) => { const i = sp ? sp.fields.findIndex((f) => f.name === n || (f.aliases || []).includes(n)) : -1; return i < 0 ? 999 : i; }; return [...fields].sort((a, b) => at(a.column) - at(b.column)); };
   const fieldOf = (table, col) => specOf(all, table)?.fields.find((f) => f.name === col) ?? { datatype: 'text' };
   const ids = [];
-  for (const c of p.changes) for (const fv of c.fields ?? []) { const f = fieldOf(c.table, fv.column); ids.push(...pointers({ fields: [f] }, { [f.name ?? fv.column]: fv.before }), ...pointers({ fields: [f] }, { [f.name ?? fv.column]: fv.after })); }
-  const t = await titlesFor(ids);
+  const shas = [];
+  for (const c of p.changes) for (const fv of c.fields ?? []) {
+    const f = fieldOf(c.table, fv.column);
+    for (const v of [fv.before, fv.after]) { ids.push(...pointers({ fields: [f] }, { [f.name ?? fv.column]: v })); shas.push(...fileRefs({ fields: [f] }, { [f.name ?? fv.column]: v })); }
+  }
+  const [t] = await Promise.all([titlesFor(ids), loadFiles(shas)]);
   newRowNames = {};
   const newLabel = (op) => { const sp = specOf(all, op.type); return sp ? titleOf(sp, op.fields ?? {}, '') : ''; };
   for (const op of p.raw) if (op.op === 'put' && op.record === undefined && op.key) newRowNames[`$${op.key}`] = newLabel(op) || op.key;
@@ -857,8 +904,59 @@ function inputFor(f, v, opts, name) {
     case 'list': return `<textarea name="${name}" rows="3" placeholder="One per line">${esc(Array.isArray(val) ? val.join('\n') : val)}</textarea>`;
     case 'link': return `<select name="${name}"><option value="">—</option>${opts.map((o) => `<option value="${esc(o.value)}" ${o.value === val ? 'selected' : ''}>${esc(o.label)}</option>`).join('')}${val && !opts.some((o) => o.value === val) ? `<option value="${esc(val)}" selected>${esc(val)}</option>` : ''}</select>`;
     case 'links': return `<div class="checks-list">${opts.map((o) => `<label><input type="checkbox" name="${name}" value="${esc(o.value)}" ${Array.isArray(val) && val.includes(o.value) ? 'checked' : ''}> ${esc(o.label)}</label>`).join('') || '<span class="muted small">No rows to link yet.</span>'}</div>`;
+    // A file column: pick files to upload; the hidden field holds the sha256 (or a list of them) the form sends.
+    case 'file': case 'files': return `<div class="filefield"><input type="file" accept="${FILE_ACCEPT}"${f.datatype === 'files' ? ' multiple' : ''}>
+      <input type="hidden" name="${name}" value="${esc(val === '' ? '' : JSON.stringify(val))}"><div class="files-list"></div><span class="muted small" data-uploading hidden></span></div>`;
     default: return `<input type="text" name="${name}" value="${esc(typeof val === 'string' ? val : JSON.stringify(val))}">`;
   }
+}
+
+// File columns in a form: upload what is picked, list what is set, and remove one. The value is the hidden field's.
+function fileValue(box) { try { return JSON.parse(box.querySelector('input[type=hidden]').value || 'null'); } catch { return null; } }
+function drawFileField(box) {
+  const v = fileValue(box);
+  const list = Array.isArray(v) ? v : typeof v === 'string' ? [v] : [];
+  box.querySelector('.files-list').innerHTML = list.map((sha) => `<div class="file-item">${fileLink(sha)} <button type="button" class="linkbtn" data-unfile="${esc(sha)}">Remove</button></div>`).join('');
+}
+async function drawFileFields(form) {
+  const boxes = [...form.querySelectorAll('.filefield')];
+  await loadFiles(boxes.flatMap((b) => { const v = fileValue(b); return Array.isArray(v) ? v : v ? [v] : []; }));
+  boxes.forEach(drawFileField);
+}
+function wireFiles(form) {
+  const set = (box, v) => {
+    box.querySelector('input[type=hidden]').value = v == null || (Array.isArray(v) && !v.length) ? '' : JSON.stringify(v);
+    drawFileField(box);
+    form.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  form.addEventListener('change', async (e) => {
+    const input = e.target;
+    if (!input.matches?.('.filefield input[type=file]') || !input.files.length) return;
+    const box = input.closest('.filefield');
+    const ferr = box.closest('[data-part]')?.querySelector('.ferr');
+    const note = box.querySelector('[data-uploading]');
+    const many = box.querySelector('input[type=file]').multiple;
+    if (ferr) { ferr.hidden = true; ferr.textContent = ''; }
+    for (const file of [...input.files]) {
+      note.textContent = `Uploading ${file.name}…`;
+      note.hidden = false;
+      try {
+        const f = await uploadFile(file);
+        const v = fileValue(box);
+        set(box, many ? [...new Set([...(Array.isArray(v) ? v : []), f.sha256])] : f.sha256);
+      } catch (x) { if (ferr) { ferr.textContent = x.message; ferr.hidden = false; } }
+    }
+    note.hidden = true;
+    input.value = '';
+  });
+  form.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-unfile]');
+    if (!b) return;
+    e.preventDefault();
+    const box = b.closest('.filefield');
+    const v = fileValue(box);
+    set(box, Array.isArray(v) ? v.filter((x) => x !== b.dataset.unfile) : null);
+  });
 }
 
 function readInput(form, f, name) {
@@ -866,6 +964,7 @@ function readInput(form, f, name) {
   const raw = form.elements[name]?.value ?? '';
   if (raw === '') return null;
   switch (f.datatype) {
+    case 'file': case 'files': try { return JSON.parse(raw); } catch { return null; }
     case 'integer': case 'number': return Number(raw);
     case 'boolean': return raw === 'true';
     case 'list': return raw.split('\n').map((s) => s.trim()).filter(Boolean);
@@ -893,7 +992,7 @@ function valueIssue(f, v) {
 }
 
 // One column of a table, as form fields. prefix names its inputs; col fills them in.
-const KINDS = [['text', 'Text'], ['integer', 'Whole number'], ['number', 'Number'], ['boolean', 'Yes or no'], ['date', 'Date'], ['datetime', 'Date and time'], ['url', 'Web address'], ['enum', 'Picklist'], ['list', 'List of text'], ['link', 'Link to a row'], ['links', 'Links to rows']];
+const KINDS = [['text', 'Text'], ['integer', 'Whole number'], ['number', 'Number'], ['boolean', 'Yes or no'], ['date', 'Date'], ['datetime', 'Date and time'], ['url', 'Web address'], ['enum', 'Picklist'], ['list', 'List of text'], ['link', 'Link to a row'], ['links', 'Links to rows'], ['file', 'File'], ['files', 'Files']];
 function columnForm(prefix, tables, col = {}, all = []) {
   const to = col.to ? all.find((t) => t.id === col.to)?.name ?? col.to : '';
   return `<div class="colrow" data-prefix="${prefix}">
@@ -917,7 +1016,7 @@ function showColumnParts(root) {
     const range = row.querySelector('[data-for="range"]');
     range.hidden = !['integer', 'number', 'date', 'datetime'].includes(k);
     for (const i of range.querySelectorAll('input')) i.placeholder = k === 'date' || k === 'datetime' ? 'like 1900-01-01' : 'like 0';
-    row.querySelector('[data-for="len"]').hidden = !['text', 'list', 'links'].includes(k);
+    row.querySelector('[data-for="len"]').hidden = !['text', 'list', 'links', 'files'].includes(k);
   }
   for (const box of root.querySelectorAll('.cols')) [...box.querySelectorAll('.colhead b')].forEach((b, j) => { b.textContent = `Column ${j + 1}`; });
 }
@@ -950,7 +1049,7 @@ function readColumn(form, prefix, problems, newTable) {
     }
     if (col.min !== undefined && col.max !== undefined && col.min > col.max) problems.push({ el: part('cmax'), msg: 'The largest is smaller than the smallest.' });
   }
-  if (['text', 'list', 'links'].includes(kind) && el('cml').value.trim()) {
+  if (['text', 'list', 'links', 'files'].includes(kind) && el('cml').value.trim()) {
     const n = Number(el('cml').value);
     if (!Number.isSafeInteger(n) || n < 1) problems.push({ el: part('cml'), msg: 'Write a whole number, 1 or more.' }); else col.max_length = n;
   }
@@ -1143,6 +1242,7 @@ async function proposeForm({ heading, intro, ops, message, parent, revise, back,
   const all = await specs(true);
   const cards = await editorCards(all, ops);
   const showCount = parent || revise;
+  await loadFiles(cards.flatMap((c) => (c.spec ? fileRefs(c.spec, { ...c.base, ...Object.fromEntries(Object.entries(c.op.fields ?? {})) }) : [])));
   main.innerHTML = `<div class="crumbs">${back}</div><h1>${esc(heading)}</h1><p class="muted">${intro}</p>
     ${note ?? ''}
     <form class="stack" id="f" novalidate>
@@ -1155,6 +1255,7 @@ async function proposeForm({ heading, intro, ops, message, parent, revise, back,
     </form>`;
   const form = document.getElementById('f');
   wireColumns(form, all);
+  wireFiles(form);
   form.addEventListener('click', (e) => {
     const t = e.target.closest('[data-toggle-out]');
     if (t) { t.closest('[data-left-out]').classList.toggle('out'); form.dispatchEvent(new Event('change', { bubbles: true })); return; }
@@ -1166,6 +1267,7 @@ async function proposeForm({ heading, intro, ops, message, parent, revise, back,
   growForDraft(form, all);
   restoreDraft(form);
   showColumnParts(form);
+  await drawFileFields(form);
   mark();
   form.onsubmit = async (e) => {
     e.preventDefault();

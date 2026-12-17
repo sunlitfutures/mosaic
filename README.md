@@ -13,7 +13,7 @@ Mosaic is being built in stages. Each stage is one pull request, reviewed before
 | 4 | Stamps: every change signed by its author | |
 | 5 | Accounts and levels | |
 | 6 | Pages to browse and review | |
-| 7 | Files | |
+| 7 | Files: documents and sources attached to rows | Done |
 | 8 | Running it on its own server | |
 
 ## Edit proposals
@@ -141,17 +141,33 @@ Read
 Propose
   proposals             Proposals, newest first (--state open|merged|..., --mine)
   proposal <num>        One proposal whole: message, checks, changes, comments (--changes)
-  propose               Open a proposal from a changes file (--file, --message; --example)
+  propose               Open a proposal from a changes file (--file, --message, --attach; --example)
   edit <num>            Save a new revision of your own proposal
   suggest <num>         Suggest a revision of someone's proposal
   comment <num> <text>  Comment on a proposal, or on one column of one change (--change n --column c)
   withdraw <num>        Withdraw your own open proposal
+
+Files
+  upload <path>         Upload a file; prints its sha256, which a file column takes
+  download <sha256>     Download a file by its sha256 (-o path)
 
 Every command takes --json (machine output), --url (another Mosaic) and --help.
 Settings: /home/ada/.config/mosaic/config.json. MOSAIC_URL and MOSAIC_KEY override them.
 ```
 
 Read `mosaic table <name>` before proposing: every column says what it means. Changes are numbered from 1, as checks and `mosaic proposal` show them.
+
+To put a document in, `--attach column=path` uploads it and sets that file column in the same proposal (`n:column=path` names change n when the file has several). A `files` column keeps what the row already holds and adds the new file. `edit` and `suggest` take `--attach` too.
+
+```
+$ mosaic propose --file changes.json --message "Add the Colorado AI Act, with its text" --attach text=sb24-205.pdf
+Uploaded sb24-205.pdf: 3a7bd3e2360a3d29eea436fcfb7e44c735d117c42d1c1835420b6b9942dd4f1b
+Opened #13: https://mosaic.sunlitfutures.com/#/p/13
+checks pass
+
+$ mosaic download 3a7bd3e2360a3d29eea436fcfb7e44c735d117c42d1c1835420b6b9942dd4f1b
+Saved sb24-205.pdf (PDF, 413 KB)
+```
 
 ### How the sign-in works
 
@@ -162,6 +178,17 @@ Read `mosaic table <name>` before proposing: every column says what it means. Ch
 - The event log keeps each start, approval, denial, collected key and logout, never a poll still waiting and never a key.
 
 `GET /api/search?q=words` finds live rows in every table with those words in any value; the command line's `search` uses it.
+
+## Files
+
+A row can carry the documents it comes from: a law's official text, a court's ruling, a dataset as published. A file is bytes that never change, named by their sha256, so the same bytes uploaded twice are the same file and anyone can check a download against its name.
+
+- **Uploading** is `POST /api/files?name=report.pdf` with the file itself as the body (`content-type: application/octet-stream`). It needs a vouched account, signed in or with a key, and answers `{sha256, name, type, size, by, at, existed}`. A file is at most 25 MB, and one account may upload 100 files or 500 MB an hour. The first upload's name stands; `existed` says the bytes were there already.
+- **Only a few kinds are taken**, told by the bytes, never by the name or type sent: PDF, PNG, JPEG, GIF, WebP, plain text (`.txt`, `.md`), CSV, JSON, and Word, Excel and PowerPoint files (docx, xlsx, pptx; not ones with macros). HTML, SVG, scripts and other zips are refused.
+- **Uploading changes no row.** A table gets a `file` column (one file) or a `files` column (several), and a proposal sets it to the sha256. Its checks refuse a sha256 nobody uploaded. Diffs, history and proposals show each file by its name, kind and size.
+- **Reading needs no account.** `GET /api/files/<sha256>` sends the bytes with the type Mosaic found, `X-Content-Type-Options: nosniff`, and a cache that never expires. Images and PDFs open in the browser; anything else downloads. Nothing a file holds can run on Mosaic's own pages. `GET /api/files?ids=<sha256>,...` says what each file is.
+- **What is known about each file** is in `ds.files` (sql/11-files.sql), append-only like the canon, and every upload goes in the event log.
+- **Where the bytes go** is a setting (src/store.ts). With `MOSAIC_S3_BUCKET` they go in that S3 bucket under `files/<sha256>`, signed with the instance's role or `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, in `AWS_REGION`; the app needs `s3:PutObject` and `s3:GetObject` on `files/*`. Without it they go in the folder `MOSAIC_FILES_DIR` (by default `data/files`), as `<sha256>`. Moving them is a copy and a change of setting, since the database only holds sha256s.
 
 ## Preview or real
 
@@ -238,7 +265,7 @@ await change(db, { person: 'u_ada', name: 'Ada' }, 'Start with places and laws',
 ]);
 ```
 
-The changes are `type_add`, `type_edit`, `field_add`, `field_edit`, `put` (a new row, or a new version of one with `base`), `delete` and `restore`. Column types are `text`, `number`, `integer`, `boolean`, `date`, `datetime`, `url`, `enum` (a picklist), `list`, `link` and `links`. `src/record.ts` has the details; `src/read.ts` reads tables, rows, history, differences, what links here, and the log.
+The changes are `type_add`, `type_edit`, `field_add`, `field_edit`, `put` (a new row, or a new version of one with `base`), `delete` and `restore`. Column types are `text`, `number`, `integer`, `boolean`, `date`, `datetime`, `url`, `enum` (a picklist), `list`, `link`, `links`, `file` and `files` (a sha256 from an upload, or several). `src/record.ts` has the details; `src/read.ts` reads tables, rows, history, differences, what links here, and the log.
 
 ## Running the tests
 
