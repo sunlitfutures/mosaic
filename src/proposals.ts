@@ -447,21 +447,44 @@ export async function comment(p: pg.Pool, a: Actor, num: unknown, input: { body?
 
 const title = (m: string) => (m.split('\n').find((l) => l.trim()) ?? '').trim().slice(0, 140);
 
-/** Proposals, newest first, with their state and whether their checks pass. */
-export async function list(q: Q, opts: { state?: string; person?: string; touches?: string; limit?: number } = {}) {
-  const r = await q.query<{ num: number; person: string; name: string; at: Date; parent: number | null; state: State; message: string; revs: number; ok: boolean | null; problems: string | null; kids: number; changes: string }>(
+/**
+ * Proposals, newest first, with their state, whether their checks pass and how many comments they have. Filters:
+ * state, person (an account id) or by (a username), touches (a row id), and table (a table's id, name or old name:
+ * proposals whose newest revision adds to it, edits it, or edits, deletes or restores one of its rows).
+ */
+export async function list(q: Q, opts: { state?: string; person?: string; by?: string; touches?: string; table?: string; limit?: number } = {}) {
+  let person = opts.person || null;
+  if (opts.by) {
+    const u = (await q.query<{ id: string }>('SELECT id FROM acct.accounts WHERE lower(username) = lower($1)', [opts.by.replace(/^@/, '')])).rows[0];
+    if (!u) throw new MosaicError(404, `no account @${opts.by.replace(/^@/, '')}`);
+    if (person && person !== u.id) return [];
+    person = u.id;
+  }
+  let names: string[] | null = null, type: string | null = null;
+  if (opts.table) {
+    const specs = (await q.query<{ type: string; spec: string }>('SELECT DISTINCT ON (type) type, spec FROM ds.type_versions ORDER BY type, version DESC')).rows;
+    const t = specs.map((x) => ({ id: x.type, spec: JSON.parse(x.spec) as TypeSpec })).find((x) => x.id === opts.table || x.spec.name === opts.table || x.spec.aliases.includes(opts.table!));
+    if (!t) throw bad(`no table "${opts.table}"`);
+    type = t.id;
+    names = [t.id, t.spec.name, ...t.spec.aliases];
+  }
+  const r = await q.query<{ num: number; person: string; name: string; at: Date; parent: number | null; state: State; message: string; revs: number; ok: boolean | null; problems: string | null; kids: number; comments: number; changes: string }>(
     `SELECT p.num::int AS num, p.person, p.name, p.at, p.parent::int AS parent, COALESCE(o.kind, 'open') AS state, r.message, r.rev AS revs, r.changes,
-            cr.ok, cr.problems, (SELECT count(*)::int FROM ds.proposals k WHERE k.parent = p.num) AS kids
+            cr.ok, cr.problems, (SELECT count(*)::int FROM ds.proposals k WHERE k.parent = p.num) AS kids,
+            (SELECT count(*)::int FROM ds.comments m WHERE m.proposal = p.num) AS comments
        FROM ds.proposals p
        LEFT JOIN ds.outcomes o ON o.proposal = p.num
        JOIN LATERAL (SELECT rev, message, changes FROM ds.revisions WHERE proposal = p.num ORDER BY rev DESC LIMIT 1) r ON true
        LEFT JOIN LATERAL (SELECT ok, problems FROM ds.check_runs WHERE proposal = p.num ORDER BY id DESC LIMIT 1) cr ON true
       WHERE ($1::text IS NULL OR COALESCE(o.kind, 'open') = $1) AND ($2::text IS NULL OR p.person = $2)
         AND ($4::text IS NULL OR strpos(r.changes, '"record":"' || $4 || '"') > 0)
-      ORDER BY p.num DESC LIMIT $3`, [opts.state || null, opts.person || null, Math.min(Math.max(opts.limit ?? 200, 1), 500), opts.touches && /^[0-9a-hjkmnp-tv-z]{10}$/.test(opts.touches) ? opts.touches : null]);
+        AND ($5::text[] IS NULL OR EXISTS (SELECT 1 FROM jsonb_array_elements(r.changes::jsonb) e
+              WHERE e->>'type' = ANY($5) OR (e->>'op' = 'type_add' AND e->>'name' = ANY($5))
+                 OR EXISTS (SELECT 1 FROM ds.versions v WHERE v.record = e->>'record' AND v.type = $6)))
+      ORDER BY p.num DESC LIMIT $3`, [opts.state || null, person, Math.min(Math.max(Number.isSafeInteger(opts.limit) ? opts.limit! : 200, 1), 500), opts.touches && /^[0-9a-hjkmnp-tv-z]{10}$/.test(opts.touches) ? opts.touches : null, names, type]);
   return r.rows.map((x) => ({
     num: x.num, title: title(x.message), by: { person: x.person, name: x.name }, at: x.at.toISOString(), parent: x.parent, state: x.state,
-    revisions: x.revs, changes: (JSON.parse(x.changes) as unknown[]).length, suggestions: x.kids,
+    revisions: x.revs, changes: (JSON.parse(x.changes) as unknown[]).length, suggestions: x.kids, comments: x.comments,
     checks: x.ok === null ? null : { ok: x.ok, problems: (JSON.parse(x.problems!) as Problem[]).length },
   }));
 }

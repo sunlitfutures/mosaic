@@ -3,15 +3,17 @@
 // beside it, so any person or agent can run it. `mosaic login` signs in through the site, like `gh auth login`, and
 // keeps a key for this computer in config.json in $XDG_CONFIG_HOME/mosaic (by default .config/mosaic in the home folder).
 // It uses the same web API the page uses.
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
-const VERSION = '0.1.0';
+const VERSION = '0.2.0';
 const DEFAULT_URL = 'https://mosaic.sunlitfutures.com';
 const STATES = ['open', 'merged', 'accepted', 'rejected', 'withdrawn', 'declined', 'closed'];
 
@@ -103,6 +105,7 @@ function value(v, files = {}) {
 }
 const SHA = /^[0-9a-f]{64}$/;
 const MAX_FILE = 25 * 1024 * 1024;
+const ALLOWED_WORDS = 'PDF, PNG, JPEG, GIF, WebP, plain text (.txt, .md), CSV, JSON, docx, xlsx or pptx';
 const FILE_WORDS = { 'application/pdf': 'PDF', 'image/png': 'PNG image', 'image/jpeg': 'JPEG image', 'image/gif': 'GIF image', 'image/webp': 'WebP image', 'text/plain': 'text', 'text/csv': 'CSV', 'application/json': 'JSON',
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'Word', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'Excel', 'application/vnd.openxmlformats-officedocument.presentationml.presentation': 'PowerPoint' };
 const ATTACH = 'Upload a file and set a file column to it: column=path, or n:column=path for change n. Repeat for more';
@@ -304,15 +307,57 @@ The key shows on the site under Keys for agents, where you can revoke it.`,
     },
   },
   rows: {
-    args: '<table>', group: 'Read', summary: 'Rows of a table, newest change first',
-    options: { q: 'Only rows with these words in any value', limit: 'How many (default 100, at most 1000)' },
+    args: '<table>', group: 'Read', summary: 'Rows of a table, filtered and sorted (--where, --sort, --fields, --all)',
+    help: `--where takes a column, an operator and a value, and may be given several times; a row must match all:
+  =  !=  <  <=  >  >=  ~ (contains, any case)  :empty  :not-empty
+like --where year>=2020 --where kind=statute --where name~privacy --where summary:empty. Values are read as the
+column's kind: numbers, dates like 2026-12-07, true or false, row ids for links. On a list, links or files
+column, = means it holds that item. "field=" alone means empty, and "field!=" not empty.
+--sort year sorts by a column, smallest first; --sort -year largest first. The default is newest change first.
+--format: table (the default on a terminal), csv, jsonl (the default when piped: one row per line) or json.`,
+    options: {
+      where: 'Only rows where a column matches, like year>=2020 (repeat for more)', sort: 'Sort by a column; -column for largest first',
+      fields: 'Only these columns, like name,year', q: 'Only rows with these words in any value', limit: 'How many (default 100)',
+      all: 'Every row that matches, page after page', format: 'table, csv, jsonl or json',
+    },
     run: async (ctx, [table], f) => {
       if (!table) throw usage('name the table, like: mosaic rows laws');
-      const r = await get(ctx, `rows${q({ table, q: f.q, limit: count(f.limit, 'limit') })}`);
-      if (ctx.json) return printJson(r);
-      if (!r.rows.length) return out(f.q ? `No rows in ${r.table} with "${f.q}".` : `${r.table} has no rows yet.`);
-      const spec = (await get(ctx, 'tables')).find((x) => x.name === r.table)?.spec;
-      for (const x of r.rows) out(`${x.id}  ${cut(inOrder(x.fields, spec).map(([k, v]) => `${k}: ${value(v)}`).join('; ').replace(/\s+/g, ' '), 150)}`);
+      const format = f.format ?? (process.stdout.isTTY ? 'table' : 'jsonl');
+      if (!['table', 'csv', 'jsonl', 'json'].includes(format)) throw usage('--format is table, csv, jsonl or json');
+      const t = findTable(await get(ctx, 'tables'), table);
+      if (!t) throw new Fail(`no table "${table}"; mosaic tables lists them`);
+      let cols = t.spec.fields.map((x) => x.name);
+      if (f.fields) {
+        const want = f.fields.split(',').map((x) => x.trim()).filter(Boolean);
+        const bad = want.filter((x) => !findColumn(t, x));
+        if (bad.length) throw usage(`${t.name} has no column ${bad.map((x) => `"${x}"`).join(', ')}; its columns are ${cols.join(', ')}`);
+        cols = want.map((x) => findColumn(t, x).name);
+      }
+      const wanted = count(f.limit, 'limit') ?? (f.all ? Infinity : 100);
+      const got = [];
+      let page, offset = 0;
+      do {
+        page = await get(ctx, `rows${q({ table: t.name, q: f.q, sort: f.sort, limit: Math.min(1000, wanted - got.length), offset })}${(f.where ?? []).map((w) => `&where=${encodeURIComponent(w)}`).join('')}`);
+        got.push(...page.rows);
+        offset = page.next;
+      } while (offset !== null && offset !== undefined && got.length < wanted);
+      if (ctx.json) return printJson({ ...page, offset: 0, rows: got, next: got.length < page.total ? got.length : null });
+      const pick = (r) => Object.fromEntries(cols.filter((c) => c in r.fields).map((c) => [c, r.fields[c]]));
+      if (format === 'jsonl') { for (const r of got) out(JSON.stringify({ id: r.id, version: r.version, changed_at: r.changed_at, fields: pick(r) })); return; }
+      if (format === 'json') return printJson(got.map((r) => ({ id: r.id, version: r.version, changed_at: r.changed_at, fields: pick(r) })));
+      if (format === 'csv') {
+        const cell = (v) => {
+          const s = v === null || v === undefined ? '' : Array.isArray(v) ? v.join('; ') : typeof v === 'object' ? JSON.stringify(v) : String(v);
+          return /[",\r\n]|^\s|\s$/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+        };
+        out(['id', ...cols].map(cell).join(','));
+        for (const r of got) out([r.id, ...cols.map((c) => r.fields[c])].map(cell).join(','));
+        return;
+      }
+      if (!got.length) return out(f.where?.length || f.q ? `No rows in ${t.name} match.` : `${t.name} has no rows yet.`);
+      const lines = pad([['id', ...cols], ...got.map((r) => [r.id, ...cols.map((c) => (c in r.fields ? cut(value(r.fields[c]).replace(/\s+/g, ' '), 40) : ''))])]);
+      for (const l of lines) out(l);
+      if (got.length < page.total) process.stderr.write(`${got.length} of ${page.total} rows; --all shows every one\n`);
     },
   },
   show: {
@@ -364,10 +409,10 @@ The key shows on the site under Keys for agents, where you can revoke it.`,
   },
   search: {
     args: '<words>', group: 'Read', summary: 'Rows in any table with these words in any value',
-    options: { limit: 'How many (default 50, at most 200)' },
+    options: { table: 'Only rows of this table', limit: 'How many (default 50, at most 200)' },
     run: async (ctx, words, f) => {
       if (!words.length) throw usage('say what to look for, like: mosaic search indonesia');
-      const r = await get(ctx, `search${q({ q: words.join(' '), limit: count(f.limit, 'limit') })}`);
+      const r = await get(ctx, `search${q({ q: words.join(' '), table: f.table, limit: count(f.limit, 'limit') })}`);
       if (ctx.json) return printJson(r);
       if (!r.rows.length) return out(`No rows with "${r.q}".`);
       for (const l of pad(r.rows.map((x) => [x.table, x.id, cut(x.title.replace(/\s+/g, ' '), 100)]))) out(l);
@@ -384,20 +429,23 @@ The key shows on the site under Keys for agents, where you can revoke it.`,
     },
   },
   proposals: {
-    args: '', group: 'Propose', summary: 'Proposals, newest first',
-    options: { state: `Only these: ${STATES.join(', ')}`, mine: 'Only your own' },
+    args: '', group: 'Propose', summary: 'Proposals, newest first (--state, --by, --table, --mine)',
+    options: { state: `Only these: ${STATES.join(', ')}`, mine: 'Only your own', by: 'Only those by this username', table: 'Only those that change this table or its rows', limit: 'How many (default 200, at most 500)' },
     run: async (ctx, a, f) => {
       if (f.state && !STATES.includes(f.state)) throw usage(`--state is one of ${STATES.join(', ')}`);
       let person;
       if (f.mine) { needKey(ctx); person = (await get(ctx, 'me')).current.id; }
-      const l = await get(ctx, `proposals${q({ state: f.state, person })}`);
+      const l = await get(ctx, `proposals${q({ state: f.state, person, by: f.by, table: f.table, limit: count(f.limit, 'limit') })}`);
       if (ctx.json) return printJson(l);
       if (!l.length) return out('No proposals.');
-      for (const l2 of pad(l.map((p) => [`#${p.num}`, p.state, checksLine(p.checks), p.by.name, `${p.parent ? `(suggests changes to #${p.parent}) ` : ''}${p.title}`]))) out(l2);
+      const rows = l.map((p) => [`#${p.num}`, p.state, checksLine(p.checks), cut(`${p.parent ? `(suggests changes to #${p.parent}) ` : ''}${p.title}`, 70), p.by.name, ago(p.at), plural(p.comments ?? 0, 'comment')]);
+      for (const l2 of pad(rows)) out(l2);
     },
   },
   proposal: {
-    args: '<num>', group: 'Propose', summary: 'One proposal whole: message, checks, changes, comments',
+    args: '<num>', group: 'Propose', summary: 'One proposal whole: message, checks, changes, comments, revisions',
+    help: `Each change shows what it does to each column: on a terminal removed words are red and added ones
+green; piped, they are marked [-removed-] and {+added+}. Comments show under the change and column they are on.`,
     options: { rev: 'An older revision', changes: 'Print its changes file, to edit and pass to mosaic edit or mosaic suggest' },
     run: async (ctx, [n], f) => {
       const p = await get(ctx, `proposal/${num(n)}${q({ rev: count(f.rev, 'rev') })}`);
@@ -411,26 +459,106 @@ The key shows on the site under Keys for agents, where you can revoke it.`,
         out(`${o.kind[0].toUpperCase()}${o.kind.slice(1)} by ${o.by.name}, ${when(o.at)}${o.commit ? `, commit ${o.commit}` : ''}${o.into_rev ? `, as revision ${o.into_rev}` : ''}${o.reason ? `: ${o.reason}` : ''}`);
       }
       out();
+      if (p.rev !== p.latest_rev) out(`checks are for revision ${p.checks?.rev ?? p.latest_rev}, the newest`);
       printChecks(p.checks);
       out();
       out('Message:');
       for (const l of p.message.split('\n')) out(`  ${l}`);
       out();
       out('Changes:');
-      const all = await get(ctx, 'tables');
-      const files = await fileNames(ctx, p.changes.map((c) => c.fields ?? []));
-      p.changes.forEach((c, i) => out(`  ${i + 1}. ${describe(c, all, files)}`));
-      if (p.comments.length) {
+      // Comments go under the change and column they are on; ones made on another revision say which.
+      const notes = p.comments.map((c) => ({ ...c, note: c.rev !== p.rev ? ` (on revision ${c.rev})` : '' }));
+      const placed = notes.filter((c) => c.change !== null && c.change < p.changes.length);
+      for (const l of await changesText(ctx, p, placed)) out(`  ${l}`);
+      const rest = notes.filter((c) => !placed.includes(c));
+      if (rest.length) {
         out();
         out('Comments:');
-        for (const c of p.comments) out(`  ${c.by.name}, ${when(c.at)}${c.change !== null ? ` (on change ${c.change + 1}${c.column ? `, ${c.column}` : ''})` : ''}: ${c.body.replace(/\n/g, '\n    ')}`);
+        for (const c of rest) out(`  ${c.by.name}, ${when(c.at)}${c.change !== null ? ` (on change ${c.change + 1}${c.column ? `, ${c.column}` : ''})` : ''}${c.note}: ${c.body.replace(/\n/g, '\n    ')}`);
       }
-      const kids = p.family.filter((x) => x.parent === p.num);
+      if (p.revisions.length > 1) {
+        out();
+        out('Revisions:');
+        for (const r of [...p.revisions].reverse()) {
+          out(`  ${r.rev === p.rev ? '*' : ' '} ${r.rev}  ${when(r.at)}  ${r.by.name}  ${plural(r.changes, 'change')}${r.from ? `, from suggestion #${r.from}` : ''}: ${firstLine(r.message)}`);
+        }
+        out(`  mosaic proposal ${p.num} --rev <n> shows one`);
+      }
+      // Suggestions stacked on it, and on them.
+      const depth = new Map([[p.num, 0]]);
+      const kids = [];
+      for (const x of p.family) if (depth.has(x.parent)) { depth.set(x.num, depth.get(x.parent) + 1); kids.push(x); }
       if (kids.length) {
         out();
         out('Suggestions:');
-        for (const k of kids) out(`  #${k.num} ${k.state}, ${k.by.name}: ${k.title}`);
+        for (const k of kids) out(`  ${'  '.repeat(depth.get(k.num) - 1)}#${k.num} ${k.state}, ${k.ok === null ? 'checks not run yet' : k.ok ? 'checks pass' : 'checks fail'}, ${k.by.name}: ${k.title}`);
       }
+    },
+  },
+  diff: {
+    args: '<num>', group: 'Propose', summary: "Only a proposal's changes, column by column, for reading or piping",
+    help: 'Removed words are red and added ones green on a terminal; piped, they are marked [-removed-] and {+added+}.',
+    options: { rev: 'An older revision' },
+    run: async (ctx, [n], f) => {
+      const p = await get(ctx, `proposal/${num(n)}${q({ rev: count(f.rev, 'rev') })}`);
+      if (ctx.json) return printJson(p.changes);
+      for (const l of await changesText(ctx, p)) out(l);
+    },
+  },
+  set: {
+    args: '<row id> <field=value>...', group: 'Propose', summary: 'Propose an edit of one row, field=value for each column',
+    help: `Opens a proposal that edits the row as it is now. Each value is read as its column's kind: numbers,
+true or false, dates like 2026-12-07, row ids for links. A list, links or files column takes several
+(sources=@a.pdf sources=@b.pdf, or tags='["a","b"]'). @path uploads a file for a file or files column; a files
+column keeps the files it has and adds these, unless --replace. field= with nothing after clears a column.
+  mosaic set k3j9p2m7qx year=2024 summary="What it does" -m "Fix the year
+
+Source: https://example.com/law"`,
+    options: { message: 'What it changes and why, and where it comes from (required)', replace: 'A files column holds only the files given, instead of adding them' },
+    run: async (ctx, [id, ...args], f) => {
+      rowArg(id);
+      const message = needMessage(f, 'changes');
+      needKey(ctx);
+      const { row, t } = await liveRow(ctx, id);
+      if (row.deleted) throw new Fail(`${id} is deleted; there is nothing to edit`);
+      const a = assignments(t, args, { row, replace: f.replace });
+      const uploads = await uploadInto(ctx, a.fields, a.uploads);
+      await openOne(ctx, message, [{ op: 'put', record: id, base: row.version, fields: a.fields }], uploads);
+    },
+  },
+  add: {
+    args: '<table> <field=value>...', group: 'Propose', summary: 'Propose a new row, field=value for each column',
+    help: `Opens a proposal that adds one row. Values are read as in mosaic set; @path uploads a file for a file or
+files column. Required columns must be given. mosaic table <name> lists the columns.
+  mosaic add laws name="Colorado AI Act" where=k3j9p2m7qx kind=statute text=@sb24-205.pdf -m "Add it
+
+Source: https://leg.colorado.gov/bills/sb24-205"`,
+    options: { message: 'What it adds and why, and where it comes from (required)' },
+    run: async (ctx, [table, ...args], f) => {
+      if (!table) throw usage('name the table, like: mosaic add laws name="AI Act" -m "why"');
+      const message = needMessage(f, 'adds');
+      needKey(ctx);
+      const t = findTable(await get(ctx, 'tables'), table);
+      if (!t) throw new Fail(`no table "${table}"; mosaic tables lists them`);
+      const a = assignments(t, args, { adding: true });
+      const missing = t.spec.fields.filter((x) => x.required && !(x.name in a.fields) && !a.uploads.some((u) => u.field === x.name)).map((x) => x.name);
+      if (missing.length) throw usage(`${t.name} needs ${missing.join(', ')} too`);
+      const uploads = await uploadInto(ctx, a.fields, a.uploads);
+      await openOne(ctx, message, [{ op: 'put', type: t.name, fields: a.fields }], uploads);
+    },
+  },
+  delete: {
+    args: '<row id>', group: 'Propose', summary: 'Propose deleting one row',
+    help: 'A deleted row keeps every version and can be restored. A row that others link to or mention can\'t be deleted until they change.',
+    options: { message: 'Why it should go (required)' },
+    run: async (ctx, [id, ...rest], f) => {
+      rowArg(id);
+      if (rest.length) throw usage('mosaic delete takes one row id');
+      const message = needMessage(f, 'deletes');
+      needKey(ctx);
+      const { row } = await liveRow(ctx, id);
+      if (row.deleted) throw new Fail(`${id} is already deleted`);
+      await openOne(ctx, message, [{ op: 'delete', record: id, base: row.version }], []);
     },
   },
   propose: {
@@ -511,19 +639,24 @@ Its author or an admin can accept it, and it becomes the proposal's next revisio
     },
   },
   upload: {
-    args: '<path>', group: 'Files', summary: 'Upload a file; prints its sha256, which a file column takes',
-    help: `A file is named by the sha256 of its bytes, so the same bytes uploaded again are the same file. Uploading
-changes no row: a proposal sets a file column to the sha256 (or mosaic propose --attach does both at once).
-Files can be PDF, PNG, JPEG, GIF, WebP, plain text, CSV, JSON, docx, xlsx or pptx, up to 25 MB.`,
-    options: { name: 'The name to keep it under (default: the file\'s own name)' },
-    run: async (ctx, [path], f) => {
-      if (!path) throw usage('name the file to upload, like: mosaic upload report.pdf');
+    args: '<path>...', group: 'Files', summary: 'Upload files; prints the name, size and sha256 of each',
+    help: `A file is named by the sha256 of its bytes, so the same bytes uploaded again are the same file ("already there").
+Uploading changes no row: a proposal sets a file column to the sha256 (mosaic set id text=@law.pdf does both).
+Files can be ${ALLOWED_WORDS}, up to 25 MB. Each file is checked here first, and if
+any would be refused, nothing is uploaded.`,
+    options: { name: 'The name to keep it under (default: the file\'s own name); one file only' },
+    run: async (ctx, paths, f) => {
+      if (!paths.length) throw usage('name the files to upload, like: mosaic upload report.pdf scan.png');
+      if (f.name && paths.length > 1) throw usage('--name goes with one file');
+      const files = paths.map(checkFile);
       needKey(ctx);
-      const r = await uploadPath(ctx, path, f.name);
-      if (ctx.json) return printJson(r);
-      out(`${r.sha256}  ${r.name}`);
-      if (!process.stdout.isTTY) return;
-      out(`${FILE_WORDS[r.type] ?? r.type}, ${bytesWords(r.size)}${r.existed ? `; Mosaic had these bytes already, uploaded by ${r.by.name}` : ''}`);
+      const done = [];
+      for (const file of files) {
+        const r = await uploadChecked(ctx, file, f.name);
+        done.push(r);
+        if (!ctx.json) out(`${r.name}  ${bytesWords(r.size)}  ${r.sha256}${r.existed ? '  already there' : ''}`);
+      }
+      if (ctx.json) printJson(done.length === 1 ? done[0] : done);
     },
   },
   download: {
@@ -553,17 +686,216 @@ Files can be PDF, PNG, JPEG, GIF, WebP, plain text, CSV, JSON, docx, xlsx or ppt
       out(`Saved ${to} (${FILE_WORDS[meta.type] ?? meta.type}, ${bytesWords(meta.size)})`);
     },
   },
+  update: {
+    args: '', group: 'Update', summary: 'Replace this program with the newest version from Mosaic',
+    help: `Downloads <Mosaic's address>/cli/mosaic.mjs, checks that it runs, and puts it in place of this file in one step.
+Once a day at most, other commands ask Mosaic whether a newer version is out and say so on stderr (never with
+--json). MOSAIC_NO_UPDATE_CHECK=1 turns that off.`,
+    run: (ctx) => update(ctx),
+  },
 };
 
 
-/** Upload the file at path; Mosaic answers with its sha256, name, type and size. */
-async function uploadPath(ctx, path, name) {
-  let st;
-  try { st = statSync(path); } catch (e) { throw new Fail(`can't read ${path}: ${e.code === 'ENOENT' ? 'no such file' : e.message}`); }
-  if (!st.isFile()) throw new Fail(`${path} is not a file`);
-  if (st.size > MAX_FILE) throw new Fail(`${path} is ${bytesWords(st.size)}; a file can be at most 25 MB`);
-  return api(ctx, `files${q({ name: name || basename(path) })}`, undefined, { raw: readFileSync(path) });
+// ---- one-line edits: set, add, delete --------------------------------------------------------------------------
+
+const ROW_ID = /^[0-9a-hjkmnp-tv-z]{10}$/;
+const ARRAY_KINDS = new Set(['list', 'links', 'files']);
+const KIND_WORDS = {
+  number: 'a number', integer: 'a whole number', boolean: 'true or false', date: 'a date like 2026-12-07',
+  datetime: 'a time like 2026-12-07T09:30:00Z', url: 'an http or https address', link: 'a row id, ten characters like k3j9p2m7qx',
+  file: 'a file: @path to upload one, or the sha256 an upload gave',
+};
+const findTable = (all, name) => all.find((x) => x.name === name || x.id === name || x.spec.aliases.includes(name));
+const findColumn = (t, name) => t.spec.fields.find((x) => x.name === name || x.aliases.includes(name));
+const columnList = (t) => t.spec.fields.map((x) => `${x.name} (${x.datatype}${x.required ? ', required' : ''})`).join(', ');
+
+/** One value as its column's kind reads it; a file to upload comes back as {upload: path}. */
+function readValue(t, fl, raw, arg) {
+  const no = (what = KIND_WORDS[fl.datatype]) => usage(`${arg}: ${fl.name} takes ${what}${raw ? `, not "${raw}"` : ''}`);
+  switch (fl.datatype) {
+    case 'number': { if (!/^[-+]?(\d+\.?\d*|\.\d+)(e[-+]?\d+)?$/i.test(raw) || !Number.isFinite(Number(raw))) throw no(); return Number(raw); }
+    case 'integer': { if (!/^[-+]?\d+$/.test(raw) || !Number.isSafeInteger(Number(raw))) throw no(); return Number(raw); }
+    case 'boolean': {
+      const v = raw.toLowerCase();
+      if (['true', 'yes', '1'].includes(v)) return true;
+      if (['false', 'no', '0'].includes(v)) return false;
+      throw no();
+    }
+    case 'date': { const d = new Date(`${raw}T00:00:00Z`); if (!/^\d{4}-\d{2}-\d{2}$/.test(raw) || Number.isNaN(d.getTime()) || d.toISOString().slice(0, 10) !== raw) throw no(); return raw; }
+    case 'datetime': { if (!/^\d{4}-\d{2}-\d{2}T/.test(raw) || Number.isNaN(Date.parse(raw))) throw no(); return raw; }
+    case 'url': { try { const u = new URL(raw); if (u.protocol !== 'http:' && u.protocol !== 'https:') throw 0; } catch { throw no(); } return raw; }
+    case 'enum': { if (!(fl.options ?? []).includes(raw)) throw no(`one of: ${(fl.options ?? []).join(', ')}`); return raw; }
+    case 'link': case 'links': { if (!ROW_ID.test(raw)) throw no(KIND_WORDS.link); return raw; }
+    case 'file': case 'files': {
+      if (raw.startsWith('@') && raw.length > 1) return { upload: raw.slice(1) };
+      if (!SHA.test(raw)) throw no(KIND_WORDS.file);
+      return raw;
+    }
+    default: return raw; // text and list items are taken as written
+  }
 }
+
+/**
+ * field=value arguments to the fields of one change. A list, links or files column takes several (field=a
+ * field=b, or field='["a","b"]'); field= (nothing after) clears a column. A files column keeps what the row holds
+ * and adds to it, unless replace. Answers the fields and the files to upload into them.
+ */
+function assignments(t, args, { row = null, replace = false, adding = false } = {}) {
+  if (!args.length) throw usage(`say what to set, like name="New name"; ${t.name}'s columns are ${columnList(t)}`);
+  const by = new Map();
+  for (const arg of args) {
+    const m = /^([^=]+)=([\s\S]*)$/.exec(arg);
+    if (!m) throw usage(`"${arg}" is not field=value; ${t.name}'s columns are ${columnList(t)}`);
+    const fl = findColumn(t, m[1].trim());
+    if (!fl) throw usage(`${t.name} has no column "${m[1].trim()}"; its columns are ${columnList(t)}`);
+    if (!by.has(fl)) by.set(fl, []);
+    by.get(fl).push({ raw: m[2], arg });
+  }
+  const fields = {}, uploads = [];
+  for (const [fl, given] of by) {
+    if (given.length === 1 && given[0].raw === '') {
+      if (adding) throw usage(`${given[0].arg}: say a value for ${fl.name}, or leave it out`);
+      if (fl.required) throw usage(`${fl.name} is required, so it can't be cleared`);
+      fields[fl.name] = null;
+      continue;
+    }
+    if (!ARRAY_KINDS.has(fl.datatype)) {
+      if (given.length > 1) throw usage(`${fl.name} holds one value, and it was given ${given.length} times`);
+      const v = readValue(t, fl, given[0].raw, given[0].arg);
+      if (v && typeof v === 'object') uploads.push({ field: fl.name, path: v.upload, many: false });
+      fields[fl.name] = v && typeof v === 'object' ? null : v;
+      continue;
+    }
+    const items = [];
+    for (const { raw, arg } of given) {
+      if (raw === '') throw usage(`${arg}: an empty item; to clear ${fl.name}, give ${fl.name}= alone`);
+      let list = [raw];
+      if (raw.trimStart().startsWith('[')) {
+        try { list = JSON.parse(raw); } catch (e) { throw usage(`${arg}: not a JSON list (${e.message})`); }
+        if (!Array.isArray(list) || !list.every((x) => typeof x === 'string')) throw usage(`${arg}: a JSON list of texts, like ["a","b"]`);
+      }
+      for (const x of list) items.push(readValue(t, fl, x, arg));
+    }
+    const keep = fl.datatype === 'files' && !replace && Array.isArray(row?.fields[fl.name]) ? row.fields[fl.name] : [];
+    fields[fl.name] = [...new Set([...keep, ...items.filter((x) => typeof x === 'string')])];
+    for (const x of items) if (typeof x === 'object') uploads.push({ field: fl.name, path: x.upload, many: true });
+  }
+  return { fields, uploads };
+}
+
+/** Check, then upload, the files set or add named with @path, and put their sha256s in place. */
+async function uploadInto(ctx, fields, wanted) {
+  const checked = new Map();
+  for (const u of wanted) if (!checked.has(u.path)) checked.set(u.path, checkFile(u.path));
+  const done = new Map(), uploads = [];
+  for (const [path, file] of checked) {
+    const r = await uploadChecked(ctx, file);
+    done.set(path, r);
+    uploads.push({ path, sha256: r.sha256, name: r.name, type: r.type, size: r.size, existed: r.existed });
+    if (!ctx.json) out(`Uploaded ${path}: ${r.sha256}${r.existed ? ' (already there)' : ''}`);
+  }
+  for (const u of wanted) {
+    const sha = done.get(u.path).sha256;
+    if (u.many) fields[u.field] = [...new Set([...(fields[u.field] ?? []), sha])];
+    else fields[u.field] = sha;
+  }
+  return uploads;
+}
+
+const needMessage = (f, what) => {
+  if (typeof f.message !== 'string' || !f.message.trim()) throw usage(`say why with -m "...": what this ${what}, and where it comes from`);
+  return f.message;
+};
+
+/** Open a proposal of these changes and say what happened, like propose does. */
+async function openOne(ctx, message, changes, uploads) {
+  const r = await api(ctx, 'proposals', { message, changes });
+  if (ctx.json) return printJson(uploads.length ? { ...r, uploads } : r);
+  out(`Opened #${r.num}: ${ctx.url}/#/p/${r.num}`);
+  printChecks(r.checks);
+}
+
+/** A row as it stands now, and its table; refused when the row is deleted. */
+async function liveRow(ctx, id) {
+  const row = await get(ctx, `row/${rowArg(id)}`);
+  const all = await get(ctx, 'tables');
+  return { row, t: findTable(all, row.table) };
+}
+
+// ---- files: what Mosaic takes, checked here before anything is sent (src/files.ts, sniff) ----------------------
+
+const TEXT_EXT = new Set(['', 'txt', 'text', 'md', 'markdown', 'log', 'tsv']);
+const starts = (b, sig, at = 0) => { const s = typeof sig === 'string' ? Buffer.from(sig, 'latin1') : Buffer.from(sig); return b.length >= at + s.length && b.subarray(at, at + s.length).equals(s); };
+
+/** The names inside a zip, from its central directory, or null when it is not a zip that reads cleanly. */
+function zipNames(b) {
+  const from = Math.max(0, b.length - 22 - 65_535);
+  let end = -1;
+  for (let i = b.length - 22; i >= from; i--) if (b.readUInt32LE(i) === 0x06054b50) { end = i; break; }
+  if (end < 0) return null;
+  const n = b.readUInt16LE(end + 10);
+  let at = b.readUInt32LE(end + 16);
+  const names = [];
+  for (let k = 0; k < n; k++) {
+    if (at + 46 > b.length || b.readUInt32LE(at) !== 0x02014b50) return null;
+    const len = b.readUInt16LE(at + 28), extra = b.readUInt16LE(at + 30), comment = b.readUInt16LE(at + 32);
+    if (at + 46 + len > b.length) return null;
+    names.push(b.toString('utf8', at + 46, at + 46 + len));
+    at += 46 + len + extra + comment;
+  }
+  return names;
+}
+
+/** What kind of file the bytes are, as Mosaic will tell it, or why Mosaic would refuse it. */
+function fileKind(b, name) {
+  if (starts(b, '%PDF-')) return 'application/pdf';
+  if (starts(b, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) return 'image/png';
+  if (starts(b, [0xff, 0xd8, 0xff])) return 'image/jpeg';
+  if (starts(b, 'GIF87a') || starts(b, 'GIF89a')) return 'image/gif';
+  if (starts(b, 'RIFF') && starts(b, 'WEBP', 8)) return 'image/webp';
+  if (starts(b, [0x50, 0x4b, 0x03, 0x04])) {
+    const names = zipNames(b);
+    if (names?.includes('[Content_Types].xml')) {
+      if (names.some((n) => /vbaProject\.bin$/i.test(n))) return { no: 'files with macros are not taken; save it without them (docx, xlsx or pptx)' };
+      if (names.some((n) => n.startsWith('word/'))) return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+      if (names.some((n) => n.startsWith('xl/'))) return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+      if (names.some((n) => n.startsWith('ppt/'))) return 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
+    }
+    return { no: `that zip is not a Word, Excel or PowerPoint file; files can be ${ALLOWED_WORDS}` };
+  }
+  let text;
+  try { text = new TextDecoder('utf-8', { fatal: true }).decode(b); } catch { return { no: `that kind of file is not taken; files can be ${ALLOWED_WORDS}` }; }
+  if (text.includes('\u0000')) return { no: `that kind of file is not taken; files can be ${ALLOWED_WORDS}` };
+  const ext = /\.([A-Za-z0-9]{1,10})$/.exec(name)?.[1]?.toLowerCase() ?? '';
+  if (ext === 'csv') return 'text/csv';
+  if (ext === 'json') {
+    try { JSON.parse(text.replace(/^﻿/, '')); } catch { return { no: 'that .json file is not valid JSON' }; }
+    return 'application/json';
+  }
+  if (TEXT_EXT.has(ext)) return 'text/plain';
+  return { no: `a .${ext} file is not taken; text goes in as .txt, .md, .csv or .json, and files can be ${ALLOWED_WORDS}` };
+}
+
+/** Read a file to upload and check it as Mosaic would, with no network: it is there, at most 25 MB, of a kind taken. */
+function checkFile(path) {
+  let st;
+  try { st = statSync(path); } catch (e) { throw new Fail(e.code === 'ENOENT' || e.code === 'ENOTDIR' ? `no file at ${path}` : `can't read ${path}: ${e.message}`); }
+  if (!st.isFile()) throw new Fail(`${path} is a folder, not a file`);
+  if (st.size > MAX_FILE) throw new Fail(`${path} is ${bytesWords(st.size)}; a file can be at most 25 MB`);
+  if (!st.size) throw new Fail(`${path} is empty`);
+  let bytes;
+  try { bytes = readFileSync(path); } catch (e) { throw new Fail(`can't read ${path}: ${e.message}`); }
+  const kind = fileKind(bytes, basename(path));
+  if (typeof kind !== 'string') throw new Fail(`${path}: ${kind.no}`);
+  return { path, bytes, size: st.size, type: kind };
+}
+
+/** Upload a file checkFile read; Mosaic answers with its sha256, name, type and size. Big ones say so on stderr. */
+async function uploadChecked(ctx, file, name) {
+  if (file.size > 1024 * 1024 && !ctx.json) process.stderr.write(`Uploading ${basename(file.path)} (${bytesWords(file.size)})...\n`);
+  return api(ctx, `files${q({ name: name || basename(file.path) })}`, undefined, { raw: file.bytes });
+}
+const uploadPath = (ctx, path, name) => uploadChecked(ctx, checkFile(path), name);
 
 /**
  * --attach column=path (or n:column=path): upload each file and set the column of that change to it. A file column
@@ -607,11 +939,13 @@ async function attach(ctx, changes, list = []) {
       one.add(k);
     }
   }
+  const checked = new Map(plan.map((p) => [p.path, null]));
+  for (const path of checked.keys()) checked.set(path, checkFile(path));
   const uploads = [];
   const done = new Map();
   for (const p of plan) {
     if (!done.has(p.path)) {
-      const r = await uploadPath(ctx, p.path);
+      const r = await uploadChecked(ctx, checked.get(p.path));
       done.set(p.path, r);
       uploads.push({ path: p.path, sha256: r.sha256, name: r.name, type: r.type, size: r.size, existed: r.existed });
       if (!ctx.json) out(`Uploaded ${p.path}: ${r.sha256}`);
@@ -629,23 +963,95 @@ async function attach(ctx, changes, list = []) {
   return uploads;
 }
 
-// One change of a proposal in a line (the API describes each: src/proposals.ts, describe).
-function describe(c, all = [], files = {}) {
+// ---- reading a proposal's changes ------------------------------------------------------------------------------
+
+// On a terminal, removed words are red and added ones green; piped, they are marked [-like this-] and {+like this+}.
+const colors = () => Boolean(process.stdout.isTTY) && !process.env.NO_COLOR && process.env.TERM !== 'dumb';
+const removed = (s) => (colors() ? `\x1b[31m${s}\x1b[0m` : `[-${s}-]`);
+const added = (s) => (colors() ? `\x1b[32m${s}\x1b[0m` : `{+${s}+}`);
+
+/** Two texts with the words that changed marked: the longest run of words in common stays as it is. */
+function wordDiff(a, b) {
+  const x = a.match(/\s+|[^\s]+/g) ?? [], y = b.match(/\s+|[^\s]+/g) ?? [];
+  if (x.length * y.length > 4_000_000) return `${removed(a)}${added(b)}`;
+  const n = x.length, m = y.length;
+  const L = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
+  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) L[i][j] = x[i] === y[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+  const parts = [];
+  const push = (t, s) => { const last = parts[parts.length - 1]; if (last?.t === t) last.s += s; else parts.push({ t, s }); };
+  let i = 0, j = 0;
+  while (i < n || j < m) {
+    if (i < n && j < m && x[i] === y[j]) { push('=', x[i]); i++; j++; }
+    else if (i < n && (j === m || L[i + 1][j] >= L[i][j + 1])) push('-', x[i++]);
+    else push('+', y[j++]);
+  }
+  return parts.map((p) => (p.t === '=' ? p.s : p.t === '-' ? removed(p.s) : added(p.s))).join('');
+}
+
+/** One column of one change: its new value, or what it was and what it becomes. */
+function fieldChange(c, x, fl, files) {
+  const { before, after } = x;
+  const shown = (v) => value(v, files).replace(/\n/g, '\n         ');
+  if (c.new || c.op !== 'put') return shown(after);
+  if (Array.isArray(before) || Array.isArray(after)) {
+    const was = Array.isArray(before) ? before : [], now = Array.isArray(after) ? after : [];
+    const items = [...was.map((v) => (now.includes(v) ? shown(v) : removed(shown(v)))), ...now.filter((v) => !was.includes(v)).map((v) => added(shown(v)))];
+    return items.length ? items.join(', ') : '(none)';
+  }
+  if (before === null || before === undefined) return after === null ? '(empty)' : added(shown(after));
+  if (after === null || after === undefined) return `${removed(shown(before))} (cleared)`;
+  if (typeof before === 'string' && typeof after === 'string' && (fl?.datatype === 'text' || !fl) && !SHA.test(after)) return wordDiff(before, after).replace(/\n/g, '\n         ');
+  return `${removed(shown(before))} -> ${added(shown(after))}`;
+}
+
+/** One change of a proposal (the API describes each: src/proposals.ts, describe): a heading, then a line per column. */
+function changeLines(c, all = [], files = {}, comments = []) {
   const spec = all.find((t) => t.name === c.table)?.spec;
   const names = spec ? spec.fields.map((f) => f.name) : [];
-  const cols = (fs) => [...fs].sort((a, b) => (names.indexOf(a.column) + 1 || 1e9) - (names.indexOf(b.column) + 1 || 1e9)).map((x) => (x.before !== null && x.before !== undefined ? `${x.column}: ${value(x.before, files)} -> ${value(x.after, files)}` : `${x.column}: ${value(x.after, files)}`)).join('; ');
-  if (c.missing) return `${c.op} ${c.record}, a row that doesn't exist`;
-  if (c.op === 'put' && c.new) return `new row in ${c.table}${c.key ? ` (${c.key})` : ''}: ${cols(c.fields)}`;
-  if (c.op === 'put') return `edit ${c.table} ${c.record} "${c.title}"${c.base ? `, read at version ${c.base}` : ''}: ${cols(c.fields)}`;
-  if (c.op === 'delete') return `delete ${c.table} ${c.record} "${c.title}"`;
-  if (c.op === 'restore') return `restore ${c.table} ${c.record} "${c.title}" to version ${c.version}`;
-  const { op, ...rest } = c.raw ?? {};
-  if (op === 'type_add') return `new table ${rest.name}: ${rest.description} (columns: ${(rest.fields ?? []).map((x) => x.name).join(', ')})`;
-  if (op === 'field_add') return `new column ${rest.name} in ${rest.type}: ${rest.datatype}, ${rest.description}`;
-  if (op === 'type_edit') return `change table ${rest.type}: ${JSON.stringify(rest)}`;
-  if (op === 'field_edit') return `change column ${rest.field} in ${rest.type}: ${JSON.stringify(rest)}`;
-  return JSON.stringify(c.raw ?? c);
+  let head;
+  if (c.missing) head = `${c.op} ${c.record}, a row that doesn't exist`;
+  else if (c.op === 'put' && c.new) head = `new row in ${c.table}${c.key ? ` (${c.key})` : ''}`;
+  else if (c.op === 'put') head = `edit ${c.table} ${c.record} "${c.title}"${c.base ? `, read at version ${c.base}` : ''}`;
+  else if (c.op === 'delete') head = `delete ${c.table} ${c.record} "${c.title}"`;
+  else if (c.op === 'restore') head = `restore ${c.table} ${c.record} "${c.title}" to version ${c.version}`;
+  else {
+    const { op, ...rest } = c.raw ?? {};
+    head = op === 'type_add' ? `new table ${rest.name}: ${rest.description} (columns: ${(rest.fields ?? []).map((x) => x.name).join(', ')})`
+      : op === 'field_add' ? `new column ${rest.name} in ${rest.type}: ${rest.datatype}, ${rest.description}`
+        : op === 'type_edit' ? `change table ${rest.type}: ${JSON.stringify(rest)}`
+          : op === 'field_edit' ? `change column ${rest.field} in ${rest.type}: ${JSON.stringify(rest)}` : JSON.stringify(c.raw ?? c);
+  }
+  const said = (x) => `> ${x.by.name}, ${when(x.at)}${x.note ?? ''}: ${x.body.replace(/\n/g, '\n           ')}`;
+  const lines = [head, ...comments.filter((x) => !x.column || !(c.fields ?? []).some((f) => f.column === x.column)).map((x) => `   ${said(x)}`)];
+  const fields = [...(c.fields ?? [])].sort((a, b) => (names.indexOf(a.column) + 1 || 1e9) - (names.indexOf(b.column) + 1 || 1e9));
+  for (const x of fields) {
+    lines.push(`   ${x.column}: ${fieldChange(c, x, spec?.fields.find((f) => f.name === x.column), files)}`);
+    for (const k of comments.filter((k) => k.column === x.column)) lines.push(`     ${said(k)}`);
+  }
+  return lines;
 }
+
+/** Every change of a proposal, numbered from 1, with the comments on each placed under it. */
+async function changesText(ctx, p, comments = []) {
+  const all = await get(ctx, 'tables');
+  const files = await fileNames(ctx, p.changes.map((c) => (c.fields ?? []).map((x) => [x.before, x.after])));
+  const lines = [];
+  p.changes.forEach((c, i) => {
+    const mine = comments.filter((k) => k.change === i);
+    const [head, ...rest] = changeLines(c, all, files, mine);
+    lines.push(`${i + 1}. ${head}`, ...rest);
+  });
+  return lines;
+}
+
+const ago = (iso) => {
+  const s = Math.max(0, (Date.now() - Date.parse(iso)) / 1000);
+  if (s < 60) return 'just now';
+  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
+  if (s < 30 * 86400) return `${Math.floor(s / 86400)}d ago`;
+  return iso.slice(0, 10);
+};
 
 /** An example changes file that fits Mosaic as it is now: a new row in a real table, and an edit of a real row. */
 async function example(ctx) {
@@ -680,6 +1086,82 @@ async function example(ctx) {
   return { message: `Add a row to ${t.name}${changes.length > 1 ? ' and correct another' : ''}\n\nSource: https://example.com/where-this-comes-from`, changes };
 }
 
+// ---- keeping the command line current --------------------------------------------------------------------------
+
+const newer = (a, b) => {
+  const x = String(a).split('.').map(Number), y = String(b).split('.').map(Number);
+  for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0);
+  return false;
+};
+const checkFile_ = () => join(dirname(configFile()), 'update-check.json');
+const DAY = 24 * 3600 * 1000;
+
+/**
+ * Once a day at most, ask Mosaic which version of the command line is current. Answers a line to print when a
+ * newer one is out, or null. Never throws: an answer that doesn't come, or a failure, is silent.
+ */
+function updateCheck(ctx) {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 3000);
+  timer.unref();
+  const run = (async () => {
+    let last = {};
+    try { last = JSON.parse(readFileSync(checkFile_(), 'utf8')); } catch { /* never checked */ }
+    if (last.url === ctx.url && Date.now() - Date.parse(last.checked_at) < DAY) return null;
+    const note = (latest) => {
+      try {
+        mkdirSync(dirname(checkFile_()), { recursive: true, mode: 0o700 });
+        writeFileSync(checkFile_(), `${JSON.stringify({ url: ctx.url, checked_at: new Date().toISOString(), latest })}\n`);
+      } catch { /* a folder we can't write: try again next time */ }
+    };
+    try {
+      const r = await fetch(`${ctx.url}/api/cli/version`, { signal: ac.signal, headers: { 'x-mosaic-client': `mosaic-cli/${VERSION}`, 'user-agent': `mosaic-cli/${VERSION}` } });
+      const v = r.ok ? (await r.json()).version : null;
+      note(typeof v === 'string' ? v : null);
+      return typeof v === 'string' && /^\d+\.\d+\.\d+$/.test(v) && newer(v, VERSION) ? `mosaic ${v} is out (you have ${VERSION}): run mosaic update` : null;
+    } catch {
+      note(null);
+      return null;
+    }
+  })().catch(() => null);
+  return { run, stop: () => { clearTimeout(timer); ac.abort(); } };
+}
+
+/** Where this program is: the file the installer put in place, or a copy of the repository. */
+const selfFile = () => fileURLToPath(import.meta.url);
+
+async function update(ctx) {
+  const file = selfFile();
+  if (existsSync(join(dirname(file), '..', '.git'))) throw new Fail(`this mosaic runs from a copy of the repository (${file}); update it with git pull`);
+  let r;
+  try { r = await fetch(`${ctx.url}/cli/mosaic.mjs`, { headers: { 'x-mosaic-client': `mosaic-cli/${VERSION}`, 'user-agent': `mosaic-cli/${VERSION}` } }); }
+  catch (e) { throw new Fail(`can't reach ${ctx.url}: ${e.cause?.code || e.cause?.message || e.message}`); }
+  const text = r.ok ? await r.text() : '';
+  const latest = /^const VERSION = '(\d+\.\d+\.\d+)';$/m.exec(text)?.[1];
+  if (!r.ok || !text.startsWith('#!/usr/bin/env node') || !latest) throw new Fail(`${ctx.url}/cli/mosaic.mjs is not the mosaic command line (${r.status}); nothing was changed`);
+  if (!newer(latest, VERSION)) {
+    if (ctx.json) return printJson({ updated: false, version: VERSION, latest, file });
+    return out(`mosaic ${VERSION} is the newest${latest !== VERSION ? ` (${ctx.url} has ${latest})` : ''}; nothing to do.`);
+  }
+  // The new file goes beside the old one, is checked, and then takes its place in one step.
+  const tmp = join(dirname(file), `.mosaic-${process.pid}.mjs`);
+  try {
+    writeFileSync(tmp, text, { mode: statSync(file).mode & 0o777 });
+    const check = spawnSync(process.execPath, ['--check', tmp], { encoding: 'utf8' });
+    if (check.status !== 0) throw new Fail(`the new version doesn't parse; nothing was changed\n${check.stderr.trim()}`);
+    const said = spawnSync(process.execPath, [tmp, '--version'], { encoding: 'utf8', env: { ...process.env, MOSAIC_NO_UPDATE_CHECK: '1' } });
+    if (said.status !== 0 || said.stdout.trim() !== latest) throw new Fail(`the new version doesn't run (it said "${(said.stdout || said.stderr).trim()}"); nothing was changed`);
+    renameSync(tmp, file);
+  } catch (e) {
+    try { unlinkSync(tmp); } catch { /* not made */ }
+    if (e instanceof Fail) throw e;
+    throw new Fail(`can't replace ${file}: ${e.code === 'EACCES' || e.code === 'EPERM' ? 'permission denied; run the install script again' : e.message}`);
+  }
+  try { writeFileSync(checkFile_(), `${JSON.stringify({ url: ctx.url, checked_at: new Date().toISOString(), latest })}\n`); } catch { /* fine */ }
+  if (ctx.json) return printJson({ updated: true, from: VERSION, to: latest, file });
+  out(`Updated mosaic ${VERSION} -> ${latest} (${file})`);
+}
+
 // ---- help and running ------------------------------------------------------------------------------------------
 
 const GLOBAL = { json: 'Machine output: the API\'s own JSON', url: `Use another Mosaic (default ${DEFAULT_URL})`, help: 'Show help' };
@@ -688,7 +1170,7 @@ function mainHelp() {
   const lines = ['mosaic: read Mosaic and propose changes to it from the command line.', '', 'Usage: mosaic <command> [options]'];
   const all = Object.entries(COMMANDS);
   const padded = pad(all.map(([n, c]) => [`  ${n}${c.args ? ` ${c.args}` : ''}`, c.summary]));
-  for (const g of ['Sign in', 'Read', 'Propose', 'Files']) {
+  for (const g of ['Sign in', 'Read', 'Propose', 'Files', 'Update']) {
     lines.push('', g);
     all.forEach(([, c], i) => { if (c.group === g) lines.push(padded[i]); });
   }
@@ -712,7 +1194,9 @@ const OPTIONS = {
   json: { type: 'boolean' }, url: { type: 'string' }, help: { type: 'boolean', short: 'h' },
   q: { type: 'string' }, limit: { type: 'string' }, version: { type: 'string' }, state: { type: 'string' }, mine: { type: 'boolean' },
   rev: { type: 'string' }, changes: { type: 'boolean' }, file: { type: 'string', short: 'f' }, message: { type: 'string', short: 'm' },
-  example: { type: 'boolean' }, change: { type: 'string' }, column: { type: 'string' },
+  example: { type: 'boolean' }, change: { type: 'string' }, column: { type: 'string' }, replace: { type: 'boolean' },
+  where: { type: 'string', multiple: true }, sort: { type: 'string' }, fields: { type: 'string' }, all: { type: 'boolean' }, format: { type: 'string' },
+  by: { type: 'string' }, table: { type: 'string' },
   'no-wait': { type: 'boolean' }, name: { type: 'string' }, 'with-key': { type: 'boolean' },
   attach: { type: 'string', multiple: true }, output: { type: 'string', short: 'o' },
 };
@@ -724,14 +1208,32 @@ async function main(argv) {
   const name = argv[0];
   const cmd = Object.hasOwn(COMMANDS, name) ? COMMANDS[name] : null;
   if (!cmd) throw usage(`no command "${name}"; mosaic --help lists them`);
+  // A value that starts with a dash, like --sort -year, belongs to its option when it isn't an option itself.
+  const args = [];
+  const shorts = new Map(Object.entries(OPTIONS).filter(([, o]) => o.short).map(([k, o]) => [o.short, k]));
+  const known = (x) => (x.startsWith('--') ? Object.hasOwn(OPTIONS, x.slice(2).split('=')[0]) : shorts.has(x.slice(1, 2)));
+  for (let i = 1; i < argv.length; i++) {
+    const x = argv[i], next = argv[i + 1];
+    const opt = x.startsWith('--') ? x.slice(2) : x.length === 2 && x[0] === '-' ? shorts.get(x[1]) : null;
+    if (opt && OPTIONS[opt]?.type === 'string' && !x.includes('=') && typeof next === 'string' && next.length > 1 && next.startsWith('-') && next !== '--' && !known(next)) {
+      args.push(`--${opt}=${next}`);
+      i++;
+    } else args.push(x);
+  }
   let parsed;
-  try { parsed = parseArgs({ args: argv.slice(1), options: OPTIONS, allowPositionals: true, strict: true }); }
+  try { parsed = parseArgs({ args, options: OPTIONS, allowPositionals: true, strict: true }); }
   catch (e) { throw usage(`${e.message.replace(/\. To specify.*$/s, '')}; mosaic ${name} --help`); }
   const { values: flags, positionals } = parsed;
   if (flags.help) return out(commandHelp(name));
   for (const k of Object.keys(flags)) if (!(k in GLOBAL) && !(k in (cmd.options ?? {}))) throw usage(`mosaic ${name} has no option --${k}; mosaic ${name} --help`);
   const ctx = context(flags);
-  await cmd.run(ctx, positionals, flags);
+  // Whether a newer command line is out: asked beside the command, never in its way, and never with --json.
+  const check = ctx.json || name === 'update' || process.env.MOSAIC_NO_UPDATE_CHECK ? null : updateCheck(ctx);
+  try {
+    await cmd.run(ctx, positionals, flags);
+    const line = check && await Promise.race([check.run, new Promise((ok) => setTimeout(ok, 500, null).unref())]);
+    if (line) process.stderr.write(`${line}\n`);
+  } finally { check?.stop(); }
 }
 
 main(process.argv.slice(2)).catch((e) => {

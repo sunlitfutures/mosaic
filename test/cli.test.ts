@@ -138,8 +138,9 @@ test('reading: tables, a table, rows, a row, its history and links, search, the 
   assert.match(table.stdout, /where +link to places, required +The place it applies in/);
   assert.match(table.stdout, /kind +enum \(statute, regulation\), required/);
   assert.equal((await mosaic(['table', 'nope'])).stderr, 'mosaic: no table "nope"; mosaic tables lists them\n');
-  const rows = await mosaic(['rows', 'laws', '--q', 'AI']);
-  assert.match(rows.stdout, new RegExp(`^${lawId}  name: AI Act; where: ${placeId}; kind: regulation$`, 'm'));
+  const rows = await mosaic(['rows', 'laws', '--q', 'AI', '--format', 'table']);
+  assert.match(rows.stdout, /^id +name +where +kind$/m);
+  assert.match(rows.stdout, new RegExp(`^${lawId}  AI Act  ${placeId}  regulation$`, 'm'));
   assert.deepEqual(JSON.parse((await mosaic(['rows', 'laws', '--json'])).stdout).rows.map((x: { id: string }) => x.id), [lawId]);
   const show = await mosaic(['show', lawId]);
   assert.match(show.stdout, new RegExp(`^laws ${lawId}, version 1 of 1`));
@@ -177,11 +178,10 @@ test('proposing: an example that passes, propose, comment, suggest, edit, withdr
   const shown = await mosaic(['proposal', String(n)]);
   assert.match(shown.stdout, new RegExp(`^#${n} Add a row to laws and correct another`, 'm'));
   assert.match(shown.stdout, /^open\. By Vee Example\. Revision 1 of 1\.$/m);
-  assert.match(shown.stdout, new RegExp(`2\\. edit laws ${lawId} "AI Act", read at version 1: name: AI Act -> AI Act \\(corrected\\)`));
-  assert.match(shown.stdout, /Vee Example, .* \(on change 2, name\): Where is this from\?/);
+  assert.match(shown.stdout, new RegExp(`2\\. edit laws ${lawId} "AI Act", read at version 1\n +name: AI Act\\{\\+ \\(corrected\\)\\+\\}\n +> Vee Example, .*: Where is this from\\?`));
   const list = JSON.parse((await mosaic(['proposals', '--state', 'open', '--json'])).stdout);
   assert.deepEqual(list.map((x: { num: number }) => x.num), [n]);
-  assert.match((await mosaic(['proposals', '--mine'], { key: veeKey })).stdout, new RegExp(`^#${n} +open +checks pass +Vee Example`, 'm'));
+  assert.match((await mosaic(['proposals', '--mine'], { key: veeKey })).stdout, new RegExp(`^#${n} +open +checks pass +Add a row to laws and correct another +Vee Example +just now +1 comment$`, 'm'));
 
   // A suggestion and an edit, as the admin account, from the proposal's own changes file.
   const changes = await mosaic(['proposal', String(n), '--changes']);
@@ -230,7 +230,7 @@ test('the install script puts a working mosaic command in ~/.local/bin', async (
   const env = { HOME: h, PATH: `/usr/bin:/bin:${dirname(process.execPath)}` };
   const said = execFileSync('sh', ['-c', `curl -fsSL ${srv.base}/install | sh`], { env, encoding: 'utf8' });
   assert.match(said, /Installed mosaic \d+\.\d+\.\d+ as .*\/\.local\/bin\/mosaic/);
-  assert.match(said, /is not on your PATH/);
+  assert.match(said, /Added .*\/\.local\/bin to your PATH in: .*\/install-home\/\.profile/);
   assert.equal(statSync(join(h, '.local/bin/mosaic')).mode & 0o111, 0o111);
   // The command it installs talks to the Mosaic it came from, with no settings.
   const t2 = execFileSync(join(h, '.local/bin/mosaic'), ['tables'], { env, encoding: 'utf8' });

@@ -74,7 +74,9 @@ A key lets a program or an AI agent act as an account: send `Authorization: Bear
 curl -fsSL https://mosaic.sunlitfutures.com/install | sh
 ```
 
-That puts the program in `~/.local/share/mosaic` and a `mosaic` command in `~/.local/bin` (or `$MOSAIC_BIN`), and says how to add it to your `PATH` if it isn't there. Run it again to update. From a copy of this repository, `node cli/mosaic.mjs` works the same.
+That puts the program in `~/.local/share/mosaic` and a `mosaic` command in `~/.local/bin` (or `$MOSAIC_BIN`). If that folder isn't on your `PATH`, it adds a line for it to your shell's startup file, once: `~/.zshrc` for zsh, `~/.bashrc` for bash (and `~/.bash_profile` on macOS), `config.fish` in fish's config folder for fish, and `~/.profile` for any other. It says which file it changed; a new shell picks it up, or run the `export PATH=...` line it prints to use `mosaic` in this one. `MOSAIC_NO_MODIFY_PATH=1` leaves your files alone and only prints that line. From a copy of this repository, `node cli/mosaic.mjs` works the same.
+
+**Updating:** `mosaic update` downloads the current command line from the Mosaic it talks to, checks that it runs, and puts it in place of the old file in one step, printing `Updated mosaic 0.1.0 -> 0.2.0`. Once a day at most, other commands ask Mosaic (`GET /api/cli/version`) whether a newer one is out, and if so print one line on stderr: `mosaic 0.2.0 is out (you have 0.1.0): run mosaic update`. They never wait on that question, never ask with `--json`, and say nothing when Mosaic can't be reached. `MOSAIC_NO_UPDATE_CHECK=1` turns it off.
 
 **Signing in** works like `gh auth login`. `mosaic login` prints a link and a short code. Open the link, sign in to Mosaic, check that the code matches, and approve. The command line then gets a key for your account and keeps it in `config.json` in `$XDG_CONFIG_HOME/mosaic` (by default `.config/mosaic` in your home folder), readable only by you. The key shows under Keys for agents, where you can revoke it, and `mosaic logout` revokes it too. An agent that can't wait can run `mosaic login --no-wait`, hand the link to its person, and run `mosaic login` again to finish. A key made on the site still works: `mosaic login --with-key < key.txt`, or `MOSAIC_KEY=mk_...` for one command.
 
@@ -116,6 +118,63 @@ $ mosaic comment 12 "Is this its official name?" --change 1 --column name
 Commented on #12.
 ```
 
+### One-line edits
+
+Simple changes need no changes file. `set` edits one row as it is now, `add` adds one, and `delete` deletes one; each opens a proposal and prints its number, its checks and its link, like `propose`.
+
+```
+$ mosaic set 2t8nrcmcxv year=2023 summary="Gives people the right to know what is collected" -m "Fix the year
+
+Source: https://oag.ca.gov/privacy/ccpa"
+Opened #14: https://mosaic.sunlitfutures.com/#/p/14
+checks pass
+
+$ mosaic add laws name="Colorado AI Act" where=k3j9p2m7qx kind=statute year=2024 text=@sb24-205.pdf -m "Add the Colorado AI Act"
+Uploaded sb24-205.pdf: 3a7bd3e2360a3d29eea436fcfb7e44c735d117c42d1c1835420b6b9942dd4f1b
+Opened #15: https://mosaic.sunlitfutures.com/#/p/15
+checks pass
+
+$ mosaic delete 9qzv2m4kxp -m "A duplicate of 2t8nrcmcxv"
+Opened #16: https://mosaic.sunlitfutures.com/#/p/16
+checks pass
+```
+
+Each value is read as its column's kind says: numbers, `true` or `false`, dates like `2026-12-07`, a row id for a link. A list, links or files column takes several, as `tags=a tags=b` or `tags='["a","b"]'`. `@path` uploads a file for a file or files column; a files column keeps the files the row has and adds the new ones, unless `--replace`. `field=` with nothing after clears a column. An unknown column, a value of the wrong kind, a missing required column or a missing `-m` is refused before anything is sent, with the columns there are or the values that would work.
+
+### Reading proposals
+
+`mosaic proposal 14` shows each change column by column: what a column was and what it becomes, and in text, the words that changed, red and green on a terminal and marked `[-removed-]{+added+}` when piped. New rows list their values, deletes say so, and files show their name and size. Comments show under the change and column they are on, then the revisions (`--rev n` shows an older one) and the suggestions stacked on it. `mosaic diff 14` prints only the changes.
+
+```
+$ mosaic diff 14
+1. edit laws 2t8nrcmcxv "California Consumer Privacy Act", read at version 3
+   year: [-2018-] -> {+2023+}
+   summary: Gives [-consumers-]{+people+} the right to know what is collected
+
+$ mosaic proposals --state open --table laws
+#14  open  checks pass  Fix the year  Ada Example  2h ago  1 comment
+```
+
+`mosaic proposals` takes `--state`, `--by <username>`, `--table <name>`, `--mine` and `--limit`.
+
+### Filtering rows
+
+`mosaic rows <table>` filters on the server, so it works the same on a table of any size.
+
+```
+$ mosaic rows laws --where year>=2020 --where kind=statute --sort -year --fields name,year --format table
+id          name                             year
+k7m2p9q4rv  Colorado AI Act                  2024
+2t8nrcmcxv  California Consumer Privacy Act  2023
+```
+
+- `--where` takes a column, an operator and a value, and may be repeated; a row must match all of them. The operators are `=`, `!=`, `<`, `<=`, `>`, `>=`, `~` (contains, in any case), `:empty` and `:not-empty`; `year=` alone means empty and `year!=` not empty. On a list, links or files column, `=` means it holds that item. Values are read as the column's kind: numbers, dates, `true` or `false`, row ids for links.
+- `--sort year` sorts by a column, smallest first, and `--sort -year` largest first; empty values go last. The default is newest change first.
+- `--fields name,year` picks columns. `--limit n` says how many (100 by default), and `--all` pages through every row that matches.
+- `--format` is `table` (the default on a terminal), `csv`, `jsonl` (the default when piped: one row per line) or `json`. `--json` prints the API's own answer.
+
+`mosaic search <words> --table laws` searches one table.
+
 A changes file is a list of changes, or `{"message": "...", "changes": [...]}`, in the shape under "Changes, by example" below. `mosaic proposal 12 --changes` prints a proposal's own changes file, to edit and pass to `mosaic edit 12` (your own) or `mosaic suggest 12` (anyone's). A proposal is kept even when its checks fail; `propose` lists the problems and exits 0, and `mosaic edit` fixes it.
 
 ### For agents
@@ -124,32 +183,39 @@ Every command takes `--json` and then prints the API's own JSON; errors go to st
 
 ```
 Sign in
-  login                 Sign in through the site; keeps a key for this computer
-  logout                Forget this computer's key and revoke it
-  whoami                Who you are signed in as, and whether vouched and email verified
+  login                          Sign in through the site; keeps a key for this computer
+  logout                         Forget this computer's key and revoke it
+  whoami                         Who you are signed in as, and whether vouched and email verified
 
 Read
-  tables                Every table and what it means
-  table <name>          A table's columns and what each means
-  rows <table>          Rows of a table, newest change first (--q words, --limit n)
-  show <row id>         One row as it is now, or at an older version (--version n)
-  history <row id>      Every version of a row: who, when, why, what changed
-  links <row id>        Rows that link to a row or mention it
-  search <words>        Rows in any table with these words in any value
-  log                   The newest commits to the record (--limit n)
+  tables                         Every table and what it means
+  table <name>                   A table's columns and what each means
+  rows <table>                   Rows of a table, filtered and sorted (--where, --sort, --fields, --all)
+  show <row id>                  One row as it is now, or at an older version
+  history <row id>               Every version of a row: who, when, why, what changed
+  links <row id>                 Rows that link to a row or mention it
+  search <words>                 Rows in any table with these words in any value
+  log                            The newest commits to the record
 
 Propose
-  proposals             Proposals, newest first (--state open|merged|..., --mine)
-  proposal <num>        One proposal whole: message, checks, changes, comments (--changes)
-  propose               Open a proposal from a changes file (--file, --message, --attach; --example)
-  edit <num>            Save a new revision of your own proposal
-  suggest <num>         Suggest a revision of someone's proposal
-  comment <num> <text>  Comment on a proposal, or on one column of one change (--change n --column c)
-  withdraw <num>        Withdraw your own open proposal
+  proposals                      Proposals, newest first (--state, --by, --table, --mine)
+  proposal <num>                 One proposal whole: message, checks, changes, comments, revisions
+  diff <num>                     Only a proposal's changes, column by column, for reading or piping
+  set <row id> <field=value>...  Propose an edit of one row, field=value for each column
+  add <table> <field=value>...   Propose a new row, field=value for each column
+  delete <row id>                Propose deleting one row
+  propose                        Open a proposal from a changes file
+  edit <num>                     Save a new revision of your own proposal
+  suggest <num>                  Suggest a revision of someone's proposal
+  comment <num> <text>           Comment on a proposal, or on one column of one change
+  withdraw <num>                 Withdraw your own open proposal
 
 Files
-  upload <path>         Upload a file; prints its sha256, which a file column takes
-  download <sha256>     Download a file by its sha256 (-o path)
+  upload <path>...               Upload files; prints the name, size and sha256 of each
+  download <sha256>              Download a file by its sha256
+
+Update
+  update                         Replace this program with the newest version from Mosaic
 
 Every command takes --json (machine output), --url (another Mosaic) and --help.
 Settings: /home/ada/.config/mosaic/config.json. MOSAIC_URL and MOSAIC_KEY override them.
@@ -177,7 +243,9 @@ Saved sb24-205.pdf (PDF, 413 KB)
 - `POST /api/cli/logout` with a key revokes that key.
 - The event log keeps each start, approval, denial, collected key and logout, never a poll still waiting and never a key.
 
-`GET /api/search?q=words` finds live rows in every table with those words in any value; the command line's `search` uses it.
+`GET /api/search?q=words` finds live rows in every table with those words in any value (`&table=laws` for one table); the command line's `search` uses it.
+
+`GET /api/rows?table=laws` lists a table's live rows. It takes `where` (repeat it; written like `year>=2020`, as above), `sort` (a column, or `-column`), `q` (words in any value), `limit` (at most 1000) and `offset`, and answers `{table, total, offset, rows, next}`, where `next` is the offset of the next page or null. Filters are checked against the table's columns and run as parameterized SQL over each row's current values. `GET /api/proposals` takes `state`, `by` (a username), `person`, `table`, `touches` (a row id) and `limit`, and each proposal says how many comments it has. `GET /api/cli/version` says which version of the command line the server has.
 
 ## Files
 

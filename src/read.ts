@@ -5,7 +5,7 @@ import type pg from 'pg';
 import { bad, MosaicError } from './errors.ts';
 import { ROW_ID } from './ids.ts';
 import { pointingAt } from './record.ts';
-import type { TypeSpec } from './schema.ts';
+import { findField, isDate, type FieldSpec, type TypeSpec } from './schema.ts';
 
 type Q = pg.Pool | pg.PoolClient;
 
@@ -47,31 +47,148 @@ async function values(q: Q, fieldsText: string, spec: TypeSpec): Promise<Record<
 }
 
 /** Live rows of a table, newest change first. q finds words in any value. */
-export async function rows(q: Q, table: string, opts: { q?: string; limit?: number; offset?: number } = {}) {
-  const t = await tableOf(q, table);
-  const limit = Math.min(Math.max(opts.limit ?? 100, 1), 1000);
-  const r = await q.query<{ record: string; version: number; fields_text: string; at: Date }>(
-    `SELECT h.record, h.version, h.fields_text, c.at FROM (SELECT DISTINCT ON (record) record, version, type, op, fields_text, commit_seq FROM ds.versions
-        WHERE type = $1 ORDER BY record, version DESC) h JOIN ds.commits c ON c.seq = h.commit_seq
-      WHERE h.op = 'put' AND ($2::text IS NULL OR EXISTS (SELECT 1 FROM jsonb_each_text(h.fields_text::jsonb) f JOIN ds.blobs b ON b.hash = f.value WHERE b.text ILIKE '%' || $2 || '%'))
-      ORDER BY c.seq DESC, h.record LIMIT $3 OFFSET $4`, [t.id, opts.q?.trim() || null, limit, opts.offset ?? 0]);
-  const out = [];
-  for (const x of r.rows) out.push({ id: x.record, version: x.version, changed_at: x.at.toISOString(), fields: await values(q, x.fields_text, t.spec) });
-  return { table: t.spec.name, rows: out };
+// ---- filtering rows (README.md, "Filtering rows") -------------------------------------------------------------
+
+export const MAX_PAGE = 1000;
+const OPS = ['=', '!=', '<', '<=', '>', '>=', '~', ':empty', ':not-empty'] as const;
+type Op = typeof OPS[number];
+/** Which operators each kind of column takes. */
+const OPS_FOR: Record<string, Op[]> = {
+  number: ['=', '!=', '<', '<=', '>', '>=', ':empty', ':not-empty'], integer: ['=', '!=', '<', '<=', '>', '>=', ':empty', ':not-empty'],
+  date: ['=', '!=', '<', '<=', '>', '>=', ':empty', ':not-empty'], datetime: ['=', '!=', '<', '<=', '>', '>=', ':empty', ':not-empty'],
+  text: ['=', '!=', '~', ':empty', ':not-empty'], url: ['=', '!=', '~', ':empty', ':not-empty'], enum: ['=', '!=', ':empty', ':not-empty'],
+  boolean: ['=', '!=', ':empty', ':not-empty'], link: ['=', '!=', ':empty', ':not-empty'], file: ['=', '!=', ':empty', ':not-empty'],
+  list: ['=', '!=', '~', ':empty', ':not-empty'], links: ['=', '!=', ':empty', ':not-empty'], files: ['=', '!=', ':empty', ':not-empty'],
+};
+const ARRAYS = new Set(['list', 'links', 'files']);
+export type Filter = { field: FieldSpec; op: Op; value: string | number | boolean | null };
+
+const columnsOf = (spec: TypeSpec) => spec.fields.map((f) => f.name).join(', ');
+const an = (w: string) => `${/^[aeiou]/.test(w) ? 'an' : 'a'} ${w}`;
+
+/**
+ * One filter, written like year>=2020, name~privacy, where=k3j9p2m7qx, summary:empty. "field=" with nothing after
+ * means empty, and "field!=" not empty. The value is read as the column's kind says, and refused when it can't be.
+ */
+export function parseFilter(spec: TypeSpec, raw: string): Filter {
+  const m = /^\s*([^\s=!<>~:]+)\s*(:empty|:not-empty|!=|<=|>=|=|<|>|~)([\s\S]*)$/.exec(raw);
+  if (!m) throw bad(`"${raw}" is not a filter; write it like name=value, with one of ${OPS.join(' ')}`);
+  const field = findField(spec, m[1]!);
+  if (!field || field.id === m[1]) throw bad(`${spec.name} has no column "${m[1]}"; its columns are ${columnsOf(spec)}`);
+  let op = m[2] as Op;
+  const text = m[3]!.trim();
+  if (op.startsWith(':') && text) throw bad(`"${raw}": ${op} takes no value`);
+  if (!text && op === '=') op = ':empty';
+  else if (!text && op === '!=') op = ':not-empty';
+  const ok = OPS_FOR[field.datatype] ?? [];
+  if (!ok.includes(op)) throw bad(`"${raw}": ${field.name} is ${an(field.datatype)} column; it takes ${ok.join(' ')}`);
+  if (op.startsWith(':')) return { field, op, value: null };
+  if (!text) throw bad(`"${raw}": say what to compare ${field.name} with`);
+  const no = (what: string) => bad(`"${raw}": ${field.name} is ${an(field.datatype)} column; "${text}" is not ${what}`);
+  let value: string | number | boolean = text;
+  switch (field.datatype) {
+    case 'number': case 'integer': {
+      const n = Number(text);
+      if (!Number.isFinite(n) || !/^[-+]?(\d+\.?\d*|\.\d+)(e[-+]?\d+)?$/i.test(text)) throw no('a number');
+      value = n;
+      break;
+    }
+    case 'boolean': {
+      const t = text.toLowerCase();
+      if (['true', 'yes', '1'].includes(t)) value = true;
+      else if (['false', 'no', '0'].includes(t)) value = false;
+      else throw no('true or false');
+      break;
+    }
+    case 'date': if (!isDate(text)) throw no('a date like 2026-12-07'); break;
+    case 'datetime': if (!/^\d{4}-\d{2}-\d{2}(T[\d:.]+(Z|[+-]\d{2}:?\d{2})?)?$/.test(text) || Number.isNaN(Date.parse(text))) throw no('a time like 2026-12-07T09:30:00Z'); break;
+    case 'link': case 'links': if (!ROW_ID.test(text)) throw no('a row id, ten characters like k3j9p2m7qx'); break;
+    case 'file': case 'files': if (!/^[0-9a-f]{64}$/.test(text)) throw no('a sha256, 64 characters 0-9 and a-f'); break;
+    case 'enum': if (!(field.options ?? []).includes(text)) throw no(`one of: ${(field.options ?? []).join(', ')}`); break;
+  }
+  return { field, op, value };
 }
 
-/** Live rows in every table with these words in any value, newest change first, each with its title. */
-export async function search(q: Q, words: string, opts: { limit?: number } = {}) {
+const likeOf = (s: string) => `%${s.replace(/[\\%_]/g, '\\$&')}%`;
+
+/** SQL for the filters and the sort, over a row's current values (h.fields_text). Every value is a parameter. */
+function filterSql(spec: TypeSpec, filters: Filter[], sort: string | undefined, params: unknown[]) {
+  const p = (v: unknown) => { params.push(v); return `$${params.length}`; };
+  // A column's value as jsonb, or NULL when the row has none.
+  const val = (f: FieldSpec) => `(SELECT b.text::jsonb FROM ds.blobs b WHERE b.hash = h.fields_text::jsonb ->> ${p(f.id)})`;
+  const typed = (f: FieldSpec, v: string) => {
+    switch (f.datatype) {
+      case 'number': case 'integer': return `(${v} #>> '{}')::numeric`;
+      case 'datetime': return `(${v} #>> '{}')::timestamptz`;
+      case 'boolean': return `(${v} #>> '{}')::boolean`;
+      default: return `((${v} #>> '{}') COLLATE "C")`;
+    }
+  };
+  const cast = (f: FieldSpec) => (f.datatype === 'number' || f.datatype === 'integer' ? '::numeric' : f.datatype === 'datetime' ? '::timestamptz' : f.datatype === 'boolean' ? '::boolean' : '::text');
+  const where: string[] = [];
+  for (const x of filters) {
+    const v = val(x.field);
+    if (x.op === ':empty') { where.push(`${v} IS NULL`); continue; }
+    if (x.op === ':not-empty') { where.push(`${v} IS NOT NULL`); continue; }
+    if (ARRAYS.has(x.field.datatype)) {
+      if (x.op === '~') where.push(`EXISTS (SELECT 1 FROM jsonb_array_elements_text(${v}) e WHERE e ILIKE ${p(likeOf(String(x.value)))})`);
+      else where.push(`${x.op === '!=' ? 'NOT ' : ''}COALESCE(${v} ? ${p(String(x.value))}, false)`);
+      continue;
+    }
+    if (x.op === '~') { where.push(`(${v} #>> '{}') ILIKE ${p(likeOf(String(x.value)))}`); continue; }
+    const cmp = `${typed(x.field, v)} ${x.op === '!=' ? '=' : x.op} ${p(x.value)}${cast(x.field)}`;
+    where.push(x.op === '!=' ? `(${cmp}) IS NOT TRUE` : cmp);
+  }
+  const nWhere = params.length;
+  let order = 'c.seq DESC, h.record';
+  if (sort) {
+    const desc = sort.startsWith('-');
+    const name = sort.replace(/^[-+]/, '');
+    const f = findField(spec, name);
+    if (!f || f.id === name) throw bad(`can't sort by "${name}": ${spec.name} has no such column; its columns are ${columnsOf(spec)}`);
+    if (ARRAYS.has(f.datatype)) throw bad(`can't sort by ${f.name}: it holds a list`);
+    order = `${typed(f, val(f))} ${desc ? 'DESC' : 'ASC'} NULLS LAST, h.record`;
+  }
+  return { where: where.length ? `AND ${where.join(' AND ')}` : '', order, nWhere };
+}
+
+/**
+ * A table's live rows, newest change first, or sorted by a column (sort=year, or -year for the largest first),
+ * only those that match every filter (parseFilter) and, with q, have those words in any value. A page holds at
+ * most MAX_PAGE rows; offset pages on, and next says where the next page starts (null on the last).
+ */
+export async function rows(q: Q, table: string, opts: { q?: string; limit?: number; offset?: number; where?: string[]; sort?: string } = {}) {
+  const t = await tableOf(q, table);
+  const limit = Math.min(Math.max(opts.limit ?? 100, 1), MAX_PAGE);
+  const offset = Math.max(opts.offset ?? 0, 0);
+  if (!Number.isSafeInteger(limit) || !Number.isSafeInteger(offset)) throw bad('limit and offset are whole numbers');
+  if ((opts.where?.length ?? 0) > 20) throw bad('at most 20 filters');
+  const filters = (opts.where ?? []).map((w) => parseFilter(t.spec, w));
+  const params: unknown[] = [t.id, opts.q?.trim() ? likeOf(opts.q.trim()) : null];
+  const f = filterSql(t.spec, filters, opts.sort || undefined, params);
+  const from = `FROM (SELECT DISTINCT ON (record) record, version, type, op, fields_text, commit_seq FROM ds.versions
+        WHERE type = $1 ORDER BY record, version DESC) h JOIN ds.commits c ON c.seq = h.commit_seq
+      WHERE h.op = 'put' AND ($2::text IS NULL OR EXISTS (SELECT 1 FROM jsonb_each_text(h.fields_text::jsonb) f JOIN ds.blobs b ON b.hash = f.value WHERE b.text ILIKE $2)) ${f.where}`;
+  const total = Number((await q.query<{ n: string }>(`SELECT count(*) AS n ${from}`, params.slice(0, f.nWhere))).rows[0]!.n);
+  const r = await q.query<{ record: string; version: number; fields_text: string; at: Date }>(
+    `SELECT h.record, h.version, h.fields_text, c.at ${from} ORDER BY ${f.order} LIMIT ${limit} OFFSET ${offset}`, params);
+  const out = [];
+  for (const x of r.rows) out.push({ id: x.record, version: x.version, changed_at: x.at.toISOString(), fields: await values(q, x.fields_text, t.spec) });
+  return { table: t.spec.name, total, offset, rows: out, next: offset + out.length < total ? offset + out.length : null };
+}
+
+/** Live rows in every table (or one) with these words in any value, newest change first, each with its title. */
+export async function search(q: Q, words: string, opts: { limit?: number; table?: string } = {}) {
   const w = words.trim();
   if (w.length < 2) throw bad('search for at least 2 characters');
   if (w.length > 200) throw bad('search for at most 200 characters');
   const limit = Math.min(Math.max(opts.limit ?? 50, 1), 200);
-  const like = `%${w.replace(/[\\%_]/g, '\\$&')}%`;
+  const type = opts.table ? (await tableOf(q, opts.table)).id : null;
   const r = await q.query<{ record: string; version: number; type: string; fields_text: string; at: Date }>(
     `SELECT h.record, h.version, h.type, h.fields_text, c.at FROM (SELECT DISTINCT ON (record) record, version, type, op, fields_text, commit_seq FROM ds.versions
-        ORDER BY record, version DESC) h JOIN ds.commits c ON c.seq = h.commit_seq
+        WHERE ($3::text IS NULL OR type = $3) ORDER BY record, version DESC) h JOIN ds.commits c ON c.seq = h.commit_seq
       WHERE h.op = 'put' AND EXISTS (SELECT 1 FROM jsonb_each_text(h.fields_text::jsonb) f JOIN ds.blobs b ON b.hash = f.value WHERE b.text ILIKE $1)
-      ORDER BY c.seq DESC, h.record LIMIT $2`, [like, limit]);
+      ORDER BY c.seq DESC, h.record LIMIT $2`, [likeOf(w), limit, type]);
   const all = await specs(q);
   const out = [];
   for (const x of r.rows) {
