@@ -275,15 +275,23 @@ test('update: replaces the installed file with the current one, and says old -> 
   assert.match(fromRepo.stderr, /runs from a copy of the repository .*; update it with git pull/);
 });
 
-test('a newer version is noticed once a day, on stderr, never with --json', async () => {
+test('a newer version is noticed once a day and installed by itself, on stderr, never with --json', async () => {
   const old = join(home, 'old-mosaic.mjs');
-  writeFileSync(old, readFileSync(CLI, 'utf8').replace(`const VERSION = '${VERSION}';`, "const VERSION = '0.0.1';"));
+  const oldText = readFileSync(CLI, 'utf8').replace(`const VERSION = '${VERSION}';`, "const VERSION = '0.0.1';");
+  writeFileSync(old, oldText);
   const h = join(home, 'notice-home');
   const on = { MOSAIC_NO_UPDATE_CHECK: '' };
   const first = await mosaic(['tables'], { cli: old, home: h, env: on });
   assert.equal(first.code, 0, first.stderr);
-  assert.equal(first.stderr, `mosaic ${VERSION} is out (you have 0.0.1): run mosaic update\n`);
+  assert.equal(first.stderr, `Updated mosaic to ${VERSION}\n`);
   assert.match(first.stdout, /^laws /m);
+  assert.ok(readFileSync(old).equals(readFileSync(CLI)));
+  // Told not to, it only says a newer one is out.
+  const off = join(home, 'notice-off');
+  writeFileSync(old, oldText);
+  const said = await mosaic(['tables'], { cli: old, home: off, env: { ...on, MOSAIC_NO_UPDATE: '1' } });
+  assert.equal(said.stderr, `mosaic ${VERSION} is out (you have 0.0.1): run mosaic update\n`);
+  assert.equal(readFileSync(old, 'utf8'), oldText);
   const second = await mosaic(['tables'], { cli: old, home: h, env: on });
   assert.equal(second.stderr, '', 'once a day');
   const h2 = join(home, 'notice-json');
