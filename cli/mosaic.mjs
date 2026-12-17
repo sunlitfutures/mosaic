@@ -13,7 +13,7 @@ import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
-const VERSION = '0.6.0';
+const VERSION = '0.6.1';
 const DEFAULT_URL = 'https://mosaic.sunlitfutures.com';
 const STATES = ['open', 'merged', 'accepted', 'rejected', 'withdrawn', 'declined', 'closed'];
 
@@ -1790,7 +1790,11 @@ function updateCheck(ctx) {
       const r = await fetch(`${ctx.url}/api/cli/version`, { signal: ac.signal, headers: { 'x-mosaic-client': `mosaic-cli/${VERSION}`, 'user-agent': `mosaic-cli/${VERSION}` } });
       const v = r.ok ? (await r.json()).version : null;
       note(typeof v === 'string' ? v : null);
-      return typeof v === 'string' && /^\d+\.\d+\.\d+$/.test(v) && newer(v, VERSION) ? `mosaic ${v} is out (you have ${VERSION}): run mosaic update` : null;
+      if (!(typeof v === 'string' && /^\d+\.\d+\.\d+$/.test(v) && newer(v, VERSION))) return null;
+      const hint = `mosaic ${v} is out (you have ${VERSION}): run mosaic update`;
+      // Update itself, unless told not to or run from a copy of the repository. A failed update only says so.
+      if (process.env.MOSAIC_NO_UPDATE === '1' || fromRepo()) return hint;
+      return { pending: install(ctx).then((r) => (r.updated ? `Updated mosaic to ${r.to}` : null), () => hint) };
     } catch {
       note(null);
       return null;
@@ -1802,19 +1806,30 @@ function updateCheck(ctx) {
 /** Where this program is: the file the installer put in place, or a copy of the repository. */
 const selfFile = () => fileURLToPath(import.meta.url);
 
+const fromRepo = () => existsSync(join(dirname(selfFile()), '..', '.git'));
+
 async function update(ctx) {
   const file = selfFile();
-  if (existsSync(join(dirname(file), '..', '.git'))) throw new Fail(`this mosaic runs from a copy of the repository (${file}); update it with git pull`);
+  if (fromRepo()) throw new Fail(`this mosaic runs from a copy of the repository (${file}); update it with git pull`);
+  const r = await install(ctx);
+  if (!r.updated) {
+    if (ctx.json) return printJson({ updated: false, version: VERSION, latest: r.latest, file });
+    return out(`mosaic ${VERSION} is the newest${r.latest !== VERSION ? ` (${ctx.url} has ${r.latest})` : ''}; nothing to do.`);
+  }
+  if (ctx.json) return printJson({ updated: true, from: VERSION, to: r.to, file });
+  out(`Updated mosaic ${VERSION} -> ${r.to} (${file})`);
+}
+
+/** Put the newest command line in place of this file, in one step, once it parses and runs. Throws Fail and changes nothing when it can't. */
+async function install(ctx) {
+  const file = selfFile();
   let r;
   try { r = await fetch(`${ctx.url}/cli/mosaic.mjs`, { headers: { 'x-mosaic-client': `mosaic-cli/${VERSION}`, 'user-agent': `mosaic-cli/${VERSION}` } }); }
   catch (e) { throw new Fail(`can't reach ${ctx.url}: ${e.cause?.code || e.cause?.message || e.message}`); }
   const text = r.ok ? await r.text() : '';
   const latest = /^const VERSION = '(\d+\.\d+\.\d+)';$/m.exec(text)?.[1];
   if (!r.ok || !text.startsWith('#!/usr/bin/env node') || !latest) throw new Fail(`${ctx.url}/cli/mosaic.mjs is not the mosaic command line (${r.status}); nothing was changed`);
-  if (!newer(latest, VERSION)) {
-    if (ctx.json) return printJson({ updated: false, version: VERSION, latest, file });
-    return out(`mosaic ${VERSION} is the newest${latest !== VERSION ? ` (${ctx.url} has ${latest})` : ''}; nothing to do.`);
-  }
+  if (!newer(latest, VERSION)) return { updated: false, latest };
   // The new file goes beside the old one, is checked, and then takes its place in one step.
   const tmp = join(dirname(file), `.mosaic-${process.pid}.mjs`);
   try {
@@ -1830,8 +1845,7 @@ async function update(ctx) {
     throw new Fail(`can't replace ${file}: ${e.code === 'EACCES' || e.code === 'EPERM' ? 'permission denied; run the install script again' : e.message}`);
   }
   try { writeFileSync(checkFile_(), `${JSON.stringify({ url: ctx.url, checked_at: new Date().toISOString(), latest })}\n`); } catch { /* fine */ }
-  if (ctx.json) return printJson({ updated: true, from: VERSION, to: latest, file });
-  out(`Updated mosaic ${VERSION} -> ${latest} (${file})`);
+  return { updated: true, to: latest, latest };
 }
 
 // ---- help and running ------------------------------------------------------------------------------------------
@@ -1906,7 +1920,8 @@ async function main(argv) {
   const check = ctx.json || name === 'update' || process.env.MOSAIC_NO_UPDATE_CHECK ? null : updateCheck(ctx);
   try {
     await cmd.run(ctx, positionals, flags);
-    const line = check && await Promise.race([check.run, new Promise((ok) => setTimeout(ok, 500, null).unref())]);
+    let line = check && await Promise.race([check.run, new Promise((ok) => setTimeout(ok, 500, null).unref())]);
+    if (line?.pending) line = await Promise.race([line.pending, new Promise((ok) => setTimeout(ok, 20_000, null).unref())]);
     if (line) process.stderr.write(`${line}\n`);
   } finally { check?.stop(); }
 }
