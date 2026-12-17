@@ -8,6 +8,7 @@
 //   {op:"type_edit", type, name?, description?}
 //   {op:"field_add", type, name, description, datatype, required?, options?, to?}
 //   {op:"field_edit", type, field, name?, description?, datatype?, required?, options?, to?}
+//   {op:"field_remove", type, field, base}                take a column off; its values stay in history
 //   {op:"put", type, fields:{column: value}, key?}       a new row; key names it for later ops as "$key"
 //   {op:"put", record, base, fields:{column: value}}     a new version of a row; null clears a column
 //   {op:"delete", record, base}
@@ -19,7 +20,7 @@ import { canon, sha } from './canon.ts';
 import { bad, MosaicError } from './errors.ts';
 import { shortId, ROW_ID } from './ids.ts';
 import {
-  checkUniqueNames, editField, editType, filesIn, findField, isLinkType, lookAlikes, MAX_VALUE, newField, newType, pointsAt, valueProblem, type TypeSpec,
+  checkUniqueNames, editField, editType, removeField, filesIn, findField, isLinkType, lookAlikes, MAX_VALUE, newField, newType, pointsAt, valueProblem, type TypeSpec,
 } from './schema.ts';
 
 /** One lock for every write, so commits go on the chain one at a time. */
@@ -343,7 +344,8 @@ async function applyOne(w: Work, raw: unknown, where: string) {
         break;
       }
       case 'field_edit': { const t = w.type(op.type, where); checkTypeBase(op, t, where); w.touchType(t, editField(t.spec, op, where)); break; }
-      default: throw bad(`${where}: unknown op "${String(op.op)}" (put, delete, restore, type_add, type_edit, field_add, field_edit)`);
+      case 'field_remove': { const t = w.type(op.type, where); checkTypeBase(op, t, where); w.touchType(t, removeField(t.spec, op, where)); break; }
+      default: throw bad(`${where}: unknown op "${String(op.op)}" (put, delete, restore, type_add, type_edit, field_add, field_edit, field_remove)`);
     }
 }
 

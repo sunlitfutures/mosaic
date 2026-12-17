@@ -38,6 +38,8 @@ export type TypeSpec = {
   /** What one row of this table is, in plain words. Required. */
   description: string;
   fields: FieldSpec[];
+  /** Columns taken off the table. Their values stay in the rows' history; they no longer show or take values. */
+  removed?: FieldSpec[];
 };
 
 const NAME = /^[a-z][a-z0-9_]{0,62}$/;
@@ -316,6 +318,21 @@ export function editField(t: TypeSpec, op: In, where: string): TypeSpec {
   const next = { ...t, fields: t.fields.map((x) => (x.id === f.id ? g : x)) };
   checkUniqueNames(next);
   return next;
+}
+
+/** Take a column off a table. Its values stay in every row version already written; new versions leave it out. */
+export function removeField(t: TypeSpec, op: In, where: string): TypeSpec {
+  const key = typeof op.field === 'string' ? op.field : '';
+  const f = findField(t, key);
+  if (!f) throw bad(`${where}: table ${t.name} has no column "${key}"`);
+  if (t.fields.length === 1) throw bad(`${where}: ${f.name} is the only column of ${t.name}; a table keeps at least one`);
+  for (const k of Object.keys(op)) if (!['op', 'type', 'field', 'base'].includes(k)) throw bad(`${where}: unknown "${k}"`);
+  return { ...t, fields: t.fields.filter((x) => x.id !== f.id), removed: [...(t.removed ?? []), f] };
+}
+
+/** A column's name by its id, including a removed one, for reading history. */
+export function fieldName(t: TypeSpec, id: string): string {
+  return (t.fields.find((f) => f.id === id) ?? t.removed?.find((f) => f.id === id))?.name ?? id;
 }
 
 export function editType(t: TypeSpec, op: In, where: string): TypeSpec {

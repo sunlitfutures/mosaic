@@ -10,7 +10,7 @@ import { bad, MosaicError } from './errors.ts';
 import { ROW_ID } from './ids.ts';
 import { pointingAt } from './record.ts';
 import { hiddenAt, hiddenProposals, hiddenValues, marker, note, scrubber, type Hidden } from './redact.ts';
-import { findField, isDate, type FieldSpec, type TypeSpec } from './schema.ts';
+import { fieldName, findField, isDate, type FieldSpec, type TypeSpec } from './schema.ts';
 import { stampsFor } from './stamps.ts';
 import { stampedBy } from './person-stamps.ts';
 
@@ -49,7 +49,9 @@ async function values(q: Q, fieldsText: string, spec: TypeSpec, mask?: { record:
   }
   const out: Record<string, unknown> = {};
   for (const [fid, h] of Object.entries(ids)) {
-    const name = spec.fields.find((f) => f.id === fid)?.name ?? fid;
+    // A removed column's value stays in the row's history but is no longer read.
+    const name = spec.fields.find((f) => f.id === fid)?.name;
+    if (!name) continue;
     const i = hide(fid, h);
     out[name] = i ? marker(i) : JSON.parse(texts.get(h)!);
   }
@@ -275,7 +277,7 @@ export async function history(q: Q, id: unknown) {
     const spec = all.get(x.type)!.spec;
     const now = x.op === 'put' ? (JSON.parse(x.fields_text) as Record<string, string>) : {};
     const changed = [...new Set([...Object.keys(prev), ...Object.keys(now)])].filter((k) => prev[k] !== now[k])
-      .map((fid) => spec.fields.find((f) => f.id === fid)?.name ?? fid);
+      .map((fid) => fieldName(spec, fid));
     // Everyone credited in the merge that made this version (a proposal's author and anyone whose suggestion went in).
     const authors = x.authors?.length ? x.authors : [{ person: x.person, name: x.name }];
     out.push({ version: x.version, op: x.op, changed, by: { person: x.person, name: x.name }, authors, proposal: x.proposal, at: x.at.toISOString(), why: why.get(x.seq) ?? x.message, commit: Number(x.seq) });

@@ -26,7 +26,7 @@ export type State = 'open' | 'merged' | 'accepted' | 'rejected' | 'withdrawn' | 
 type Op = Record<string, unknown>;
 type Q = pg.Pool | pg.PoolClient;
 
-const SCHEMA_OPS = new Set(['type_add', 'type_edit', 'field_add', 'field_edit']);
+const SCHEMA_OPS = new Set(['type_add', 'type_edit', 'field_add', 'field_edit', 'field_remove']);
 /** How long a new proposal waits after the account's last one, for now (the baseline level). */
 export const PROPOSAL_GAP_MS = 60_000;
 
@@ -65,7 +65,7 @@ async function rebase(c: Q, ops: Op[]): Promise<{ ops: Op[]; problems: Problem[]
   const problems: Problem[] = [];
   let types: { type: string; version: number; spec: TypeSpec }[] | null = null;
   for (const [i, op] of ops.entries()) {
-    if ((op.op === 'type_edit' || op.op === 'field_edit') && Number.isSafeInteger(op.base)) {
+    if ((op.op === 'type_edit' || op.op === 'field_edit' || op.op === 'field_remove') && Number.isSafeInteger(op.base)) {
       types ??= (await c.query<{ type: string; version: number; spec: string }>('SELECT DISTINCT ON (type) type, version, spec FROM ds.type_versions ORDER BY type, version DESC')).rows
         .map((x) => ({ type: x.type, version: x.version, spec: JSON.parse(x.spec) as TypeSpec }));
       const key = String(op.type);
