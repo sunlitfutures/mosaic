@@ -13,7 +13,7 @@ import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
-const VERSION = '0.5.0';
+const VERSION = '0.6.0';
 const DEFAULT_URL = 'https://mosaic.sunlitfutures.com';
 const STATES = ['open', 'merged', 'accepted', 'rejected', 'withdrawn', 'declined', 'closed'];
 
@@ -857,10 +857,66 @@ Source: https://leg.colorado.gov/bills/sb24-205"`,
       await openOne(ctx, message, [{ op: 'delete', record: id, base: row.version }], [], f);
     },
   },
+  schema: {
+    args: '<action> <table> [column] [value]', group: 'Propose', summary: 'Propose a change to a table or a column (add, rename, describe, retype, remove, restore)',
+    help: `Actions on a table:
+  add-table <table> --description "..." --columns '[{"name":..,"datatype":..,"description":..}]'
+  rename-table <table> <new name>         the old name keeps working
+  describe-table <table> "<what one row is>"
+  remove-table <table>                    once it has no rows and nothing links to it
+  restore-table <table>
+Actions on a column:
+  add-column <table> <column> <kind> --description "..." [--required] [--to <table>] [--choices a,b,c]
+  rename-column <table> <column> <new name>
+  describe-column <table> <column> "<what it means>"
+  retype-column <table> <column> <kind> [--to <table>] [--choices a,b,c]
+  choices <table> <column> a,b,c          a picklist's values
+  require <table> <column>  /  unrequire <table> <column>
+  remove-column <table> <column>          its values stay in every row's history
+  restore-column <table> <column>         its values come back where rows still hold them
+Kinds: text, number, integer, boolean, date, datetime, url, enum, list, link, links, file, files.
+Every action opens one proposal; -m says why. Nothing is ever erased: mosaic history shows the old versions.`,
+    options: { message: 'Why (required)', description: 'What a new table or column means', columns: 'A new table\'s columns, as JSON', required: 'A new column every row must have', to: 'The table a link column points at', choices: 'A picklist\'s values, comma separated', on: ON, accept: ACCEPT },
+    run: async (ctx, [action, table, col, value, ...rest], f) => {
+      if (!action || !table) throw usage('say what to change, like: mosaic schema remove-column person role -m "why"');
+      if (rest.length) throw usage('too many words; quote a value with spaces in it');
+      const message = needMessage(f, 'changes');
+      needKey(ctx);
+      const all = await get(ctx, 'tables?removed=1');
+      const find = (live) => all.find((x) => Boolean(x.spec.deleted) !== live && (x.name === table || x.id === table || x.spec.aliases.includes(table)));
+      const t = action === 'add-table' ? null : find(action !== 'restore-table');
+      if (action !== 'add-table' && !t) throw new Fail(`no ${action === 'restore-table' ? 'removed ' : ''}table "${table}"; mosaic tables lists them`);
+      const base = t?.version;
+      const need = (x, what) => { if (!x) throw usage(`${action} needs ${what}`); return x; };
+      const choices = () => f.choices ? f.choices.split(',').map((x) => x.trim()).filter(Boolean) : undefined;
+      const col1 = { type: t?.name, base, field: col };
+      let op;
+      switch (action) {
+        case 'add-table': op = { op: 'type_add', name: table, description: need(f.description, '--description'), fields: JSON.parse(need(f.columns, '--columns')) }; break;
+        case 'rename-table': op = { op: 'type_edit', type: t.name, base, name: need(col, 'the new name') }; break;
+        case 'describe-table': op = { op: 'type_edit', type: t.name, base, description: need(col, 'the description') }; break;
+        case 'remove-table': op = { op: 'type_remove', type: t.name, base }; break;
+        case 'restore-table': op = { op: 'type_restore', type: t.id, base }; break;
+        case 'add-column': op = { op: 'field_add', type: t.name, name: need(col, 'the column name'), datatype: need(value, 'the kind'), description: need(f.description, '--description'),
+          ...(f.required ? { required: true } : {}), ...(f.to ? { to: f.to } : {}), ...(choices() ? { options: choices() } : {}) }; break;
+        case 'rename-column': op = { op: 'field_edit', ...col1, name: need(value, 'the new name') }; break;
+        case 'describe-column': op = { op: 'field_edit', ...col1, description: need(value, 'the description') }; break;
+        case 'retype-column': op = { op: 'field_edit', ...col1, datatype: need(value, 'the kind'), ...(f.to ? { to: f.to } : {}), ...(choices() ? { options: choices() } : {}) }; break;
+        case 'choices': op = { op: 'field_edit', ...col1, options: need(value, 'the values').split(',').map((x) => x.trim()).filter(Boolean) }; break;
+        case 'require': op = { op: 'field_edit', ...col1, required: true }; break;
+        case 'unrequire': op = { op: 'field_edit', ...col1, required: false }; break;
+        case 'remove-column': op = { op: 'field_remove', ...col1 }; break;
+        case 'restore-column': op = { op: 'field_restore', ...col1 }; break;
+        default: throw usage(`no action "${action}"; mosaic schema --help lists them`);
+      }
+      if (op.op.startsWith('field_') && op.op !== 'field_add') need(col, 'the column');
+      await openOne(ctx, message, [op], [], f);
+    },
+  },
   propose: {
     args: '', group: 'Propose', summary: 'Open a proposal from a changes file',
     help: `A changes file is a list of changes, or {"message": "...", "changes": [...]}. The changes are type_add,
-type_edit, field_add, field_edit, field_remove, put (a new row, or a new version of one with "record" and "base"), delete and
+type_edit, type_remove, type_restore, field_add, field_edit, field_remove, field_restore, put (a new row, or a new version of one with "record" and "base"), delete and
 restore. mosaic propose --example prints one built from Mosaic's tables as they are now.
 A proposal is kept even when its checks fail; fix it with mosaic edit <num>.
 --attach text=law.pdf uploads law.pdf and sets the file column text of the one new row or edit in the file to it;
@@ -1632,7 +1688,10 @@ function changeLines(c, all = [], files = {}, comments = []) {
       : op === 'field_add' ? `new column ${rest.name} in ${rest.type}: ${rest.datatype}, ${rest.description}`
         : op === 'type_edit' ? `change table ${rest.type}: ${JSON.stringify(rest)}`
           : op === 'field_edit' ? `change column ${rest.field} in ${rest.type}: ${JSON.stringify(rest)}`
-            : op === 'field_remove' ? `remove column ${rest.field} from ${rest.type} (its values stay in history)` : JSON.stringify(c.raw ?? c);
+            : op === 'field_remove' ? `remove column ${rest.field} from ${rest.type} (its values stay in history)`
+              : op === 'field_restore' ? `restore column ${rest.field} in ${rest.type}`
+                : op === 'type_remove' ? `remove table ${rest.type} (its rows' history stays)`
+                  : op === 'type_restore' ? `restore table ${rest.type}` : JSON.stringify(c.raw ?? c);
   }
   const said = (x) => `> ${x.by.name}, ${when(x.at)}, comment:${x.id}${x.note ?? ''}: ${x.body.replace(/\n/g, '\n           ')}`;
   const lines = [head, ...comments.filter((x) => !x.column || !(c.fields ?? []).some((f) => f.column === x.column)).map((x) => `   ${said(x)}`)];
@@ -1812,6 +1871,7 @@ const OPTIONS = {
   where: { type: 'string', multiple: true }, sort: { type: 'string' }, fields: { type: 'string' }, all: { type: 'boolean' }, format: { type: 'string' },
   by: { type: 'string' }, table: { type: 'string' },
   item: { type: 'string' }, reason: { type: 'string' }, columns: { type: 'string' }, flag: { type: 'string' }, after: { type: 'string' }, accept: { type: 'boolean' }, on: { type: 'string' },
+  description: { type: 'string' }, required: { type: 'boolean' }, to: { type: 'string' }, choices: { type: 'string' },
   'no-wait': { type: 'boolean' }, name: { type: 'string' }, 'with-key': { type: 'boolean' },
   attach: { type: 'string', multiple: true }, output: { type: 'string', short: 'o' },
 };

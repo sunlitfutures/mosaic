@@ -24,17 +24,17 @@ async function specs(q: Q): Promise<Map<string, { version: number; spec: TypeSpe
 }
 
 async function tableOf(q: Q, key: string): Promise<{ id: string; spec: TypeSpec }> {
-  for (const [id, t] of await specs(q)) if (id === key || t.spec.name === key || t.spec.aliases.includes(key)) return { id, spec: t.spec };
+  for (const [id, t] of await specs(q)) if (!t.spec.deleted && (id === key || t.spec.name === key || t.spec.aliases.includes(key))) return { id, spec: t.spec };
   throw bad(`no table "${key}"`);
 }
 
-/** Every table with what it means and how many live rows it has. */
-export async function tables(q: Q): Promise<Table[]> {
+/** Every table with what it means and how many live rows it has; with removed, the removed ones too. */
+export async function tables(q: Q, opts: { removed?: boolean } = {}): Promise<Table[]> {
   const all = await specs(q);
   const counts = await q.query<{ type: string; n: string }>(
     `SELECT type, count(*) AS n FROM (SELECT DISTINCT ON (record) record, type, op FROM ds.versions ORDER BY record, version DESC) h WHERE op = 'put' GROUP BY type`);
   const n = new Map(counts.rows.map((x) => [x.type, Number(x.n)]));
-  return [...all].map(([id, t]) => ({ id, name: t.spec.name, description: t.spec.description, version: t.version, rows: n.get(id) ?? 0, spec: t.spec }))
+  return [...all].filter(([, t]) => opts.removed || !t.spec.deleted).map(([id, t]) => ({ id, name: t.spec.name, description: t.spec.description, version: t.version, rows: n.get(id) ?? 0, spec: t.spec }))
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 

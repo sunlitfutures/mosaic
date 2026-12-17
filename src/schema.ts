@@ -40,6 +40,8 @@ export type TypeSpec = {
   fields: FieldSpec[];
   /** Columns taken off the table. Their values stay in the rows' history; they no longer show or take values. */
   removed?: FieldSpec[];
+  /** A removed table: its rows and versions stay in history, it takes no rows and is not listed. type_restore brings it back. */
+  deleted?: boolean;
 };
 
 const NAME = /^[a-z][a-z0-9_]{0,62}$/;
@@ -325,9 +327,22 @@ export function removeField(t: TypeSpec, op: In, where: string): TypeSpec {
   const key = typeof op.field === 'string' ? op.field : '';
   const f = findField(t, key);
   if (!f) throw bad(`${where}: table ${t.name} has no column "${key}"`);
-  if (t.fields.length === 1) throw bad(`${where}: ${f.name} is the only column of ${t.name}; a table keeps at least one`);
   for (const k of Object.keys(op)) if (!['op', 'type', 'field', 'base'].includes(k)) throw bad(`${where}: unknown "${k}"`);
   return { ...t, fields: t.fields.filter((x) => x.id !== f.id), removed: [...(t.removed ?? []), f] };
+}
+
+/** Bring a removed column back, with its id, so the values rows still hold in it show again. */
+export function restoreField(t: TypeSpec, op: In, where: string): TypeSpec {
+  const key = typeof op.field === 'string' ? op.field : '';
+  const gone = t.removed ?? [];
+  const f = [...gone].reverse().find((x) => x.id === key || x.name === key || x.aliases.includes(key));
+  if (!f) throw bad(`${where}: table ${t.name} has no removed column "${key}"${gone.length ? ` (removed: ${gone.map((x) => x.name).join(', ')})` : ''}`);
+  for (const k of Object.keys(op)) if (!['op', 'type', 'field', 'base'].includes(k)) throw bad(`${where}: unknown "${k}"`);
+  const rest = gone.filter((x) => x.id !== f.id);
+  const next: TypeSpec = { ...t, fields: [...t.fields, f] };
+  if (rest.length) next.removed = rest; else delete next.removed;
+  checkUniqueNames(next);
+  return next;
 }
 
 /** A column's name by its id, including a removed one, for reading history. */

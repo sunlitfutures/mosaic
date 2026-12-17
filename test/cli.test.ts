@@ -239,3 +239,18 @@ test('the install script puts a working mosaic command in ~/.local/bin', async (
   execFileSync('sh', ['-c', `curl -fsSL ${srv.base}/install | sh`], { env: { ...env, MOSAIC_BIN: bin, PATH: `${bin}:${env.PATH}` }, encoding: 'utf8' });
   assert.equal(execFileSync(join(bin, 'mosaic'), ['--version'], { env, encoding: 'utf8' }).trim(), readFileSync('cli/mosaic.mjs', 'utf8').match(/VERSION = '([^']+)'/)![1]);
 });
+
+test('schema: one command per table and column change, each a proposal', async () => {
+  const r = await mosaic(['schema', 'remove-column', 'laws', 'kind', '-m', 'Kinds belong in their own table'], { key: adminKey });
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /Opened #\d+/);
+  assert.match(r.stdout, /checks pass/);
+  const num = Number(/#(\d+)/.exec(r.stdout)![1]);
+  const p = JSON.parse((await mosaic(['proposal', String(num), '--json'])).stdout);
+  assert.equal(p.raw[0].op, 'field_remove');
+  assert.equal(p.raw[0].field, 'kind');
+  assert.equal(typeof p.raw[0].base, 'number');
+  assert.match((await mosaic(['schema', 'bogus', 'laws', '-m', 'x'], { key: adminKey })).stderr, /no action "bogus"/);
+  assert.match((await mosaic(['schema', 'remove-table', 'nope', '-m', 'x'], { key: adminKey })).stderr, /no table "nope"/);
+  assert.match((await mosaic(['schema', 'rename-column', 'laws', 'kind', '-m', 'x'], { key: adminKey })).stderr, /needs the new name/);
+});

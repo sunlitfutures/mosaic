@@ -9,6 +9,9 @@
 //   {op:"field_add", type, name, description, datatype, required?, options?, to?}
 //   {op:"field_edit", type, field, name?, description?, datatype?, required?, options?, to?}
 //   {op:"field_remove", type, field, base}                take a column off; its values stay in history
+//   {op:"field_restore", type, field, base}               bring a removed column back, with the values rows still hold
+//   {op:"type_remove", type, base}                        take a table off once it has no rows and nothing links to it
+//   {op:"type_restore", type, base}                       bring a removed table back
 //   {op:"put", type, fields:{column: value}, key?}       a new row; key names it for later ops as "$key"
 //   {op:"put", record, base, fields:{column: value}}     a new version of a row; null clears a column
 //   {op:"delete", record, base}
@@ -20,7 +23,7 @@ import { canon, sha } from './canon.ts';
 import { bad, MosaicError } from './errors.ts';
 import { shortId, ROW_ID } from './ids.ts';
 import {
-  checkUniqueNames, editField, editType, removeField, filesIn, findField, isLinkType, lookAlikes, MAX_VALUE, newField, newType, pointsAt, valueProblem, type TypeSpec,
+  checkUniqueNames, editField, editType, removeField, restoreField, filesIn, findField, isLinkType, lookAlikes, MAX_VALUE, newField, newType, pointsAt, valueProblem, type TypeSpec,
 } from './schema.ts';
 
 /** One lock for every write, so commits go on the chain one at a time. */
@@ -114,13 +117,17 @@ export class Work {
     for (const row of r.rows) this.types.set(row.type, { id: row.type, head: row.version, spec: JSON.parse(row.spec), touched: false });
   }
 
-  /** A table by its id, name or an old name. */
-  type(key: unknown, where: string): TypeState {
+  /** A table by its id, name or an old name. A removed table is found only when asked for (deleted). */
+  type(key: unknown, where: string, deleted = false): TypeState {
     if (typeof key !== 'string' || !key) throw bad(`${where}: which table?`);
-    const all = [...this.types.values()];
-    const t = this.types.get(key) ?? all.find((x) => x.spec.name === key) ?? all.find((x) => x.spec.aliases.includes(key));
-    if (!t) throw bad(`${where}: no table "${key}" (tables: ${all.map((x) => x.spec.name).join(', ') || 'none yet'})`);
-    return t;
+    const find = (pool: TypeState[]) => pool.find((x) => x.id === key) ?? pool.find((x) => x.spec.name === key) ?? pool.find((x) => x.spec.aliases.includes(key));
+    const live = [...this.types.values()].filter((x) => !x.spec.deleted);
+    const gone = [...this.types.values()].filter((x) => x.spec.deleted);
+    const t = find(deleted ? gone : live);
+    if (t) return t;
+    if (!deleted && find(gone)) throw bad(`${where}: table "${key}" was removed; restore it first (type_restore)`);
+    if (deleted && find(live)) throw bad(`${where}: table "${key}" is not removed`);
+    throw bad(`${where}: no ${deleted ? 'removed ' : ''}table "${key}" (tables: ${(deleted ? gone : live).map((x) => x.spec.name).join(', ') || 'none'})`);
   }
 
   touchType(t: TypeState, spec: TypeSpec) {
@@ -132,6 +139,7 @@ export class Work {
   checkTypeNames() {
     const seen = new Map<string, string>();
     for (const t of this.types.values()) {
+      if (t.spec.deleted) continue;
       for (const n of [t.spec.name, ...t.spec.aliases]) {
         const had = seen.get(n);
         if (had && had !== t.id) throw bad(`the table name "${n}" is used twice`);
@@ -345,7 +353,18 @@ async function applyOne(w: Work, raw: unknown, where: string) {
       }
       case 'field_edit': { const t = w.type(op.type, where); checkTypeBase(op, t, where); w.touchType(t, editField(t.spec, op, where)); break; }
       case 'field_remove': { const t = w.type(op.type, where); checkTypeBase(op, t, where); w.touchType(t, removeField(t.spec, op, where)); break; }
-      default: throw bad(`${where}: unknown op "${String(op.op)}" (put, delete, restore, type_add, type_edit, field_add, field_edit, field_remove)`);
+      case 'field_restore': { const t = w.type(op.type, where); checkTypeBase(op, t, where); w.touchType(t, restoreField(t.spec, op, where)); break; }
+      case 'type_remove': case 'type_restore': {
+        const back = op.op === 'type_restore';
+        const t = w.type(op.type, where, back);
+        checkTypeBase(op, t, where);
+        for (const k of Object.keys(op)) if (!['op', 'type', 'base'].includes(k)) throw bad(`${where}: unknown "${k}"`);
+        const spec: TypeSpec = { ...t.spec };
+        if (back) delete spec.deleted; else spec.deleted = true;
+        w.touchType(t, spec);
+        break;
+      }
+      default: throw bad(`${where}: unknown op "${String(op.op)}" (put, delete, restore, type_add, type_edit, type_remove, type_restore, field_add, field_edit, field_remove, field_restore)`);
     }
 }
 
@@ -422,6 +441,22 @@ export async function pointingAt(q: pg.PoolClient | pg.Pool, id: string, opts: {
 
 export async function finish(w: Work): Promise<void> {
   const recs = [...w.recs.values()].filter((r) => r.touched);
+  // A removed table holds no live rows, and no live table's link column points at it.
+  for (const r of recs) if (r.op === 'put' && w.types.get(r.type)?.spec.deleted) w.fail(bad(`${await w.label(r)}: its table ${w.types.get(r.type)!.spec.name} is removed`), r.change);
+  for (const id of w.touchedTypes) {
+    const t = w.types.get(id)!;
+    if (t.spec.deleted) {
+      const left = (await untouchedOfType(w, id)).length;
+      if (left) w.fail(bad(`table ${t.spec.name} can't be removed while it has rows: ${left} left. Delete them first, in the same proposal or before.`));
+      for (const o of w.types.values()) {
+        if (o.spec.deleted || o.id === id) continue;
+        for (const f of o.spec.fields) if (isLinkType(f.datatype) && f.to === id) w.fail(bad(`table ${t.spec.name} can't be removed: ${o.spec.name}.${f.name} points at it. Change or remove that column first.`));
+      }
+    } else {
+      if (!t.spec.fields.length) w.fail(bad(`table ${t.spec.name} has no columns left; a table keeps at least one`));
+      for (const f of t.spec.fields) if (isLinkType(f.datatype) && f.to && w.types.get(f.to)?.spec.deleted) w.fail(bad(`table ${t.spec.name}: ${f.name} points at ${w.types.get(f.to)!.spec.name}, which is removed`));
+    }
+  }
   for (const r of recs) if (r.op === 'put') await checkRecord(w, r, w.touchedTypes.has(r.type));
   // Every other live row of a changed table must still fit it, or the change is refused.
   for (const id of w.touchedTypes) {

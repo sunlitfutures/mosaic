@@ -80,6 +80,15 @@ export function SchemaChange({ op, all }: { op: any; all: TableInfo[] }) {
   if (op.op === 'type_add') return <>{op.description ? <div className="text-muted-foreground border-b px-3 py-2 text-sm">{op.description}</div> : null}<Columns fields={op.fields ?? []} all={all} /></>;
   if (op.op === 'field_add') return <Columns fields={[op]} all={all} />;
   const t = specOf(all, op.type);
+  if (op.op === 'type_remove' || op.op === 'type_restore') {
+    const back = op.op === 'type_restore';
+    return <div className="px-3 py-2 text-sm">{back ? <Ins>{t?.name ?? op.type}</Ins> : <Del>{t?.name ?? op.type}</Del>}{t?.description ? <span className="text-muted-foreground"> · {t.description}</span> : null}
+      <div className="text-muted-foreground mt-1 text-[13px]">{back ? 'The table comes back with its columns. Its rows come back only if they are restored too.' : 'The table stops showing and taking rows. Every row version it had stays in history.'}</div></div>;
+  }
+  if (op.op === 'field_restore') {
+    return <div className="px-3 py-2 text-sm"><Ins>{op.field}</Ins>
+      <div className="text-muted-foreground mt-1 text-[13px]">The column comes back. Rows not edited since it was removed show their values in it again.</div></div>;
+  }
   if (op.op === 'field_remove') {
     const f: any = t?.fields.find((f) => f.name === op.field || (f.aliases || []).includes(op.field));
     return <div className="px-3 py-2 text-sm"><Del>{op.field}</Del>{f?.description ? <span className="text-muted-foreground"> · {f.description}</span> : null}
@@ -103,7 +112,7 @@ export function ChangeHead({ c, label }: { c: any; label?: string }) {
   if (c.op === 'put') return <span><b>Edit</b> {row(c.record, c.title)} <Tag>{c.table}</Tag> <span className="text-muted-foreground text-sm">from version {c.base ?? '?'}</span></span>;
   if (c.op === 'delete') return <span><b>Delete</b> {row(c.record, c.title ?? c.record)} <Tag>{c.table ?? ''}</Tag></span>;
   if (c.op === 'restore') return <span><b>Restore</b> {row(c.record, c.title ?? c.record)} to version {c.version}</span>;
-  const what = ({ type_add: 'New table', field_add: 'New column in', type_edit: 'Change table', field_edit: `Change column ${c.raw?.field ?? ''} in`, field_remove: `Remove column ${c.raw?.field ?? ''} from` } as Record<string, string>)[c.op] ?? 'Change';
+  const what = ({ type_add: 'New table', field_add: 'New column in', type_edit: 'Change table', field_edit: `Change column ${c.raw?.field ?? ''} in`, field_remove: `Remove column ${c.raw?.field ?? ''} from`, field_restore: `Restore column ${c.raw?.field ?? ''} in`, type_remove: 'Remove table', type_restore: 'Restore table' } as Record<string, string>)[c.op] ?? 'Change';
   return <span><b>{what}</b> <Tag>{c.table ?? ''}</Tag></span>;
 }
 

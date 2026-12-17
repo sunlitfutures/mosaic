@@ -368,7 +368,7 @@ await change(db, { person: 'u_ada', name: 'Ada' }, 'Start with places and laws',
 ]);
 ```
 
-The changes are `type_add`, `type_edit`, `field_add`, `field_edit`, `field_remove` (takes a column off; its values stay in every row's history), `put` (a new row, or a new version of one with `base`), `delete` and `restore`. Column types are `text`, `number`, `integer`, `boolean`, `date`, `datetime`, `url`, `enum` (a picklist), `list`, `link`, `links`, `file` and `files` (a sha256 from an upload, or several). `src/record.ts` has the details; `src/read.ts` reads tables, rows, history, differences, what links here, and the log.
+The changes are `type_add`, `type_edit`, `field_add`, `field_edit`, `field_remove` (takes a column off; its values stay in every row's history), `field_restore`, `type_remove` (a table with no rows that nothing links to), `type_restore`, `put` (a new row, or a new version of one with `base`), `delete` and `restore`. Column types are `text`, `number`, `integer`, `boolean`, `date`, `datetime`, `url`, `enum` (a picklist), `list`, `link`, `links`, `file` and `files` (a sha256 from an upload, or several). `src/record.ts` has the details; `src/read.ts` reads tables, rows, history, differences, what links here, and the log.
 
 ## Running the tests
 
