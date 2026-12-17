@@ -280,9 +280,15 @@ Everything that happens is kept in `ev.events`, append-only like the canon, so l
 
 ## Try the browse page
 
-`npm install`, then `node scripts/dev.ts`. It starts a throwaway database with a little example data and serves the page at http://localhost:8080. The admin account's password there is `admin-dev-only`. The page checks for new commits every few seconds and redraws, and reloads itself when the page's own code changes.
+The page is a React app in `web/` (Vite, TypeScript, Tailwind and [shadcn/ui](https://ui.shadcn.com) with its stock theme, light or dark as the device is set). The server serves what it builds, `web/dist`, as plain files.
 
-To run it against a real database: `DATABASE_URL=postgres://mosaic:...@host/mosaic node src/server.ts`, or build the `Dockerfile`. `scripts/admin-account.ts` makes the admin account (password on stdin). `scripts/seed-example.ts` fills an empty preview with example accounts and proposals in every state, and refuses to touch one that has any proposal.
+`npm install`, `npm run web` (builds the page), then `node scripts/dev.ts`. It starts a throwaway database with a little example data and serves the page at http://localhost:8080. The admin account's password there is `admin-dev-only`. `MOSAIC_EMPTY=1` starts it with no tables or proposals. The page checks for new commits every few seconds and redraws, and reloads itself when the page's own code changes.
+
+To work on the page, run `node scripts/dev.ts` and, in `web/`, `npm run dev`: Vite serves the page at http://localhost:5173 with changes showing as you save, and passes the API through to the server on 8080 (`API_PORT` to change it). `npm run check` in `web/` type-checks it.
+
+How it is laid out: `web/src/components/ui` holds the shadcn components, added with its CLI (`npx shadcn@latest add <name>`) and left as shadcn writes them; `web/src/components/mosaic` holds Mosaic's own components built on them (state badges, tables, diffs, proposal cards, the log entry, empty and error states, file links, redactions, form fields); `web/src/pages` the screens, by area; `web/src/app` the frame (header, account menu, routes, live updates). Addresses are hash routes (`#/t/laws`, `#/r/<id>`, `#/p/12`), so links keep working.
+
+To run it against a real database: `DATABASE_URL=postgres://mosaic:...@host/mosaic node src/server.ts` after `npm run web`, or build the `Dockerfile`, which builds the page too. `scripts/admin-account.ts` makes the admin account (password on stdin). `scripts/seed-example.ts` fills an empty preview with example accounts and proposals in every state, and refuses to touch one that has any proposal.
 
 ## How the record works
 

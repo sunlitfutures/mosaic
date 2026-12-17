@@ -6,7 +6,9 @@
   "bin": { "mosaic": "cli/mosaic.mjs" },
   "scripts": {
     "test": "node --test --test-concurrency=1 test/*.test.ts",
-    "check": "tsc -p tsconfig.json"
+    "check": "tsc -p tsconfig.json",
+    "web": "cd web && npm ci --include=dev && npm run build",
+    "dev": "node scripts/dev.ts"
   },
   "dependencies": {
     "pg": "^8.13.1"

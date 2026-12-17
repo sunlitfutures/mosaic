@@ -1,8 +1,7 @@
 // The page's diff: only what changed, counted in characters people see.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-await import('../public/diff.js');
-const { diff } = (globalThis as unknown as { mosaicDiff: { diff: (a: unknown, b: unknown) => { pieces: [string, string][]; added: number; removed: number } } }).mosaicDiff;
+import { diff } from '../web/src/lib/word-diff.js';
 
 const show = (d: { pieces: [string, string][] }) => d.pieces.map(([o, t]) => (o === '=' ? t : `${o === '-' ? '[-' : '{+'}${t}${o === '-' ? '-]' : '+}'}`)).join('');
 

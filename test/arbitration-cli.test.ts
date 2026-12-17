@@ -284,8 +284,48 @@ test('mosaic watch --json prints one line per event as it happens, and the agent
   now = JSON.stringify((await api(null, 'arbitration/log')).out);
   assert.doesNotMatch(now, /Quiet Street|Who wrote it/);
 
-  // The page has its own place in the header, and nothing on the server takes words for the agent.
-  const html = await (await fetch(`${srv.base}/`)).text();
-  assert.match(html, /<a href="#\/arbitration" data-nav="arbitration">Arbitration<\/a>/);
+  // The days it has entries on, for the page's calendar, counted in the reader's time zone, and one day's entries.
+  // 03:30 UTC two days ago is still the day before in New York.
+  const old = new Date(Date.now() - 2 * 86400_000);
+  old.setUTCHours(3, 30, 0, 0);
+  const oldUtc = old.toISOString().slice(0, 10);
+  const oldNy = new Date(old.getTime() - 5 * 3600_000).toISOString().slice(0, 10);
+  assert.equal((await api(adminKey, 'arbitration/log', { entries: [{ time: old.toISOString(), kind: 'text', text: 'An old step', run: 'r0', cost_usd: 0.25 }] })).status, 200);
+  const utc = (await api(null, 'arbitration/days?tz=UTC')).out as { day: string; entries: number }[];
+  const ny = (await api(null, 'arbitration/days?tz=America/New_York')).out as { day: string; entries: number }[];
+  assert.deepEqual([utc.at(-1)!.day, utc.at(-1)!.entries], [oldUtc, 1]);
+  assert.deepEqual([ny.at(-1)!.day, ny.at(-1)!.entries], [oldNy, 1]);
+  assert.deepEqual(utc.map((d) => d.day), [...utc.map((d) => d.day)].sort().reverse(), 'newest day first');
+  assert.deepEqual((await api(null, `arbitration/log?day=${oldNy}&tz=America/New_York`)).out.entries.map((e: { text: string }) => e.text), ['An old step']);
+  assert.equal((await api(null, `arbitration/log?day=${oldNy}`)).out.entries.length, 0, 'UTC when no time zone is given');
+  assert.equal((await api(null, `arbitration/log?day=${utc[0]!.day}&tz=UTC`)).out.entries.length, utc[0]!.entries);
+  assert.match((await api(null, 'arbitration/log?day=2026-02-30')).out.error, /day is a date like/);
+  assert.match((await api(null, 'arbitration/days?tz=Nowhere/City')).out.error, /tz is a time zone/);
+  assert.match((await api(null, 'arbitration/days?tz=%2B05:00')).out.error, /tz is a time zone/, 'offsets are refused: Postgres reads them backwards');
+
+  // Each day's summary: what Arbitration did, and what it cost. A turn that reports usage gives tokens in four parts
+  // and its own cost; a day with none says tokens weren't recorded (null) and takes its cost from the running totals.
+  const day0 = utc.find((d) => d.day === oldUtc) as unknown as { tokens: unknown; cost_usd: number };
+  assert.deepEqual([day0.tokens, day0.cost_usd], [null, 0.25]);
+  const usage = { input: 1200, cache_write: 3000, cache_read: 45000, output: 800, cost_usd: 0.0731 };
+  const turn = await api(adminKey, 'arbitration/log', { entries: [
+    { kind: 'system', text: 'Turn done', run: 'r2', usage },
+    { kind: 'system', text: 'Turn done', run: 'r2', usage: { input: 10, output: 5, cost_usd: 0.002 } },
+  ] });
+  assert.equal(turn.status, 200, JSON.stringify(turn.out));
+  const now2 = (await api(null, 'arbitration/log?limit=2')).out.entries;
+  assert.deepEqual(now2[0].usage, usage, 'usage is kept as sent');
+  const today = ((await api(null, 'arbitration/days?tz=UTC')).out as { day: string; tokens: Record<string, number>; cost_usd: number; did: { reviewed: number; commented: number } }[])[0]!;
+  assert.deepEqual(today.tokens, { input: 1210, cache_write: 3000, cache_read: 45000, output: 805, total: 50015 });
+  assert.equal(today.cost_usd, Math.round((0.0751 + 0.42) * 1e6) / 1e6, 'usage costs, plus the running total of a run that never reported usage');
+  assert.deepEqual(Object.keys(today.did).sort(), ['commented', 'fixed', 'flags', 'merged', 'rejected', 'reviewed']);
+  assert.ok(today.did.reviewed >= 1 && today.did.commented >= 1, JSON.stringify(today.did));
+  assert.match((await api(adminKey, 'arbitration/log', { entries: [{ kind: 'system', text: 'x', usage: { input: -1 } }] })).out.error, /entry 1: usage\.input is a count of tokens/);
+  assert.match((await api(adminKey, 'arbitration/log', { entries: [{ kind: 'system', text: 'x', usage: 'lots' }] })).out.error, /entry 1: usage is/);
+
+  // The page is served from its build, or says plainly that it isn't built; nothing on the server takes words for the agent.
+  const page = await fetch(`${srv.base}/`);
+  if (page.status === 200) assert.match(await page.text(), /<div id="root"><\/div>/);
+  else assert.deepEqual([page.status, await page.text()], [503, 'The page is not built: run npm run web']);
   for (const path of ['arbitration/message', 'arbitration/steer', 'arbitration/log/1']) assert.equal((await api(adminKey, path, { text: 'hello' })).status, 404, path);
 });
