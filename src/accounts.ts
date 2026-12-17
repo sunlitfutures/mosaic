@@ -33,25 +33,27 @@ function checkNew(username: unknown, name: unknown, password: unknown) {
   if (typeof password !== 'string' || password.length < 8 || password.length > 200) throw bad('a password is at least 8 characters');
 }
 
-type SignupIn = { username?: unknown; name?: unknown; password?: unknown; first_name?: unknown; last_name?: unknown; phone?: unknown; photo?: unknown; email?: unknown };
+type SignupIn = { username?: unknown; name?: unknown; password?: unknown; first_name?: unknown; last_name?: unknown; photo?: unknown; email?: unknown };
+
+const EMAIL_NEEDED = 'your email is needed; it is never shown to anyone else';
+const EMAIL_TAKEN = 'that email is already used by another account';
 
 /**
- * A new account. With profile (what the sign-up page sends), it needs a first and last name, a profile photo and a
- * phone number, and an email may come later; without it (the admin account, tests, example data), just a name.
+ * A new account. With profile (what the sign-up page sends), it needs a first and last name, a profile photo and an
+ * email; without it (the admin account, tests, example data), just a name.
  */
 export async function signup(p: pg.Pool, input: SignupIn, opts: { admin?: boolean; profile?: boolean } = {}): Promise<Account> {
-  let first: string | null = null, last: string | null = null, phone: string | null = null, email: string | null = null;
+  let first: string | null = null, last: string | null = null, email: string | null = null;
   let photo: { mime: string; bytes: Buffer } | null = null;
   let name = input.name;
   if (opts.profile) {
     first = personName(input.first_name, 'first name');
     last = personName(input.last_name, 'last name');
     name = `${first} ${last}`;
-    phone = parsePhone(input.phone);
-    if (!phone) throw bad('your phone number is needed: you verify it with a code we text you');
     photo = parsePhoto(input.photo);
     if (!photo) throw bad('add a profile photo of yourself');
     email = parseEmail(input.email);
+    if (!email) throw bad(EMAIL_NEEDED);
   }
   checkNew(input.username, name, input.password);
   const username = String(input.username).trim().toLowerCase();
@@ -59,15 +61,15 @@ export async function signup(p: pg.Pool, input: SignupIn, opts: { admin?: boolea
   try {
     await c.query('BEGIN');
     const r = await c.query<Account>(
-      'INSERT INTO acct.accounts (id, username, name, pass, admin, first_name, last_name, phone, email) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id, username, name, admin',
-      [`u_${shortId()}`, username, String(name).trim(), await makePass(String(input.password)), opts.admin ?? false, first, last, phone, email]);
+      'INSERT INTO acct.accounts (id, username, name, pass, admin, first_name, last_name, email) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id, username, name, admin',
+      [`u_${shortId()}`, username, String(name).trim(), await makePass(String(input.password)), opts.admin ?? false, first, last, email]);
     const a = row(r.rows[0]!);
     if (photo) await c.query('INSERT INTO acct.photos (account, mime, bytes) VALUES ($1, $2, $3)', [a.id, photo.mime, photo.bytes]);
     await c.query('COMMIT');
     return a;
   } catch (e) {
     await c.query('ROLLBACK').catch(() => {});
-    if ((e as { code?: string }).code === '23505') throw new MosaicError(409, `the username "${username}" is taken`);
+    if ((e as { code?: string }).code === '23505') throw new MosaicError(409, (e as { constraint?: string }).constraint === 'accounts_email' ? EMAIL_TAKEN : `the username "${username}" is taken`);
     throw e;
   } finally {
     c.release();
@@ -80,17 +82,6 @@ function personName(v: unknown, what: string): string {
   if (typeof v !== 'string' || !v.trim()) throw bad(`your ${what} is needed: it shows with everything you do`);
   if (v.trim().length > 60) throw bad(`a ${what} is at most 60 characters`);
   return v.trim().replace(/\s+/g, ' ');
-}
-
-/** A phone number as +<country><number>. Ten digits are taken as a US number. Null when blank. */
-export function parsePhone(v: unknown): string | null {
-  if (v === undefined || v === null || (typeof v === 'string' && !v.trim())) return null;
-  if (typeof v !== 'string') throw bad('a phone number is text, like +1 555 123 4567');
-  const plus = v.trim().startsWith('+');
-  const digits = v.replace(/[^0-9]/g, '');
-  const out = plus ? `+${digits}` : digits.length === 10 ? `+1${digits}` : digits.length === 11 && digits.startsWith('1') ? `+${digits}` : '';
-  if (!/^\+[1-9][0-9]{7,14}$/.test(out)) throw bad('that doesn’t look like a phone number; include the country code if it isn’t a US number, like +44 20 7946 0958');
-  return out;
 }
 
 function parseEmail(v: unknown): string | null {
@@ -114,38 +105,40 @@ export function parsePhoto(v: unknown): { mime: string; bytes: Buffer } | null {
   return { mime: real, bytes };
 }
 
-export type Profile = { first_name: string | null; last_name: string | null; email: string | null; phone: string | null; phone_verified: boolean; photo: boolean };
+export type Profile = { first_name: string | null; last_name: string | null; email: string | null; photo: boolean };
 
 /** An account's own profile, private fields included: only ever shown to that account. */
 export async function profile(p: pg.Pool, account: string): Promise<Profile> {
-  const r = await p.query<{ first_name: string | null; last_name: string | null; email: string | null; phone: string | null; phone_verified_at: Date | null; photo: boolean }>(
-    'SELECT first_name, last_name, email, phone, phone_verified_at, EXISTS (SELECT 1 FROM acct.photos WHERE account = a.id) AS photo FROM acct.accounts a WHERE id = $1', [account]);
+  const r = await p.query<Profile>(
+    'SELECT first_name, last_name, email, EXISTS (SELECT 1 FROM acct.photos WHERE account = a.id) AS photo FROM acct.accounts a WHERE id = $1', [account]);
   const x = r.rows[0];
   if (!x) throw new MosaicError(404, 'no such account');
-  return { first_name: x.first_name, last_name: x.last_name, email: x.email, phone: x.phone, phone_verified: x.phone_verified_at !== null, photo: x.photo };
+  return { first_name: x.first_name, last_name: x.last_name, email: x.email, photo: x.photo };
 }
 
-/** Change your own name, photo, phone or email. A new phone number needs verifying again. */
+/** Change your own name, photo or email. An email can be changed but not taken away. */
 export async function updateProfile(p: pg.Pool, account: string, input: SignupIn): Promise<Profile> {
   const now = await profile(p, account);
   const first = input.first_name !== undefined ? personName(input.first_name, 'first name') : now.first_name;
   const last = input.last_name !== undefined ? personName(input.last_name, 'last name') : now.last_name;
   const email = input.email !== undefined ? parseEmail(input.email) : now.email;
-  const phone = input.phone !== undefined ? parsePhone(input.phone) : now.phone;
-  if (input.phone !== undefined && !phone) throw bad('your phone number is needed: you verify it with a code we text you');
+  if (input.email !== undefined && !email) throw bad(EMAIL_NEEDED);
   const photo = input.photo !== undefined ? parsePhoto(input.photo) : null;
   if (input.photo !== undefined && !photo) throw bad('add a profile photo of yourself');
   const c = await p.connect();
   try {
     await c.query('BEGIN');
     await c.query(
-      `UPDATE acct.accounts SET first_name = $2, last_name = $3, email = $4, phone = $5,
-         name = CASE WHEN $2::text IS NOT NULL AND $3::text IS NOT NULL THEN $2 || ' ' || $3 ELSE name END,
-         phone_verified_at = CASE WHEN phone IS DISTINCT FROM $5 THEN NULL ELSE phone_verified_at END
-       WHERE id = $1`, [account, first, last, email, phone]);
+      `UPDATE acct.accounts SET first_name = $2, last_name = $3, email = $4,
+         name = CASE WHEN $2::text IS NOT NULL AND $3::text IS NOT NULL THEN $2 || ' ' || $3 ELSE name END
+       WHERE id = $1`, [account, first, last, email]);
     if (photo) await c.query('INSERT INTO acct.photos (account, mime, bytes) VALUES ($1, $2, $3) ON CONFLICT (account) DO UPDATE SET mime = $2, bytes = $3, at = now()', [account, photo.mime, photo.bytes]);
     await c.query('COMMIT');
-  } catch (e) { await c.query('ROLLBACK').catch(() => {}); throw e; } finally { c.release(); }
+  } catch (e) {
+    await c.query('ROLLBACK').catch(() => {});
+    if ((e as { code?: string }).code === '23505') throw new MosaicError(409, EMAIL_TAKEN);
+    throw e;
+  } finally { c.release(); }
   return profile(p, account);
 }
 
@@ -229,3 +222,72 @@ export async function keyAccount(p: pg.Pool, key: string): Promise<{ account: Ac
   return { account: row(x), key: { id: x.key_id, label: x.label } };
 }
 
+
+// ---- vouching (sql/08-vouches.sql) ----------------------------------------------------------------------------
+
+/** What an unvouched account hears when it tries to write to proposals, signed in or with a key. */
+export const NEED_VOUCH = 'to propose, suggest or comment you need a vouch from someone already vouched; share your page with someone who knows you';
+
+/** Whether an account is vouched: an admin account, or vouched for by a vouched account, by a vouch not taken back. */
+export async function isVouched(p: pg.Pool | pg.PoolClient, account: string): Promise<boolean> {
+  return (await p.query('SELECT 1 FROM acct.vouched WHERE account = $1', [account])).rowCount === 1;
+}
+
+/** Refuse an account that isn't vouched, with what to do about it. */
+export async function mustBeVouched(p: pg.Pool, account: string) {
+  if (!(await isVouched(p, account))) throw new MosaicError(403, NEED_VOUCH);
+}
+
+export type Person = { id: string; username: string; name: string; admin: boolean; photo: boolean; vouched: boolean; vouched_by: { id: string; name: string }[] };
+
+/** What anyone may read about an account: never its email. vouched_by lists the vouched accounts whose vouch stands. */
+export async function person(p: pg.Pool, id: string): Promise<Person> {
+  const r = await p.query<{ id: string; username: string; name: string; admin: boolean; photo: boolean }>(
+    'SELECT id, username, name, admin, EXISTS (SELECT 1 FROM acct.photos WHERE account = a.id) AS photo FROM acct.accounts a WHERE id = $1', [id]);
+  const a = r.rows[0];
+  if (!a) throw new MosaicError(404, 'no such account');
+  const by = await p.query<{ id: string; name: string }>(
+    `SELECT a.id, a.name FROM acct.vouches x JOIN acct.accounts a ON a.id = x.voucher
+      WHERE x.vouchee = $1 AND NOT EXISTS (SELECT 1 FROM acct.vouch_revokes r WHERE r.vouch = x.id)
+        AND x.voucher IN (SELECT account FROM acct.vouched) ORDER BY x.id`, [id]);
+  return { ...a, vouched: await isVouched(p, id), vouched_by: by.rows };
+}
+
+async function nameOf(p: pg.Pool, id: string): Promise<string> {
+  const r = await p.query<{ name: string }>('SELECT name FROM acct.accounts WHERE id = $1', [id]);
+  if (!r.rows[0]) throw new MosaicError(404, 'no such account');
+  return r.rows[0].name;
+}
+
+/** Vouch for someone: only a vouched account, never for itself, and once. */
+export async function vouch(p: pg.Pool, voucher: Account, vouchee: string): Promise<{ id: string; name: string; vouched: boolean }> {
+  const name = await nameOf(p, vouchee);
+  if (voucher.id === vouchee) throw bad('you can’t vouch for yourself');
+  if (!(await isVouched(p, voucher.id))) throw new MosaicError(403, 'only someone already vouched can vouch for others');
+  const had = await p.query<{ revoked: boolean }>(
+    'SELECT EXISTS (SELECT 1 FROM acct.vouch_revokes r WHERE r.vouch = x.id) AS revoked FROM acct.vouches x WHERE voucher = $1 AND vouchee = $2', [voucher.id, vouchee]);
+  if (had.rows[0]) throw new MosaicError(409, had.rows[0].revoked ? `your vouch for ${name} was taken back, so it can’t be given again` : `you already vouched for ${name}`);
+  try {
+    await p.query('INSERT INTO acct.vouches (voucher, vouchee) VALUES ($1, $2)', [voucher.id, vouchee]);
+  } catch (e) {
+    const code = (e as { code?: string }).code;
+    if (code === '23505') throw new MosaicError(409, `you already vouched for ${name}`);
+    if (code === '23514') throw new MosaicError(403, 'only someone already vouched can vouch for others');
+    throw e;
+  }
+  return { id: vouchee, name, vouched: await isVouched(p, vouchee) };
+}
+
+/**
+ * Take back every vouch for an account: admin accounts only. The vouches stay, with a revoke beside each. Anyone
+ * vouched only through this account loses their vouch too, unless another vouched account vouched for them.
+ */
+export async function revokeVouches(p: pg.Pool, by: Account, vouchee: string): Promise<{ id: string; name: string; revoked: number; vouched: boolean }> {
+  if (!by.admin) throw new MosaicError(403, 'only an admin account takes back a vouch');
+  const name = await nameOf(p, vouchee);
+  const r = await p.query(
+    `INSERT INTO acct.vouch_revokes (vouch, revoker) SELECT x.id, $2 FROM acct.vouches x
+      WHERE x.vouchee = $1 AND NOT EXISTS (SELECT 1 FROM acct.vouch_revokes r WHERE r.vouch = x.id)`, [vouchee, by.id]);
+  if (!r.rowCount) throw new MosaicError(404, `${name} has no vouch to take back`);
+  return { id: vouchee, name, revoked: r.rowCount, vouched: await isVouched(p, vouchee) };
+}

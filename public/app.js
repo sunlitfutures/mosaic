@@ -6,7 +6,7 @@ const live = document.getElementById('live');
 const acct = document.getElementById('acct');
 let tableSpecs = null;
 let head = null;
-let me = { current: null, accounts: [] };
+let me = { current: null, accounts: [], vouched: false };
 
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 async function api(path, body) {
@@ -142,7 +142,11 @@ const checksBadge = (c) => c == null ? '' : c.ok ? '<span class="badge b-pass">C
 // A person's photo, or their initials when they have none.
 const initials = (name) => esc(String(name || '?').split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0]).join('').toUpperCase());
 const avatar = (person, name, size = 24) => `<span class="avatar" style="width:${size}px;height:${size}px;font-size:${Math.round(size * 0.42)}px"><span>${initials(name)}</span>${person ? `<img src="/api/photo/${esc(person)}" alt="" loading="lazy" onerror="this.remove()">` : ''}</span>`;
-const needSignIn = () => `<div class="box">To propose, suggest or comment, <a href="#/signin">sign in</a> or <a href="#/signup">make an account</a>.</div>`;
+// Proposing, suggesting and commenting need an account that someone already vouched for.
+const canWrite = () => Boolean(me.current && me.vouched);
+const needSignIn = () => me.current
+  ? `<div class="box">To propose, suggest or comment you need a vouch from someone already vouched. Share <a href="#/people/${esc(me.current.id)}">your page</a> with someone who knows you.</div>`
+  : `<div class="box">To propose, suggest or comment, <a href="#/signin">sign in</a> or <a href="#/signup">make an account</a>.</div>`;
 
 // ---- accounts --------------------------------------------------------------------------------------------------
 
@@ -152,7 +156,7 @@ function drawAcct() {
   acct.innerHTML = `<button class="who" id="who">${avatar(me.current.id, me.current.name, 22)}<span class="who-name">${esc(me.current.name)}${me.current.admin ? ' · admin' : ''}</span> ▾</button>
     <div class="menu" id="menu" hidden>
       ${me.accounts.map((a) => `<button data-switch="${a.id}" class="${a.id === me.current.id ? 'cur' : ''}">${esc(a.name)} <span class="muted small">@${esc(a.username)}${a.admin ? ' · admin' : ''}</span></button>`).join('')}
-      <hr><a href="#/signin">Add another account</a><a href="#/proposals?person=${me.current.id}">My proposals</a><a href="#/account">Your account</a><a href="#/keys">Keys for agents</a>
+      <hr><a href="#/signin">Add another account</a><a href="#/people/${me.current.id}">Your page</a><a href="#/proposals?person=${me.current.id}">My proposals</a><a href="#/account">Your account</a><a href="#/keys">Keys for agents</a>
       <button id="signout">Sign out of ${esc(me.current.name)}</button>
     </div>`;
   const menu = document.getElementById('menu');
@@ -216,20 +220,14 @@ function authPage(kind) {
 }
 
 function signupPage() {
-  if (me && me.signups_open === false) {
-    main.innerHTML = `<h1>Make an account</h1>
-      <p class="muted">New accounts are closed for now. They open once we can verify phone numbers by text.</p>
-      <p class="small">Have one? <a href="#/signin">Sign in</a></p>`;
-    return;
-  }
   let photo = null;
   main.innerHTML = `<h1>Make an account</h1>
-    <p class="muted">Register with your real first and last name and a photo of yourself: they show with everything you propose. You verify your phone number with a code we text you; it is never shown to anyone. You can add your email later.</p>
+    <p class="muted">Register with your real first and last name and a photo of yourself: they show with everything you propose. Your email is never shown to anyone else. To propose, you then need a vouch from someone already vouched.</p>
     <form class="stack" id="f">
       <div class="row2"><label>First name<input type="text" name="first_name" autocomplete="given-name" required maxlength="60"></label>
         <label>Last name<input type="text" name="last_name" autocomplete="family-name" required maxlength="60"></label></div>
       <div><div class="label">Profile photo <span class="hint">a clear photo of you</span></div>${photoPicker('ph')}</div>
-      <label>Phone number <span class="hint">we text a code to verify it</span><input type="tel" name="phone" autocomplete="tel" required placeholder="(555) 123-4567"></label>
+      <label>Email <span class="hint">never shown to anyone else</span><input type="email" name="email" autocomplete="email" required></label>
       <label>Username <span class="hint">2 to 30 lowercase letters, digits or _</span><input type="text" name="username" autocomplete="username" required></label>
       <label>Password <span class="hint">at least 8 characters</span><input type="password" name="password" autocomplete="new-password" required minlength="8"></label>
       <div><button class="btn primary">Make the account</button></div>
@@ -253,19 +251,16 @@ async function accountPage() {
   const pr = await get('account');
   let photo;
   main.innerHTML = `<h1>Your account</h1>
-    <p class="muted">@${esc(me.current.username)}${me.current.admin ? ' · admin' : ''}. Your name and photo show with everything you do. Your phone number and email are only ever shown to you.</p>
+    <p class="muted">@${esc(me.current.username)}${me.current.admin ? ' · admin' : ''}. Your name and photo show with everything you do. Your email is only ever shown to you. <a href="#/people/${me.current.id}">Your public page</a></p>
     <form class="stack" id="af">
       <div><div class="label">Profile photo</div>${photoPicker('aph', pr.photo ? `/api/photo/${me.current.id}?t=${Date.now()}` : '')}</div>
       <div class="row2"><label>First name<input type="text" name="first_name" value="${esc(pr.first_name ?? '')}" maxlength="60" ${pr.first_name ? 'required' : ''}></label>
         <label>Last name<input type="text" name="last_name" value="${esc(pr.last_name ?? '')}" maxlength="60" ${pr.last_name ? 'required' : ''}></label></div>
-      <label><span>Phone number ${pr.phone ? pr.phone_verified ? '<span class="badge b-pass">Verified</span>' : '<span class="badge b-open">Not verified yet</span>' : ''}</span>
-        <span class="hint">${pr.phone && !pr.phone_verified ? 'we’ll text you a code to verify it as soon as texting is set up' : 'we text a code to verify it'}</span>
-        <input type="tel" name="phone" autocomplete="tel" value="${esc(pr.phone ?? '')}"></label>
-      <label>Email <span class="hint">optional for now; later it signs you in with a code</span><input type="email" name="email" autocomplete="email" value="${esc(pr.email ?? '')}"></label>
+      <label>Email <span class="hint">never shown to anyone else</span><input type="email" name="email" autocomplete="email" value="${esc(pr.email ?? '')}" required></label>
       <div><button class="btn primary">Save</button> <span class="muted small" id="saved" hidden>Saved</span></div>
       <div class="err" id="ae" hidden></div>
     </form>
-    <p><a href="#/keys">Keys for agents</a></p>`;
+    <p><a href="#/keys">Keys for agents</a> <span class="muted small">Agents should use the mosaic command line (coming soon) rather than keys.</span></p>`;
   const f = document.getElementById('af');
   const err = document.getElementById('ae');
   wirePhoto('aph', (url, problem) => { photo = url ?? undefined; if (problem) showError(err, problem); });
@@ -273,7 +268,7 @@ async function accountPage() {
     e.preventDefault();
     const d = Object.fromEntries(new FormData(f));
     const body = {};
-    for (const k of ['first_name', 'last_name', 'phone', 'email']) if ((d[k] ?? '') !== (pr[k] ?? '')) body[k] = d[k];
+    for (const k of ['first_name', 'last_name', 'email']) if ((d[k] ?? '') !== (pr[k] ?? '')) body[k] = d[k];
     if (photo) body.photo = photo;
     try { await api('account', body); err.hidden = true; await loadMe(); document.getElementById('saved').hidden = false; }
     catch (x) { showError(err, x.message); }
@@ -528,7 +523,7 @@ async function proposalsPage(state, person) {
   main.innerHTML = `<h1>${person ? (person === me.current?.id ? 'My proposals' : 'Proposals by one person') : 'Edit proposals'}</h1>
     <p class="muted">Every change starts here, and stays here whatever happens to it. <a href="#/guide">How proposals work</a></p>
     <div class="tabs">${tab('', 'All')}${Object.entries(STATES).map(([k, v]) => tab(k, v)).join('')}</div>
-    ${me.current ? '<div class="actions"><a class="btn" href="#/propose">Propose table changes</a><span class="muted small">To change a row, open it and choose Propose an edit.</span></div>' : needSignIn()}
+    ${canWrite() ? '<div class="actions"><a class="btn" href="#/propose">Propose table changes</a><span class="muted small">To change a row, open it and choose Propose an edit.</span></div>' : needSignIn()}
     ${proposalTable(list)}`;
 }
 
@@ -623,7 +618,7 @@ async function proposalPage(num, viewRev) {
     <div class="crumbs"><a href="#/proposals">Proposals</a>${p.parent ? ` / <a href="#/p/${p.parent}">#${p.parent}</a>` : ''}</div>
     <h1>${esc(title)} <span class="muted">#${p.num}</span></h1>
     <div>${stateBadge(p.state)} ${live ? checksBadge(p.checks && { ok: p.checks.ok, problems: p.checks.problems.length }) : ''}
-      <span class="muted small byline">${avatar(p.by.person, p.by.name, 20)} ${esc(p.by.name)} proposed this ${when(p.revisions[0].at)}${p.latest_rev > 1 ? ` · revision ${p.viewing_rev} of ${p.latest_rev}` : ''}</span></div>
+      <span class="muted small byline">${avatar(p.by.person, p.by.name, 20)} <a class="quiet" href="#/people/${esc(p.by.person)}">${esc(p.by.name)}</a> proposed this ${when(p.revisions[0].at)}${p.latest_rev > 1 ? ` · revision ${p.viewing_rev} of ${p.latest_rev}` : ''}</span></div>
     ${old ? `<div class="note">You’re reading revision ${p.viewing_rev}, an older one. <a href="#/p/${p.num}">See the newest, revision ${p.latest_rev}</a>.</div>` : ''}
     ${p.parent ? `<div class="note">A suggested revision of <a href="#/p/${p.parent}">#${p.parent}</a>${parent ? ` (${esc(parent.title)})` : ''}, built on its revision ${p.parent_rev}.
       ${isOpen && p.stale ? ` #${p.parent} has a newer revision since. ${canUpdate ? 'Bring this up to date to build on it.' : `${esc(p.by.name)} can bring it up to date; until then it can’t be accepted.`}` : isOpen ? ` If accepted, it becomes #${p.parent}’s next revision.` : ''}</div>` : ''}
@@ -634,14 +629,14 @@ async function proposalPage(num, viewRev) {
       ${canAccept ? `<button class="btn primary" id="accept">Accept into #${p.parent}</button>` : ''}
       ${canUpdate ? `<a class="btn primary" href="#/p/${p.num}/update">Bring it up to date</a>` : ''}
       ${canEdit ? `<a class="btn" href="#/p/${p.num}/edit">Edit</a>` : ''}
-      ${live && me.current ? `<a class="btn" href="#/p/${p.num}/suggest" title="Change anything in it. Your version stacks on this one until it is accepted.">Suggest a revision</a>` : ''}
+      ${live && canWrite() ? `<a class="btn" href="#/p/${p.num}/suggest" title="Change anything in it. Your version stacks on this one until it is accepted.">Suggest a revision</a>` : ''}
       ${canDecline ? `<button class="btn danger" id="decline">Decline…</button>` : ''}
       ${live && admin ? `<button class="btn danger" id="reject">Reject…</button>` : ''}
       ${live && mine ? `<button class="btn" id="withdraw">Withdraw</button>` : ''}
     </div>
     <div id="panel"></div>
     <div class="err" id="e" hidden></div>
-    ${!me.current && isOpen ? needSignIn() : ''}
+    ${!canWrite() && isOpen ? needSignIn() : ''}
     ${p.family.length > 1 ? `<h2>Stack</h2><div class="box">${treeHtml(p.family, p.num)}</div>` : ''}
     <h2>Message</h2><div class="box msg">${linkify(p.message)}</div>
     ${checks ? `<div class="box ${checks.ok ? 'good' : 'badbox'}"><h3>${checks.ok ? 'Checks pass' : `Checks fail: ${plural(problems.length, 'problem')}`}</h3>
@@ -654,12 +649,12 @@ async function proposalPage(num, viewRev) {
         <td>${c.new ? `<div class="to">${show(f, fv.after, t)}</div>` : changeHtml(f, fv.before, fv.after, t)}
           ${valueBy(c, fv.column)}
           ${cs.map(commentHtml).join('')}
-          ${me.current && !old ? `<details><summary>Comment on this</summary><form class="inline-form" data-change="${c.index}" data-col="${esc(fv.column)}"><textarea name="body"></textarea><div><button class="btn">Comment</button></div><div class="err" hidden></div></form></details>` : ''}</td></tr>`; }).join('')}</tbody></table>` : ''}
+          ${canWrite() && !old ? `<details><summary>Comment on this</summary><form class="inline-form" data-change="${c.index}" data-col="${esc(fv.column)}"><textarea name="body"></textarea><div><button class="btn">Comment</button></div><div class="err" hidden></div></form></details>` : ''}</td></tr>`; }).join('')}</tbody></table>` : ''}
       ${c.raw && !c.fields ? schemaChange(c.raw, all) : ''}
     </div>`).join('')}
     <h2>Conversation</h2>
     ${p.comments.filter((c) => c.change === null).map(commentHtml).join('') || '<p class="muted">No comments yet.</p>'}
-    ${me.current ? `<form class="inline-form" data-change="" data-col=""><textarea name="body" placeholder="Comment on the whole proposal"></textarea><div><button class="btn">Comment as ${esc(me.current.name)}</button></div><div class="err" hidden></div></form>` : ''}
+    ${canWrite() ? `<form class="inline-form" data-change="" data-col=""><textarea name="body" placeholder="Comment on the whole proposal"></textarea><div><button class="btn">Comment as ${esc(me.current.name)}</button></div><div class="err" hidden></div></form>` : ''}
     <h2>Revisions</h2>
     <p class="muted small">Open any revision to read it as it was.</p>
     <table><thead><tr><th class="n">Rev</th><th>By</th><th class="hide-narrow">How</th><th>When</th></tr></thead><tbody>
@@ -1036,7 +1031,7 @@ function trackChanges(form) {
 
 // The one form for proposing, suggesting and editing: a card per change, a message, then one POST once it all holds.
 async function proposeForm({ heading, intro, ops, message, parent, revise, back, note, placeholder, button }) {
-  if (!me.current) { main.innerHTML = `<h1>${esc(heading)}</h1>${needSignIn()}`; return; }
+  if (!canWrite()) { main.innerHTML = `<h1>${esc(heading)}</h1>${needSignIn()}`; return; }
   const all = await specs(true);
   const cards = await editorCards(all, ops);
   const showCount = parent || revise;
@@ -1161,7 +1156,7 @@ async function updateSuggestionPage(num) {
 }
 
 async function proposeTablesPage(mode) {
-  if (!me.current) { main.innerHTML = `<h1>Propose table changes</h1>${needSignIn()}`; return; }
+  if (!canWrite()) { main.innerHTML = `<h1>Propose table changes</h1>${needSignIn()}`; return; }
   const all = await specs(true);
   const names = all.map((t) => t.name);
   mode = ['table', 'column', 'rename'].includes(mode) ? mode : 'table';
@@ -1312,6 +1307,7 @@ async function route() {
     else if (parts[0] === 'log' && parts.length === 1) await logPage();
     else if (parts[0] === 'keys' && parts.length === 1) await keysPage();
     else if (parts[0] === 'account' && parts.length === 1) await accountPage();
+    else if (parts[0] === 'people' && parts[1] && parts.length === 2) await personPage(parts[1]);
     else if (parts[0] === 'commit' && n(parts[1]) && parts.length === 2) await commitPage(n(parts[1]));
     else notFound();
   } catch (e) {
@@ -1319,13 +1315,43 @@ async function route() {
     else main.innerHTML = `<h1>Can't show this</h1><p class="muted">${await richText(e.message)}</p><p><a href="#/">Back to Mosaic’s tables</a></p>`;
   }
 }
+// ---- a person's page --------------------------------------------------------------------------------------------
+
+async function personPage(id) {
+  const [p, props] = await Promise.all([get(`person/${encodeURIComponent(id)}`), get(`proposals?person=${encodeURIComponent(id)}`)]);
+  const self = me.current?.id === p.id;
+  const canVouch = canWrite() && !self && !p.vouched_by.some((x) => x.id === me.current.id);
+  const canRevoke = me.current?.admin && p.vouched_by.length > 0;
+  const by = p.vouched_by.map((x) => `<a href="#/people/${esc(x.id)}">${esc(x.name)}</a>`).join(', ');
+  main.innerHTML = `<div class="person-head">${avatar(p.photo ? p.id : null, p.name, 64)}<div><h1>${esc(p.name)}</h1>
+      <div class="muted small">@${esc(p.username)}${p.admin ? ' · admin' : ''}</div></div></div>
+    <p>${p.admin ? 'An admin account, vouched from the start.' : by ? `Vouched by ${by}.` : 'Not vouched yet.'}</p>
+    ${self && !p.vouched ? `<div class="box">To propose, suggest or comment you need a vouch from someone already vouched. Share this page with someone who knows you: <code>${esc(location.href)}</code></div>` : ''}
+    <div class="actions">
+      ${canVouch ? `<button class="btn primary" id="vouch">Vouch for ${esc(p.name)}</button>` : ''}
+      ${canRevoke ? `<button class="btn danger" id="revoke">Take back vouches for ${esc(p.name)}</button>` : ''}
+    </div>
+    <div class="err" id="e" hidden></div>
+    <h2>Proposals</h2>${proposalTable(props)}`;
+  const err = document.getElementById('e');
+  document.getElementById('vouch')?.addEventListener('click', async () => {
+    if (!confirm(`Vouch for ${p.name}? Vouch only for people you know are who they say.`)) return;
+    try { await api(`vouch/${p.id}`, {}); await personPage(id); } catch (x) { showError(err, x.message); }
+  });
+  document.getElementById('revoke')?.addEventListener('click', async () => {
+    if (!confirm(`Take back every vouch for ${p.name}? Anyone vouched only through them loses their vouch too.`)) return;
+    try { await api(`vouch/${p.id}/revoke`, {}); await personPage(id); } catch (x) { showError(err, x.message); }
+  });
+}
+
 // ---- keys for agents -----------------------------------------------------------------------------------------
 
 async function keysPage(made) {
   if (!me.current) { main.innerHTML = `<h1>Keys for agents</h1>${needSignIn()}`; return; }
   const keys = await get('keys');
   main.innerHTML = `<h1>Keys for agents</h1>
-    <p class="muted">A key lets a program or an AI agent act as ${esc(me.current.name)}: it can propose, suggest and comment, and everything it does shows under your name. It can't change your account or make keys. Revoke one and it stops working at once.</p>
+    <p class="muted">A key lets a program or an AI agent act as ${esc(me.current.name)}: it can propose, suggest and comment if you are vouched, and everything it does shows under your name. It can't change your account, make keys or vouch. Revoke one and it stops working at once.</p>
+    <p class="small">Agents should use the mosaic command line (coming soon) rather than keys.</p>
     <form class="stack" id="kf">
       <label>Name the key <span class="hint">so you know which agent uses it</span><input type="text" name="label" maxlength="60" placeholder="My research agent" required></label>
       <div><button class="btn primary">Make a key</button></div>

@@ -210,3 +210,5 @@ code.keytext { display: block; word-break: break-all; padding: 8px; background: 
 .label { font-size: 13px; color: var(--ink2); }
 .photo-pick label.btn { display: inline-flex; color: var(--ink); font-size: 14px; }
 @media (max-width: 520px) { .row2 { grid-template-columns: 1fr; } .who-name { max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } }
+.person-head { display: flex; align-items: center; gap: 14px; margin-bottom: 8px; }
+.person-head h1 { margin: 0; }

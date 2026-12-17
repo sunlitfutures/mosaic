@@ -10,7 +10,6 @@ await signup(t.db, { username: 'admin', name: 'Admin', password: 'admin-dev-only
 await seedExample(t.db);
 process.env.DATABASE_URL = t.url;
 process.env.INSECURE_COOKIES = '1';
-process.env.MOSAIC_SIGNUPS ??= 'open';
 await import('../src/server.ts');
 const stop = async () => { await t.stop(); process.exit(0); };
 process.on('SIGINT', stop);

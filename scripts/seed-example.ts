@@ -4,7 +4,7 @@
 // Needs the admin account (scripts/admin-account.ts). Run: DATABASE_URL=postgres://... node scripts/seed-example.ts
 import { randomBytes } from 'node:crypto';
 import pg from 'pg';
-import { signup } from '../src/accounts.ts';
+import { signup, vouch } from '../src/accounts.ts';
 import { comment, merge, open, reject, withdraw, type Actor } from '../src/proposals.ts';
 
 export async function seedExample(db: pg.Pool) {
@@ -20,6 +20,11 @@ export async function seedExample(db: pg.Pool) {
   const ada = await person('ada_example', 'Ada Example');
   const ben = await person('ben_example', 'Ben Example');
   const cy = await person('cy_example', 'Cy Example');
+  // Everyone who writes is vouched for, back to the admin account: admin vouches for Ada, Ada for Ben, Ben for Cy.
+  const as = (a: Actor) => ({ id: a.person, username: '', name: a.name, admin: a.admin ?? false });
+  await vouch(db, as(admin), ada.person);
+  await vouch(db, as(ada), ben.person);
+  await vouch(db, as(ben), cy.person);
   const go = { noWait: true };
   const ids: Record<string, string> = {};
   const landed = async (num: number) => { for (const r of (await merge(db, admin, num)).commit.records) if (r.key) ids[r.key] = r.id; };
