@@ -4,7 +4,7 @@
 // keeps a key for this computer in config.json in $XDG_CONFIG_HOME/mosaic (by default .config/mosaic in the home folder).
 // It uses the same web API the page uses.
 import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign, verify as edVerify } from 'node:crypto';
 import { chmodSync, createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -53,6 +53,8 @@ function context(flags) {
 
 /** One API request. body is JSON to send; raw is bytes to send as they are (an upload). */
 async function api(ctx, path, body, { key = ctx.key, raw } = {}) {
+  // With a stamp key for this account here, what it proposes, revises and merges goes out signed (mosaic stamp).
+  if (body !== undefined && !raw && key === ctx.key && STAMPED.test(path)) body = await withStamp(ctx, path, body);
   const headers = { 'x-mosaic-client': `mosaic-cli/${VERSION}`, 'user-agent': `mosaic-cli/${VERSION}` };
   if (key) headers.authorization = `Bearer ${key}`;
   if (body !== undefined) headers['content-type'] = 'application/json';
@@ -69,6 +71,7 @@ async function api(ctx, path, body, { key = ctx.key, raw } = {}) {
     if (r.status === 401 && key && /key is wrong or was revoked/.test(msg)) hint = process.env.MOSAIC_KEY ? 'Check MOSAIC_KEY.' : 'Run mosaic login.';
     if (r.status === 403 && /need a vouch/.test(msg) && ctx.saved?.account) hint = `Your page: ${ctx.url}/#/people/${ctx.saved.account.id}`;
     if (r.status === 403 && /verify your email/.test(msg)) hint = `Your account page: ${ctx.url}/#/account`;
+    if (r.status === 400 && /^this stamp doesn't match: its key (was revoked|is not one)/.test(msg)) hint = 'mosaic stamp key add makes a new stamp key for this computer.';
     throw new Fail(msg, { status: r.status, detail: out.detail, hint });
   }
   return out;
@@ -242,6 +245,255 @@ const vouchNote = (ctx, me) => me.email_verified === false
   : `Not vouched yet: to propose, suggest or comment you need a vouch from someone already vouched. Share your page with someone who knows you: ${ctx.url}/#/people/${me.current.id}`;
 const emailLine = (ctx, v) => v === true ? 'Email: verified.' : v === false ? `Email: not verified yet. Enter the code we emailed you on your account page: ${ctx.url}/#/account` : 'Email: none on this account.';
 
+// ---- person stamps ---------------------------------------------------------------------------------------------
+// README.md, "Person stamps". `mosaic stamp key add` makes an Ed25519 key for the signed-in account and keeps its
+// private half in the config folder, readable only by you; Mosaic gets the public half. From then on every proposal,
+// edit, suggestion and merge this account sends from here carries a stamp: the key's signature over a short
+// statement of hashes, which the server checks against exactly what it stores.
+
+/** Canonical JSON, the same rules as the server's src/canon.ts: sorted keys, no spaces, JSON.stringify values. */
+function canon(v) {
+  if (v === null) return 'null';
+  switch (typeof v) {
+    case 'string': return JSON.stringify(v);
+    case 'boolean': return v ? 'true' : 'false';
+    case 'number': if (!Number.isFinite(v)) throw new Error('numbers must be finite'); return JSON.stringify(v);
+    case 'object': {
+      if (Array.isArray(v)) return `[${v.map(canon).join(',')}]`;
+      const keys = Object.keys(v).filter((k) => v[k] !== undefined).sort();
+      return `{${keys.map((k) => `${JSON.stringify(k)}:${canon(v[k])}`).join(',')}}`;
+    }
+    default: throw new Error(`${typeof v} is not JSON`);
+  }
+}
+const sha256 = (text) => createHash('sha256').update(text, 'utf8').digest('hex');
+const SPKI_ED25519 = 12; // bytes of DER before the raw 32-byte Ed25519 public key
+const STAMPED = /^(proposals|proposal\/\d+\/(revise|merge))$/;
+const stampFile = (account) => join(dirname(configFile()), `stamp-${account}.pem`);
+
+// ---- verify: the whole record checked offline (README.md, "Stamps") -------------------------------------------
+
+const SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
+/** Whether sig (base64) is the Ed25519 signature of text by the raw public key (base64). */
+function sigOk(publicKey, text, sig) {
+  try {
+    const raw = Buffer.from(publicKey, 'base64');
+    if (raw.length !== 32) return false;
+    const key = createPublicKey({ key: Buffer.concat([SPKI_PREFIX, raw]), format: 'der', type: 'spki' });
+    return edVerify(null, Buffer.from(text, 'utf8'), key, Buffer.from(sig, 'base64'));
+  } catch { return false; }
+}
+
+/**
+ * Check an export (GET /api/export) with nothing but this file: the chain, every row and table version against its
+ * commit, every value against its hash, Mosaic's stamp on every commit, and every person's stamp. Trusts nothing the
+ * server says about itself beyond the export.
+ */
+function verifyExport(x) {
+  const problems = [];
+  const r = { commits: 0, head: null, headers: { checked: 0, redacted: 0 }, versions: 0, tables: 0, values: { checked: 0, redacted: 0 },
+    stamps: { valid: 0, backfilled: 0, missing: 0, keys: [] }, people: { valid: 0, revisions: 0, merges: 0, by: {} }, problems };
+  if (!x || x.format !== 'mosaic-export' || !Array.isArray(x.commits)) { problems.push('this is not a Mosaic export'); return { ok: false, ...r }; }
+  const versions = new Map(), types = new Map();
+  for (const v of x.versions ?? []) { if (!versions.has(v.commit)) versions.set(v.commit, []); versions.get(v.commit).push(v); }
+  for (const t of x.types ?? []) { if (!types.has(t.commit)) types.set(t.commit, []); types.get(t.commit).push(t); }
+  const keys = new Map((x.stamp_keys ?? []).map((k) => [k.id, k]));
+  const usedKeys = new Set();
+  const merged = new Map();
+  let prev = null;
+  for (const c of x.commits) {
+    r.commits++;
+    if (c.parent !== prev) problems.push(`commit ${c.seq}: it does not follow commit ${c.seq - 1}`);
+    if (c.seq !== r.commits) problems.push(`commit ${c.seq}: expected commit ${r.commits} here`);
+    const vs = versions.get(c.seq) ?? [], ts = types.get(c.seq) ?? [];
+    for (const v of vs) { r.versions++; if (sha256(v.fields) !== v.data) problems.push(`commit ${c.seq}: ${v.record} version ${v.version}: its values don't match their hash`); }
+    for (const t of ts) { r.tables++; if (sha256(t.spec) !== t.spec_hash) problems.push(`commit ${c.seq}: table ${t.type} version ${t.version}: its spec doesn't match its hash`); }
+    if (c.header === null) r.headers.redacted++;
+    else {
+      r.headers.checked++;
+      if (sha256(c.header) !== c.hash) problems.push(`commit ${c.seq}: its hash is not the sha256 of its header`);
+      let h = {};
+      try { h = JSON.parse(c.header); } catch { problems.push(`commit ${c.seq}: its header is not JSON`); }
+      if (h.seq !== c.seq || (h.parent ?? null) !== c.parent) problems.push(`commit ${c.seq}: its header names another place in the chain`);
+      const hv = h.versions ?? [], ht = h.types ?? [];
+      if (hv.length !== vs.length) problems.push(`commit ${c.seq}: it names ${hv.length} row versions and has ${vs.length}`);
+      if (ht.length !== ts.length) problems.push(`commit ${c.seq}: it names ${ht.length} table versions and has ${ts.length}`);
+      for (const v of vs) if (!hv.some((y) => y.record === v.record && y.version === v.version && y.data === v.data)) problems.push(`commit ${c.seq}: ${v.record} version ${v.version} is not named in its header`);
+      for (const t of ts) if (!ht.some((y) => y.type === t.type && y.version === t.version && y.spec === t.spec_hash)) problems.push(`commit ${c.seq}: table ${t.type} version ${t.version} is not named in its header`);
+      if (h.proposal?.num) merged.set(`${h.proposal.num}/${h.proposal.rev}`, c.seq);
+    }
+    // Mosaic's stamp: its key's signature over {"hash","seq","what":"mosaic.commit"}.
+    if (!c.stamp) r.stamps.missing++;
+    else {
+      const k = keys.get(c.stamp.key);
+      if (!k) problems.push(`commit ${c.seq}: stamped with a key the export doesn't publish`);
+      else if (!sigOk(k.public_key, canon({ hash: c.hash, seq: c.seq, what: 'mosaic.commit' }), c.stamp.sig)) problems.push(`commit ${c.seq}: Mosaic's stamp does not match its hash`);
+      else { r.stamps.valid++; usedKeys.add(k.id); if (c.stamp.backfilled) r.stamps.backfilled++; }
+    }
+    prev = c.hash;
+  }
+  r.head = prev;
+  if (x.head && (x.head.hash !== prev || x.head.seq !== r.commits)) problems.push('the export\'s head is not its last commit');
+  for (const b of x.values ?? []) {
+    if (b.text === null) { r.values.redacted++; continue; }
+    r.values.checked++;
+    if (sha256(b.text) !== b.hash) problems.push(`value ${b.hash.slice(0, 12)}: its text doesn't match its hash`);
+  }
+  r.stamps.keys = [...usedKeys];
+  // Person stamps: each person's own key, over the statement they signed.
+  const pkeys = new Map((x.person_keys ?? []).map((k) => [k.id, k]));
+  for (const s of x.person_stamps ?? []) {
+    const where = `${s.kind} stamp on #${s.proposal} revision ${s.rev}`;
+    const k = pkeys.get(s.key);
+    let st = {};
+    try { st = JSON.parse(s.statement); } catch { problems.push(`${where}: its statement is not JSON`); continue; }
+    if (!k) { problems.push(`${where}: its key isn't published`); continue; }
+    if (k.person !== s.person || st.person !== s.person) { problems.push(`${where}: the key or the statement is someone else's`); continue; }
+    if (k.revoked_at && s.at > k.revoked_at) { problems.push(`${where}: made after its key was revoked`); continue; }
+    if (st.what !== `mosaic.${s.kind}`) { problems.push(`${where}: its statement is for something else`); continue; }
+    if (s.kind === 'merge' && (st.proposal !== s.proposal || st.rev !== s.rev)) { problems.push(`${where}: its statement names another merge`); continue; }
+    if (!sigOk(k.public_key, s.statement, s.sig)) { problems.push(`${where}: the signature doesn't match`); continue; }
+    r.people.valid++;
+    if (s.kind === 'merge') r.people.merges++; else r.people.revisions++;
+    r.people.by[s.name] = (r.people.by[s.name] ?? 0) + 1;
+  }
+  return { ok: problems.length === 0, ...r };
+}
+
+function verifyWords(v, source) {
+  const lines = [`Checked ${source}.`];
+  lines.push(`Chain: ${plural(v.commits, 'commit')}, each following the one before${v.head ? `; head ${v.head.slice(0, 16)}` : ''}.`);
+  lines.push(`Headers: ${v.headers.checked} recomputed from their text${v.headers.redacted ? `; ${v.headers.redacted} redacted, so their hashes were taken as given` : ''}.`);
+  lines.push(`Contents: ${plural(v.versions, 'row version')}, ${plural(v.tables, 'table version')} and ${plural(v.values.checked, 'value')} match their hashes${v.values.redacted ? ` (${v.values.redacted} redacted values not shown)` : ''}.`);
+  lines.push(`Mosaic's stamps: ${v.stamps.valid} of ${v.commits} commits signed and valid${v.stamps.backfilled ? ` (${v.stamps.backfilled} stamped later, marked backfilled)` : ''}${v.stamps.missing ? `; ${v.stamps.missing} not stamped yet` : ''}${v.stamps.keys.length ? `; key ${v.stamps.keys.map((k) => k.slice(0, 16)).join(', ')}` : ''}.`);
+  const by = Object.entries(v.people.by).map(([n, c]) => `${n} ${c}`).join(', ');
+  lines.push(`Person stamps: ${v.people.valid} valid (${plural(v.people.revisions, 'revision')}, ${plural(v.people.merges, 'merge')})${by ? `: ${by}` : ''}.`);
+  lines.push(v.ok ? 'Everything checks out.' : `${plural(v.problems.length, 'problem')}:`);
+  for (const p of v.problems.slice(0, 50)) lines.push(`  ${p}`);
+  if (v.problems.length > 50) lines.push(`  and ${v.problems.length - 50} more (--json lists all)`);
+  return lines.join('\n');
+}
+
+/** The account the key in use acts as: saved by mosaic login, or asked of the server for MOSAIC_KEY. */
+async function accountId(ctx) {
+  if (!process.env.MOSAIC_KEY && ctx.saved?.account?.id) return ctx.saved.account.id;
+  if (ctx.accountId === undefined) ctx.accountId = ctx.key ? (await api(ctx, 'me')).current?.id ?? null : null;
+  return ctx.accountId;
+}
+
+/** This computer's stamp key for the signed-in account at this address, or null. */
+async function localStampKey(ctx) {
+  const here = loadConfig().stamp_keys?.[ctx.url];
+  if (!here || !ctx.key) return null;
+  const account = await accountId(ctx);
+  const k = account && here[account];
+  if (!k || !existsSync(stampFile(account))) return null;
+  return { ...k, account, pem: readFileSync(stampFile(account), 'utf8') };
+}
+
+const signWith = (pem, text) => sign(null, Buffer.from(text, 'utf8'), createPrivateKey(pem)).toString('base64');
+
+async function withStamp(ctx, path, body) {
+  const k = await localStampKey(ctx);
+  if (!k || body.stamp) return body;
+  let st;
+  const at = new Date().toISOString();
+  const m = /^proposal\/(\d+)\/(revise|merge)$/.exec(path);
+  if (m?.[2] === 'merge') {
+    // A merge stamp names the newest revision and its changes, exactly as the server keeps them.
+    const p = await api(ctx, `proposal/${m[1]}`);
+    const r = p.revisions.find((x) => x.rev === p.latest_rev);
+    if (!r?.changes_hash) return body;
+    st = { at, changes: r.changes_hash, person: k.account, proposal: Number(m[1]), rev: r.rev, what: 'mosaic.merge' };
+  } else {
+    if (typeof body.message !== 'string' || !Array.isArray(body.changes)) return body;
+    // The server keeps the changes as their canonical JSON, after a JSON round trip.
+    const changes = JSON.parse(JSON.stringify(body.changes));
+    st = { at, changes: sha256(canon(changes)), message: sha256(body.message), on: m ? Number(m[1]) : body.parent ?? null, person: k.account, what: 'mosaic.revision' };
+  }
+  const statement = canon(st);
+  return { ...body, stamp: { key: k.id, statement, sig: signWith(k.pem, statement) } };
+}
+
+async function stampStatus(ctx) {
+  needKey(ctx);
+  const me = await get(ctx, 'me');
+  const mine = await localStampKey(ctx);
+  const keys = await get(ctx, `stamps/keys${q({ person: me.current.id })}`);
+  const server = await get(ctx, 'stamps/key').catch(() => null);
+  const onServer = mine ? keys.find((k) => k.id === mine.id) : null;
+  const local = mine ? { id: mine.id, label: mine.label, registered: Boolean(onServer), revoked: Boolean(onServer?.revoked_at) } : null;
+  if (ctx.json) return printJson({ url: ctx.url, account: me.current, key: local, keys, mosaic_key: server?.current?.id ?? null });
+  out(`Signed in to ${ctx.url} as ${me.current.name} (@${me.current.username}).`);
+  if (!local) out('This computer has no stamp key for this account, so what you send is not stamped. mosaic stamp key add makes one.');
+  else out(`This computer's stamp key: ${local.id} (${local.label}), ${!local.registered ? 'not on the server' : local.revoked ? 'revoked on the server' : 'on the server'}. What you propose, edit, suggest and merge from here is stamped.`);
+  out(`${plural(keys.filter((k) => !k.revoked_at).length, 'stamp key')} in use on this account.`);
+  out(server?.current ? `Mosaic's own key (it stamps every commit): ${server.current.id}` : 'Mosaic has no stamp key of its own yet.');
+}
+
+async function stampKeyAdd(ctx, f) {
+  needKey(ctx);
+  const account = await accountId(ctx);
+  if (!account) throw new Fail(`not signed in to ${ctx.url}; run mosaic login`);
+  const file = stampFile(account);
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  chmodSync(dirname(file), 0o700);
+  // A key file this account already has here is used again; otherwise a new key, readable only by you.
+  if (!existsSync(file)) {
+    const { privateKey } = generateKeyPairSync('ed25519');
+    writeFileSync(`${file}.new`, privateKey.export({ format: 'pem', type: 'pkcs8' }), { mode: 0o600 });
+    chmodSync(`${file}.new`, 0o600);
+    renameSync(`${file}.new`, file);
+  }
+  const pem = readFileSync(file, 'utf8');
+  const public_key = createPublicKey(createPrivateKey(pem)).export({ format: 'der', type: 'spki' }).subarray(SPKI_ED25519).toString('base64');
+  const label = f.name || hostname();
+  const proof = signWith(pem, canon({ person: account, public_key, what: 'mosaic.key' }));
+  let k;
+  try { k = await api(ctx, 'stamps/keys', { public_key, label, proof }); }
+  catch (e) {
+    if (e.status !== 409) throw e;
+    // This key is on the server already: remake it, so the new one is this computer's.
+    unlinkSync(file);
+    return stampKeyAdd(ctx, f);
+  }
+  const config = loadConfig();
+  config.stamp_keys = { ...config.stamp_keys, [ctx.url]: { ...config.stamp_keys?.[ctx.url], [account]: { id: k.id, label: k.label, at: k.added_at } } };
+  saveConfig(config);
+  if (ctx.json) return printJson({ ...k, file });
+  out(`Made stamp key ${k.id} (${k.label}) and registered it with ${ctx.url}.`);
+  out(`The private key is in ${file}, readable only by you. What you propose, edit, suggest and merge from here is stamped.`);
+}
+
+async function stampKeyList(ctx) {
+  needKey(ctx);
+  const account = await accountId(ctx);
+  const mine = await localStampKey(ctx);
+  const keys = await get(ctx, `stamps/keys${q({ person: account })}`);
+  if (ctx.json) return printJson(keys);
+  if (!keys.length) return out('No stamp keys on this account. mosaic stamp key add makes one.');
+  for (const l of pad(keys.map((k) => [k.id.slice(0, 16), k.label, k.revoked_at ? `revoked ${when(k.revoked_at)}` : `added ${when(k.added_at)}`, mine?.id === k.id ? 'this computer' : '']))) out(l);
+}
+
+async function stampKeyRevoke(ctx, id) {
+  needKey(ctx);
+  if (!id) throw usage('name the key to revoke by its id; mosaic stamp key list shows them');
+  const keys = await get(ctx, `stamps/keys${q({ person: await accountId(ctx) })}`);
+  const found = keys.filter((k) => k.id.startsWith(id));
+  if (found.length !== 1) throw new Fail(found.length ? `"${id}" names more than one key; give more of its id` : `no stamp key ${id} on this account`);
+  const r = await api(ctx, `stamps/keys/${found[0].id}/revoke`, {});
+  // This computer's own key: forget it, so nothing goes out signed with a revoked key.
+  const mine = await localStampKey(ctx);
+  if (mine?.id === r.id) {
+    const config = loadConfig();
+    delete config.stamp_keys[ctx.url][mine.account];
+    saveConfig(config);
+    unlinkSync(stampFile(mine.account));
+  }
+  if (ctx.json) return printJson(r);
+  out(`Revoked stamp key ${r.id}. It stamps nothing new; what it stamped before still checks.${mine?.id === r.id ? ' This computer forgot it.' : ''}`);
+}
+
 // ---- the commands ----------------------------------------------------------------------------------------------
 
 const COMMANDS = {
@@ -279,6 +531,43 @@ The key shows on the site under Keys for agents, where you can revoke it.`,
       out(`${me.current.name} (@${me.current.username})${me.current.admin ? ', admin' : ''} on ${ctx.url}`);
       out(emailLine(ctx, me.email_verified));
       out(me.vouched ? 'Vouched: you can propose, suggest and comment.' : vouchNote(ctx, me));
+    },
+  },
+  verify: {
+    args: '', group: 'Read', summary: 'Check the whole record offline: the chain, its contents and every stamp',
+    help: `mosaic verify downloads an export of the whole record (GET /api/export) and checks it here, trusting nothing
+the server says about it: every commit follows the one before and its hash is the sha256 of its header, every row and
+table version and every value matches the hash its commit names, Mosaic's stamp on each commit is a valid signature
+by a published key (GET /api/stamps/key), and every person's stamp is a valid signature by their own key. It says
+what passed, lists every problem, and exits 1 if there is one. --file checks an export saved earlier (-o saves one).
+Redacted things are left out of an export; their hashes still check, and it says how many.`,
+    options: { file: 'Check this saved export instead of downloading one', output: 'Also save the downloaded export here' },
+    async run(ctx, args, flags) {
+      if (args.length) throw usage('mosaic verify takes no arguments; --file <export.json> checks a saved one');
+      let x, source;
+      if (flags.file) { try { x = JSON.parse(readFileSync(flags.file, 'utf8')); } catch (e) { throw new Fail(`can't read ${flags.file}: ${e.message}`); } source = flags.file; }
+      else { x = await get(ctx, 'export'); source = `an export of ${ctx.url} (${x.at ?? 'now'})`; if (flags.output) writeFileSync(flags.output, `${JSON.stringify(x)}\n`); }
+      const v = verifyExport(x);
+      if (ctx.json) printJson(v); else out(verifyWords(v, source));
+      if (!v.ok) process.exitCode = 1;
+    },
+  },
+  stamp: {
+    args: '[key add|list|revoke]', group: 'Sign in', summary: 'Sign what you propose and merge with your own key',
+    help: `mosaic stamp shows who you are signed in as, this computer's stamp key and whether the server has it, and
+Mosaic's own key. mosaic stamp key add makes an Ed25519 key for this account, keeps the private key in
+${dirname(configFile())} (readable only by you) and registers the public key with Mosaic. From then on every
+proposal, edit, suggestion and merge sent from here is stamped: signed by you, checked by the server, and shown with
+the revision and the commit. mosaic stamp key list lists this account's keys; mosaic stamp key revoke <id> revokes
+one (what it stamped before still checks).`,
+    options: { name: 'With key add: what to call the key (default: this computer\'s hostname)' },
+    run: async (ctx, [a, b, c], f) => {
+      if (!a) return stampStatus(ctx);
+      if (a !== 'key') throw usage('mosaic stamp, mosaic stamp key add, mosaic stamp key list or mosaic stamp key revoke <id>');
+      if (b === 'add') return stampKeyAdd(ctx, f);
+      if (b === 'list') return stampKeyList(ctx);
+      if (b === 'revoke') return stampKeyRevoke(ctx, c);
+      throw usage('mosaic stamp key add, mosaic stamp key list or mosaic stamp key revoke <id>');
     },
   },
   tables: {
@@ -1499,6 +1788,7 @@ function mainHelp() {
   }
   lines.push('', 'Every command takes --json (machine output), --url (another Mosaic) and --help.',
     `Settings: ${configFile()}. MOSAIC_URL and MOSAIC_KEY override them.`,
+    'Stamps: after mosaic stamp key add, what you propose, edit, suggest and merge from here is signed by you.',
     'Start with: mosaic login, then mosaic tables. Details: mosaic <command> --help.');
   return lines.join('\n');
 }

@@ -11,12 +11,14 @@
 // the admin account merges, only a proposal that is not stacked on another, only while its checks pass, and the
 // whole proposal lands as one commit or nothing does. Every action is one transaction under the canon's lock.
 import type pg from 'pg';
-import { canon } from './canon.ts';
+import { canon, sha } from './canon.ts';
 import { MosaicError, bad } from './errors.ts';
 import { applyOps, finish, MAX_OPS, tx, Work, write, type Author, type Problem, type Written } from './record.ts';
 import { findField, typeParts, type TypeSpec } from './schema.ts';
 import { info as fileInfo } from './files.ts';
 import { hiddenAt, hiddenComments, hiddenProposals, hiddenValues, maskOps, note, redactedOut, redactionOf, scrubber, type Hidden } from './redact.ts';
+import { stampCommit } from './stamps.ts';
+import * as personStamps from './person-stamps.ts';
 
 export type Actor = Author & { admin?: boolean };
 export type { Problem };
@@ -282,10 +284,11 @@ function creditFromAll(ops: Op[], person: string, befores: { ops: Op[]; credit: 
 // ---- actions ------------------------------------------------------------------------------------------------
 
 /** Open a proposal, or a suggested revision of one (parent). Kept even when its checks fail. */
-export async function open(p: pg.Pool, a: Actor, input: { message?: unknown; changes?: unknown; parent?: unknown }, opts: { noWait?: boolean } = {}) {
+export async function open(p: pg.Pool, a: Actor, input: { message?: unknown; changes?: unknown; parent?: unknown; stamp?: unknown }, opts: { noWait?: boolean } = {}) {
   checkActor(a);
   const message = checkMessage(input.message);
   const ops = parseChanges(input.changes);
+  const stamp = personStamps.stampOf(input.stamp);
   return tx(p, async (c) => {
     if (!a.admin && !opts.noWait) {
       const last = (await c.query<{ at: Date }>('SELECT max(at) AS at FROM ds.proposals WHERE person = $1', [a.person])).rows[0]?.at;
@@ -310,14 +313,17 @@ export async function open(p: pg.Pool, a: Actor, input: { message?: unknown; cha
     await c.query('INSERT INTO ds.proposals (num, person, name, parent, parent_rev) VALUES ($1, $2, $3, $4, $5)', [num, a.person, a.name, parent?.num ?? null, parentRev]);
     await c.query('INSERT INTO ds.revisions (proposal, rev, person, name, message, changes, base_seq, credit, parent_rev) VALUES ($1, 1, $2, $3, $4, $5, $6, $7, $8)',
       [num, a.person, a.name, message, changes, await head(c), JSON.stringify(creditFor(ops, a.person, before)), parentRev]);
+    // The author's own stamp (src/person-stamps.ts), checked against what was just stored: a mismatch undoes it all.
+    if (stamp) await personStamps.keep(c, a, stamp, num, 1, { kind: 'revision', on: parent?.num ?? null, changes, message });
     const e = await recordChecks(c, num, 1, changes);
     return { num, checks: { ok: e.ok, problems: await scrubbed(c, e.problems) } };
   });
 }
 
 /** Merge a proposal into the canon: the admin account only, never while its checks fail, all of it or nothing. */
-export async function merge(p: pg.Pool, a: Actor, num: unknown, opts: { message?: unknown } = {}): Promise<{ num: number; commit: Written; message: string | null }> {
+export async function merge(p: pg.Pool, a: Actor, num: unknown, opts: { message?: unknown; stamp?: unknown } = {}): Promise<{ num: number; commit: Written; message: string | null }> {
   checkActor(a);
+  const stamp = personStamps.stampOf(opts.stamp);
   if (!a.admin) throw new MosaicError(403, 'only the admin account merges');
   // The merger's own note, kept with the merge like a rejection's reason. The commit keeps the proposal's message.
   let why: string | null = null;
@@ -332,6 +338,8 @@ export async function merge(p: pg.Pool, a: Actor, num: unknown, opts: { message?
     if (pr.parent !== null) throw new MosaicError(409, `#${pr.num} is a suggestion for #${pr.parent}; it goes into that proposal, not straight into Mosaic`);
     await mustNotBeRedacted(c, pr.num, 'merged');
     const rev = await latestRev(c, pr.num);
+    // The merger's stamp names this revision and its changes; it is kept with the merge, or nothing happens.
+    if (stamp) await personStamps.keep(c, a, stamp, pr.num, rev.rev, { kind: 'merge', proposal: pr.num, rev: rev.rev, changes: rev.changes });
     const e = await evaluate(c, rev.changes);
     if (!e.ok) {
       await c.query('INSERT INTO ds.check_runs (proposal, rev, canon_seq, ok, problems) VALUES ($1, $2, $3, false, $4)', [pr.num, rev.rev, await head(c), JSON.stringify(e.problems)]);
@@ -348,6 +356,8 @@ export async function merge(p: pg.Pool, a: Actor, num: unknown, opts: { message?
     }
     const authors = people.map((x) => ({ person: x, name: named.get(x) ?? x }));
     const commit = await write(w, { person: pr.person, name: pr.name }, rev.message, { proposal: { num: pr.num, rev: rev.rev }, merged_by: a, authors });
+    // Mosaic's stamp on it (src/stamps.ts), in this same transaction: the commit never exists without it.
+    await stampCommit(c, commit.seq, commit.hash);
     await c.query("INSERT INTO ds.outcomes (proposal, rev, kind, person, name, commit_seq, reason) VALUES ($1, $2, 'merged', $3, $4, $5, $6)", [pr.num, rev.rev, a.person, a.name, commit.seq, why]);
     await closeStack(c, pr.num, a, `#${pr.num}, which this suggested changes to, was merged into Mosaic. If this still matters, propose it on its own.`);
     // The canon moved: every open proposal's checks run again, in this same transaction.
@@ -375,6 +385,8 @@ export async function accept(p: pg.Pool, a: Actor, num: unknown): Promise<{ num:
     const rev = prev.rev + 1;
     await c.query('INSERT INTO ds.revisions (proposal, rev, person, name, message, changes, base_seq, credit, from_proposal) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)',
       [parent.num, rev, sr.person, sr.name, sr.message, sr.changes, await head(c), sr.credit, s.num]);
+    // The suggester's stamp comes with their changes: it named the parent as what it is on, so it checks there too.
+    await personStamps.carry(c, { proposal: s.num, rev: sr.rev }, { proposal: parent.num, rev });
     await c.query("INSERT INTO ds.outcomes (proposal, rev, kind, person, name, into_rev) VALUES ($1, $2, 'accepted', $3, $4, $5)", [s.num, sr.rev, a.person, a.name, rev]);
     await recordChecks(c, parent.num, rev, sr.changes);
     await closeStack(c, s.num, a, `#${s.num}, which this suggested changes to, was accepted into #${parent.num}. Suggest changes to #${parent.num} instead.`);
@@ -413,10 +425,11 @@ export async function withdraw(p: pg.Pool, a: Actor, num: unknown) {
  * Edit your own open proposal or suggestion: a new revision, by its author only. A suggestion is rebuilt on the
  * newest revision of the proposal it stacks on, which is how one that fell out of date is brought back.
  */
-export async function revise(p: pg.Pool, a: Actor, num: unknown, input: { message?: unknown; changes?: unknown }) {
+export async function revise(p: pg.Pool, a: Actor, num: unknown, input: { message?: unknown; changes?: unknown; stamp?: unknown }) {
   checkActor(a);
   const message = checkMessage(input.message);
   const ops = parseChanges(input.changes);
+  const stamp = personStamps.stampOf(input.stamp);
   return tx(p, async (c) => {
     const pr = await proposalRow(c, num);
     mustBeOpen(pr, 'edited');
@@ -437,6 +450,7 @@ export async function revise(p: pg.Pool, a: Actor, num: unknown, input: { messag
     const rev = prev.rev + 1;
     await c.query('INSERT INTO ds.revisions (proposal, rev, person, name, message, changes, base_seq, credit, parent_rev) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)',
       [pr.num, rev, a.person, a.name, message, changes, await head(c), JSON.stringify(creditFromAll(ops, a.person, befores)), parentRev]);
+    if (stamp) await personStamps.keep(c, a, stamp, pr.num, rev, { kind: 'revision', on: pr.num, changes, message });
     const e = await recordChecks(c, pr.num, rev, changes);
     return { num: pr.num, rev, checks: { ok: e.ok, problems: await scrubbed(c, e.problems) } };
   });
@@ -669,6 +683,8 @@ export async function get(q: Q, num: unknown, opts: { rev?: number } = {}) {
   }
   const clean = await scrubber(q);
   if (!redacted) problems = problems.map((x) => ({ ...x, message: clean(x.message) }));
+  // Person stamps hold only hashes, so a redaction never hides them.
+  const signed = await personStamps.revisionStamps(q, pr.num);
   const changes = await describe(q, ops, hidden);
   const shas = shasIn(changes.map((c) => ('fields' in c ? c.fields : [])));
   const files = await fileInfo(q, [...shas]);
@@ -682,7 +698,8 @@ export async function get(q: Q, num: unknown, opts: { rev?: number } = {}) {
     redacted: redacted ? redactedOut(redacted) : null,
     message: msg(view.message), rev: view.rev, latest_rev: latest.rev, viewing_rev: view.rev,
     changes, raw: ops, credit: redacted ? {} : JSON.parse(view.credit) as Record<string, string>, files,
-    revisions: revs.map((r) => ({ rev: r.rev, by: { person: r.person, name: r.name }, admin: admins.has(r.person), at: r.at.toISOString(), message: msg(r.message), base_seq: Number(r.base_seq), from: r.from_proposal === null ? null : Number(r.from_proposal), parent_rev: r.parent_rev ?? pr.parent_rev, changes: (JSON.parse(r.changes) as unknown[]).length })),
+    revisions: revs.map((r) => ({ rev: r.rev, by: { person: r.person, name: r.name }, admin: admins.has(r.person), at: r.at.toISOString(), message: msg(r.message), base_seq: Number(r.base_seq), from: r.from_proposal === null ? null : Number(r.from_proposal), parent_rev: r.parent_rev ?? pr.parent_rev, changes: (JSON.parse(r.changes) as unknown[]).length,
+      changes_hash: sha(r.changes), stamp: signed.get(r.rev) ?? null })),
     checks: runs[0] ? { ok: runs[0].ok, problems, canon_seq: Number(runs[0].canon_seq), current: Number(runs[0].canon_seq) === now, at: runs[0].at.toISOString(), rev: runs[0].rev } : null,
     check_history: runs.map((r) => ({ rev: r.rev, canon_seq: Number(r.canon_seq), at: r.at.toISOString(), ok: r.ok, problems: (JSON.parse(r.problems) as Problem[]).length })),
     outcome: outcome ? { kind: outcome.kind, rev: outcome.rev, at: outcome.at.toISOString(), by: { person: outcome.person, name: outcome.name }, admin: admins.has(outcome.person), reason: outcome.reason, commit: outcome.commit_seq === null ? null : Number(outcome.commit_seq), into_rev: outcome.into_rev } : null,

@@ -239,7 +239,8 @@ test('redacting a row version hides its values on every read path, keeps the cha
   // Nothing was deleted: every value is still in the record, and the chain verifies the same.
   const after = await verifyChain(t.db);
   assert.deepEqual(after, before);
-  assert.deepEqual((await api(null, 'verify')).out, after);
+  const { stamps: _stamps, ...chain } = (await api(null, 'verify')).out;
+  assert.deepEqual(chain, after);
   assert.equal((await t.admin.query('SELECT count(*)::int AS n FROM ds.blobs WHERE text = $1', [JSON.stringify(SECRET)])).rows[0].n, 1);
   // Redactions are kept like the canon.
   await assert.rejects(t.admin.query('DELETE FROM arb.redactions'), /append-only/);

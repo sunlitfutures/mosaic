@@ -11,6 +11,8 @@ import { ROW_ID } from './ids.ts';
 import { pointingAt } from './record.ts';
 import { hiddenAt, hiddenProposals, hiddenValues, marker, note, scrubber, type Hidden } from './redact.ts';
 import { findField, isDate, type FieldSpec, type TypeSpec } from './schema.ts';
+import { stampsFor } from './stamps.ts';
+import { stampedBy } from './person-stamps.ts';
 
 type Q = pg.Pool | pg.PoolClient;
 
@@ -305,15 +307,20 @@ export async function linksHere(q: Q, id: unknown) {
 
 /** The commits, newest first: who, when, why, and how much each wrote. */
 export async function log(q: Q, opts: { limit?: number; before?: number } = {}) {
-  const r = await q.query<{ seq: string; hash: string; at: Date; person: string; name: string; kind: string; message: string; rows: string; tables: string; authors: Person[] | null; proposal: number | null }>(
+  const r = await q.query<{ seq: string; hash: string; at: Date; person: string; name: string; kind: string; message: string; rows: string; tables: string; authors: Person[] | null; proposal: number | null; rev: number | null }>(
     `SELECT seq, hash, at, person, name, kind, message, jsonb_array_length(COALESCE(header_j->'versions', '[]')) AS rows,
-            jsonb_array_length(COALESCE(header_j->'types', '[]')) AS tables, header_j->'authors' AS authors, (header_j->'proposal'->>'num')::int AS proposal
+            jsonb_array_length(COALESCE(header_j->'types', '[]')) AS tables, header_j->'authors' AS authors, (header_j->'proposal'->>'num')::int AS proposal,
+            (header_j->'proposal'->>'rev')::int AS rev
        FROM ds.commits WHERE ($1::bigint IS NULL OR seq < $1) ORDER BY seq DESC LIMIT $2`,
     [opts.before ?? null, Math.min(Math.max(opts.limit ?? 50, 1), 500)]);
   const why = await messages(q, r.rows.map((x) => ({ message: x.message, proposal: x.proposal })));
+  const st = await stampsFor(q, r.rows.map((x) => Number(x.seq)));
+  const people = await stampedBy(q, r.rows.filter((x) => x.proposal !== null && x.rev !== null).map((x) => ({ num: x.proposal!, rev: x.rev! })));
   return r.rows.map((x, i) => ({
     seq: Number(x.seq), hash: x.hash, at: x.at.toISOString(), by: { person: x.person, name: x.name }, authors: x.authors?.length ? x.authors : [{ person: x.person, name: x.name }],
     proposal: x.proposal, kind: x.kind, why: why[i]!.message, rows: Number(x.rows), tables: Number(x.tables),
+    stamp: st.get(Number(x.seq)) ?? null,
+    stamped_by: x.proposal !== null ? people.get(`${x.proposal}:${x.rev}`) ?? [] : [],
   }));
 }
 
@@ -339,6 +346,13 @@ export async function commit(q: Q, seq: unknown) {
     authors: (h.authors as Person[] | undefined)?.length ? h.authors as Person[] : [by],
     records: vs.map((v) => ({ id: v.record, table: all.get(v.type)?.spec.name ?? v.type, title: names[v.record]?.title ?? v.record, version: v.version, op: v.op })),
     tables: tv.map((t) => ({ id: t.type, name: all.get(t.type)?.spec.name ?? t.type, version: t.version })),
+    // Mosaic's signature over this commit's hash (src/stamps.ts), or null before it is stamped.
+    stamp: (await stampsFor(q, [Number(c.seq)])).get(Number(c.seq)) ?? null,
+    // People's own stamps (src/person-stamps.ts): the merged revision's author's, then the merger's.
+    stamped_by: await (async () => {
+      const pr = h.proposal as { num: number; rev: number } | undefined;
+      return pr ? (await stampedBy(q, [pr])).get(`${pr.num}:${pr.rev}`) ?? [] : [];
+    })(),
   };
 }
 
