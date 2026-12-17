@@ -146,7 +146,7 @@ test('uploading is refused signed out, unvouched, too big, of a kind not taken, 
   assert.equal(r.status, 403);
 });
 
-test('reading a file: no account, its own type, open or download, never sniffed, cached for good', async () => {
+test('reading a file: no account, its own type, open or download, never sniffed, cached an hour', async () => {
   const png = (await up(PNG, 'chart.png')).out;
   const docx = (await up(DOCX, 'memo "final".docx')).out;
   const csv = (await up(Buffer.from('a,b\n1,2\n'), 'data.csv')).out;
@@ -157,7 +157,8 @@ test('reading a file: no account, its own type, open or download, never sniffed,
   assert.equal(p.headers.get('content-type'), 'application/pdf');
   assert.equal(p.headers.get('content-disposition'), `inline; filename="AI Act text.pdf"; filename*=UTF-8''AI%20Act%20text.pdf`);
   assert.equal(p.headers.get('x-content-type-options'), 'nosniff');
-  assert.equal(p.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+  // Kept an hour at most, since a redaction can stop the bytes being sent (src/redact.ts).
+  assert.equal(p.headers.get('cache-control'), 'public, max-age=3600');
   assert.equal(p.headers.get('etag'), `"${sha(PDF)}"`);
   const i = await get(png.sha256);
   assert.equal(i.headers.get('content-type'), 'image/png');

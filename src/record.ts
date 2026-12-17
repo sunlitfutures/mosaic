@@ -391,11 +391,14 @@ async function untouchedOfType(w: Work, type: string): Promise<string[]> {
  * Live rows that link to or mention a row: what its "what links here" lists. A first pass finds values whose
  * text holds the id; the second keeps only real links and mentions, in columns the row's table has now.
  */
-export async function pointingAt(q: pg.PoolClient | pg.Pool, id: string): Promise<{ record: string; type: string; field: string; how: 'link' | 'mention' }[]> {
+export async function pointingAt(q: pg.PoolClient | pg.Pool, id: string, opts: { skipHidden?: boolean } = {}): Promise<{ record: string; type: string; field: string; how: 'link' | 'mention' }[]> {
+  // skipHidden (what people read): a value a redaction hides (src/redact.ts) never shows as a link or mention. The
+  // checks that keep links whole still count it, since it is still in the record.
   const r = await q.query<{ record: string; type: string; fields_text: string }>(
     `SELECT h.record, h.type, h.fields_text FROM (SELECT DISTINCT ON (record) record, type, op, fields_text FROM ds.versions ORDER BY record, version DESC) h
       WHERE h.op = 'put' AND h.record <> $1 AND EXISTS (
-        SELECT 1 FROM jsonb_each_text(h.fields_text::jsonb) f JOIN ds.blobs b ON b.hash = f.value WHERE strpos(b.text, $1) > 0)`, [id]);
+        SELECT 1 FROM jsonb_each_text(h.fields_text::jsonb) f JOIN ds.blobs b ON b.hash = f.value WHERE strpos(b.text, $1) > 0
+          AND (NOT $2 OR NOT EXISTS (SELECT 1 FROM arb.hidden_values x WHERE x.record = h.record AND x.field = f.key AND x.hash = f.value)))`, [id, Boolean(opts.skipHidden)]);
   if (!r.rows.length) return [];
   const specs = new Map<string, TypeSpec>();
   for (const row of (await q.query<{ type: string; spec: string }>('SELECT DISTINCT ON (type) type, spec FROM ds.type_versions ORDER BY type, version DESC')).rows) specs.set(row.type, JSON.parse(row.spec));
@@ -406,6 +409,7 @@ export async function pointingAt(q: pg.PoolClient | pg.Pool, id: string): Promis
     for (const f of spec.fields) {
       const h = fields[f.id];
       if (!h) continue;
+      if (opts.skipHidden && (await q.query('SELECT 1 FROM arb.hidden_values WHERE record = $1 AND field = $2 AND hash = $3', [row.record, f.id, h])).rowCount) continue;
       const text = (await q.query<{ text: string }>('SELECT text FROM ds.blobs WHERE hash = $1', [h])).rows[0]?.text;
       if (!text || !text.includes(id)) continue;
       if (pointsAt(f, JSON.parse(text)).includes(id)) out.push({ record: row.record, type: spec.name, field: f.name, how: isLinkType(f.datatype) ? 'link' : 'mention' });

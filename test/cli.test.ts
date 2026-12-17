@@ -181,7 +181,7 @@ test('proposing: an example that passes, propose, comment, suggest, edit, withdr
   assert.match(shown.stdout, new RegExp(`2\\. edit laws ${lawId} "AI Act", read at version 1\n +name: AI Act\\{\\+ \\(corrected\\)\\+\\}\n +> Vee Example, .*: Where is this from\\?`));
   const list = JSON.parse((await mosaic(['proposals', '--state', 'open', '--json'])).stdout);
   assert.deepEqual(list.map((x: { num: number }) => x.num), [n]);
-  assert.match((await mosaic(['proposals', '--mine'], { key: veeKey })).stdout, new RegExp(`^#${n} +open +checks pass +Add a row to laws and correct another +Vee Example +just now +1 comment$`, 'm'));
+  assert.match((await mosaic(['proposals', '--mine'], { key: veeKey })).stdout, new RegExp(`^#${n} +open, waiting for Arbitration +checks pass +Add a row to laws and correct another +Vee Example +just now +1 comment$`, 'm'));
 
   // A suggestion and an edit, as the admin account, from the proposal's own changes file.
   const changes = await mosaic(['proposal', String(n), '--changes']);

@@ -10,6 +10,7 @@ import { createHash } from 'node:crypto';
 import type pg from 'pg';
 import { MosaicError, bad } from './errors.ts';
 import type { Store } from './store.ts';
+import { hiddenFiles, redactedOut } from './redact.ts';
 
 export const MAX_FILE = 25 * 1024 * 1024;
 export const SHA256 = /^[0-9a-f]{64}$/;
@@ -103,7 +104,8 @@ export function cleanName(v: unknown): string {
 
 // ---- keeping and reading -----------------------------------------------------------------------------------
 
-export type FileInfo = { sha256: string; name: string; type: string; size: number; by: { person: string; name: string }; at: string };
+/** redacted: the file is redacted (src/redact.ts): its name reads as the note, and its bytes are not sent. */
+export type FileInfo = { sha256: string; name: string; type: string; size: number; by: { person: string; name: string }; at: string; redacted?: ReturnType<typeof redactedOut> };
 type Q = pg.Pool | pg.PoolClient;
 
 /** Keep a file: the bytes first, then the row, so a row always means the bytes are there. */
@@ -128,7 +130,11 @@ export async function info(p: Q, shas: string[]): Promise<Record<string, FileInf
   if (!ids.length) return out;
   const r = await p.query<{ sha256: string; name: string; type: string; size: number; uploaded_by: string; by_name: string | null; at: Date }>(
     `SELECT f.sha256, f.name, f.type, f.size, f.uploaded_by, a.name AS by_name, f.at FROM ds.files f LEFT JOIN acct.accounts a ON a.id = f.uploaded_by WHERE f.sha256 = ANY($1)`, [ids]);
-  for (const x of r.rows) out[x.sha256] = { sha256: x.sha256, name: x.name, type: x.type, size: x.size, by: { person: x.uploaded_by, name: x.by_name ?? x.uploaded_by }, at: x.at.toISOString() };
+  const hidden = r.rows.length ? await hiddenFiles(p, r.rows.map((x) => x.sha256)) : new Map();
+  for (const x of r.rows) {
+    const h = hidden.get(x.sha256);
+    out[x.sha256] = { sha256: x.sha256, name: h ? `Redacted by ${h.name}: ${h.reason}` : x.name, type: x.type, size: x.size, by: { person: x.uploaded_by, name: x.by_name ?? x.uploaded_by }, at: x.at.toISOString(), ...(h ? { redacted: redactedOut(h) } : {}) };
+  }
   return out;
 }
 

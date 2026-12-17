@@ -13,7 +13,7 @@ import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
-const VERSION = '0.2.0';
+const VERSION = '0.3.0';
 const DEFAULT_URL = 'https://mosaic.sunlitfutures.com';
 const STATES = ['open', 'merged', 'accepted', 'rejected', 'withdrawn', 'declined', 'closed'];
 
@@ -99,7 +99,7 @@ const pad = (rows) => {
 function value(v, files = {}) {
   if (v === null || v === undefined) return '(empty)';
   if (Array.isArray(v)) return v.length ? v.map((x) => value(x, files)).join(', ') : '(none)';
-  if (typeof v === 'object') return JSON.stringify(v);
+  if (typeof v === 'object') return v.redacted ? `(${v.note})` : JSON.stringify(v);
   if (typeof v === 'string' && files[v]) return `${files[v].name} (${bytesWords(files[v].size)}, ${v.slice(0, 12)})`;
   return String(v);
 }
@@ -108,6 +108,11 @@ const MAX_FILE = 25 * 1024 * 1024;
 const ALLOWED_WORDS = 'PDF, PNG, JPEG, GIF, WebP, plain text (.txt, .md), CSV, JSON, docx, xlsx or pptx';
 const FILE_WORDS = { 'application/pdf': 'PDF', 'image/png': 'PNG image', 'image/jpeg': 'JPEG image', 'image/gif': 'GIF image', 'image/webp': 'WebP image', 'text/plain': 'text', 'text/csv': 'CSV', 'application/json': 'JSON',
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'Word', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'Excel', 'application/vnd.openxmlformats-officedocument.presentationml.presentation': 'PowerPoint' };
+const ON = 'Stack it as a suggestion on this proposal: its changes with this one on top';
+const ACCEPT = 'With --on: accept the suggestion into the proposal at once (its author or an admin)';
+const THING_SHORT = 'A row version is <row id>@<version> (a row id alone: its newest), a proposal #12, a comment comment:45, a file its sha256.';
+const THING_HELP = `What to name: k3j9p2m7qx@2 (a row version; a row id alone means its newest), #12 (a proposal: its
+messages and changes), comment:45 (a comment; mosaic proposal shows each comment's id), or a file's sha256.`;
 const ATTACH = 'Upload a file and set a file column to it: column=path, or n:column=path for change n. Repeat for more';
 const bytesWords = (n) => (n < 1024 ? plural(n, 'byte') : n < 1024 * 1024 ? `${(n / 1024).toFixed(n < 10240 ? 1 : 0)} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`);
 /** What Mosaic knows of every file named anywhere in these values, by sha256. */
@@ -438,7 +443,7 @@ column, = means it holds that item. "field=" alone means empty, and "field!=" no
       const l = await get(ctx, `proposals${q({ state: f.state, person, by: f.by, table: f.table, limit: count(f.limit, 'limit') })}`);
       if (ctx.json) return printJson(l);
       if (!l.length) return out('No proposals.');
-      const rows = l.map((p) => [`#${p.num}`, p.state, checksLine(p.checks), cut(`${p.parent ? `(suggests changes to #${p.parent}) ` : ''}${p.title}`, 70), p.by.name, ago(p.at), plural(p.comments ?? 0, 'comment')]);
+      const rows = l.map((p) => [`#${p.num}`, p.waiting ? 'open, waiting for Arbitration' : p.state, checksLine(p.checks), cut(`${p.parent ? `(suggests changes to #${p.parent}) ` : ''}${p.title}`, 70), p.by.name, ago(p.at), plural(p.comments ?? 0, 'comment')]);
       for (const l2 of pad(rows)) out(l2);
     },
   },
@@ -454,6 +459,8 @@ green; piped, they are marked [-removed-] and {+added+}. Comments show under the
       out(`#${p.num} ${p.title}`);
       out(`${p.state}. By ${p.by.name}. Revision ${p.rev} of ${p.latest_rev}.${p.parent ? ` Suggests changes to #${p.parent}${p.stale ? ', which changed since' : ''}.` : ''}`);
       out(`${ctx.url}/#/p/${p.num}`);
+      if (p.redacted) out(p.redacted.note);
+      if (p.waiting) out('Waiting for Arbitration: it hasn\'t acted on this revision yet.');
       if (p.outcome) {
         const o = p.outcome;
         out(`${o.kind[0].toUpperCase()}${o.kind.slice(1)} by ${o.by.name}, ${when(o.at)}${o.commit ? `, commit ${o.commit}` : ''}${o.into_rev ? `, as revision ${o.into_rev}` : ''}${o.reason ? `: ${o.reason}` : ''}`);
@@ -474,7 +481,7 @@ green; piped, they are marked [-removed-] and {+added+}. Comments show under the
       if (rest.length) {
         out();
         out('Comments:');
-        for (const c of rest) out(`  ${c.by.name}, ${when(c.at)}${c.change !== null ? ` (on change ${c.change + 1}${c.column ? `, ${c.column}` : ''})` : ''}${c.note}: ${c.body.replace(/\n/g, '\n    ')}`);
+        for (const c of rest) out(`  ${c.by.name}, ${when(c.at)}, comment:${c.id}${c.change !== null ? ` (on change ${c.change + 1}${c.column ? `, ${c.column}` : ''})` : ''}${c.note}: ${c.body.replace(/\n/g, '\n    ')}`);
       }
       if (p.revisions.length > 1) {
         out();
@@ -514,7 +521,7 @@ column keeps the files it has and adds these, unless --replace. field= with noth
   mosaic set k3j9p2m7qx year=2024 summary="What it does" -m "Fix the year
 
 Source: https://example.com/law"`,
-    options: { message: 'What it changes and why, and where it comes from (required)', replace: 'A files column holds only the files given, instead of adding them' },
+    options: { message: 'What it changes and why, and where it comes from (required)', replace: 'A files column holds only the files given, instead of adding them', on: ON, accept: ACCEPT },
     run: async (ctx, [id, ...args], f) => {
       rowArg(id);
       const message = needMessage(f, 'changes');
@@ -523,7 +530,7 @@ Source: https://example.com/law"`,
       if (row.deleted) throw new Fail(`${id} is deleted; there is nothing to edit`);
       const a = assignments(t, args, { row, replace: f.replace });
       const uploads = await uploadInto(ctx, a.fields, a.uploads);
-      await openOne(ctx, message, [{ op: 'put', record: id, base: row.version, fields: a.fields }], uploads);
+      await openOne(ctx, message, [{ op: 'put', record: id, base: row.version, fields: a.fields }], uploads, f);
     },
   },
   add: {
@@ -533,7 +540,7 @@ files column. Required columns must be given. mosaic table <name> lists the colu
   mosaic add laws name="Colorado AI Act" where=k3j9p2m7qx kind=statute text=@sb24-205.pdf -m "Add it
 
 Source: https://leg.colorado.gov/bills/sb24-205"`,
-    options: { message: 'What it adds and why, and where it comes from (required)' },
+    options: { message: 'What it adds and why, and where it comes from (required)', on: ON, accept: ACCEPT },
     run: async (ctx, [table, ...args], f) => {
       if (!table) throw usage('name the table, like: mosaic add laws name="AI Act" -m "why"');
       const message = needMessage(f, 'adds');
@@ -544,13 +551,13 @@ Source: https://leg.colorado.gov/bills/sb24-205"`,
       const missing = t.spec.fields.filter((x) => x.required && !(x.name in a.fields) && !a.uploads.some((u) => u.field === x.name)).map((x) => x.name);
       if (missing.length) throw usage(`${t.name} needs ${missing.join(', ')} too`);
       const uploads = await uploadInto(ctx, a.fields, a.uploads);
-      await openOne(ctx, message, [{ op: 'put', type: t.name, fields: a.fields }], uploads);
+      await openOne(ctx, message, [{ op: 'put', type: t.name, fields: a.fields }], uploads, f);
     },
   },
   delete: {
     args: '<row id>', group: 'Propose', summary: 'Propose deleting one row',
     help: 'A deleted row keeps every version and can be restored. A row that others link to or mention can\'t be deleted until they change.',
-    options: { message: 'Why it should go (required)' },
+    options: { message: 'Why it should go (required)', on: ON, accept: ACCEPT },
     run: async (ctx, [id, ...rest], f) => {
       rowArg(id);
       if (rest.length) throw usage('mosaic delete takes one row id');
@@ -558,7 +565,7 @@ Source: https://leg.colorado.gov/bills/sb24-205"`,
       needKey(ctx);
       const { row } = await liveRow(ctx, id);
       if (row.deleted) throw new Fail(`${id} is already deleted`);
-      await openOne(ctx, message, [{ op: 'delete', record: id, base: row.version }], []);
+      await openOne(ctx, message, [{ op: 'delete', record: id, base: row.version }], [], f);
     },
   },
   propose: {
@@ -601,16 +608,13 @@ A proposal is kept even when its checks fail; fix it with mosaic edit <num>.
     args: '<num>', group: 'Propose', summary: "Suggest a revision of someone's proposal",
     help: `A suggestion is the whole set of changes as you would have it. Start from mosaic proposal <num> --changes.
 Its author or an admin can accept it, and it becomes the proposal's next revision.`,
-    options: { file: 'The changes file (- for stdin)', message: 'What you changed and why', attach: ATTACH },
+    options: { file: 'The changes file (- for stdin)', message: 'What you changed and why', attach: ATTACH, accept: 'Accept it into the proposal at once (its author or an admin)' },
     run: async (ctx, [n], f) => {
       const parent = num(n);
       const c = changesFile(f);
       needKey(ctx);
       const uploads = await attach(ctx, c.changes, f.attach);
-      const r = await api(ctx, 'proposals', { ...c, parent });
-      if (ctx.json) return printJson(uploads.length ? { ...r, uploads } : r);
-      out(`Suggested #${r.num} on #${parent}: ${ctx.url}/#/p/${r.num}`);
-      printChecks(r.checks);
+      await suggestOne(ctx, parent, c.message, c.changes, uploads, f.accept);
     },
   },
   comment: {
@@ -637,6 +641,202 @@ Its author or an admin can accept it, and it becomes the proposal's next revisio
       if (ctx.json) return printJson(r);
       out(`Withdrew #${r.num}.`);
     },
+  },
+  accept: {
+    args: '<num>', group: 'Propose', summary: 'Accept a suggestion into the proposal it stacks on (its author or an admin)',
+    help: 'The suggestion becomes the proposal\'s next revision, credited to whoever wrote each part of it.',
+    run: async (ctx, [n]) => {
+      const id = num(n);
+      needKey(ctx);
+      const r = await api(ctx, `proposal/${id}/accept`, {});
+      if (ctx.json) return printJson(r);
+      out(`Accepted #${r.num} into #${r.into} as its revision ${r.rev}.`);
+    },
+  },
+  decline: {
+    args: '<num>', group: 'Propose', summary: 'Decline a suggestion, saying why (the proposal\'s author or an admin)',
+    options: { reason: 'Why it is declined (required)' },
+    run: async (ctx, [n], f) => {
+      const id = num(n);
+      const reason = needReason(f, 'declined');
+      needKey(ctx);
+      const r = await api(ctx, `proposal/${id}/decline`, { reason });
+      if (ctx.json) return printJson(r);
+      out(`Declined #${r.num}.`);
+    },
+  },
+  flag: {
+    args: '<thing>', group: 'Flag and redact', summary: 'Ask Arbitration to look at something that must not be shown',
+    help: `${THING_HELP}
+Arbitration redacts it or dismisses the flag, with a reason either way. Any vouched account can flag; mosaic
+flags --mine shows yours and what was decided.
+  mosaic flag k3j9p2m7qx@2 --reason "It gives a private person's home address"`,
+    options: { reason: 'Why it must not be shown (required)' },
+    run: async (ctx, [thing, ...rest], f) => {
+      if (!thing || rest.length) throw usage(`name one thing to flag. ${THING_SHORT}`);
+      const reason = needReason(f, 'it must not be shown');
+      needKey(ctx);
+      const r = await api(ctx, 'flags', { thing, reason });
+      if (ctx.json) return printJson(r);
+      out(`Flagged ${r.thing} for Arbitration (flag ${r.id}).`);
+    },
+  },
+  flags: {
+    args: '', group: 'Flag and redact', summary: 'Flags and what Arbitration decided (every flag: admin; --mine: yours)',
+    options: { state: 'open (the default), redacted, dismissed, decided or all', mine: 'Only your own flags', limit: 'How many (default 200)' },
+    run: async (ctx, a, f) => {
+      needKey(ctx);
+      const l = await get(ctx, `flags${q({ state: f.state, mine: f.mine ? 1 : undefined, limit: count(f.limit, 'limit') })}`);
+      if (ctx.json) return printJson(l);
+      if (!l.length) return out(`No ${f.state && f.state !== 'all' ? f.state : 'open'} flags.`);
+      for (const x of l) out(flagLine(x));
+    },
+  },
+  'dismiss-flag': {
+    args: '<flag>', group: 'Arbitration (admin)', summary: 'Dismiss a flag, saying why; what it names stays as it is',
+    options: { reason: 'Why it stays (required)' },
+    run: async (ctx, [id], f) => {
+      const n = num(id, 'flag');
+      const reason = needReason(f, 'the flag is dismissed');
+      needKey(ctx);
+      const r = await api(ctx, `flags/${n}/dismiss`, { reason });
+      if (ctx.json) return printJson(r);
+      out(`Dismissed flag ${r.id} on ${r.thing}.`);
+    },
+  },
+  redact: {
+    args: '<thing>', group: 'Arbitration (admin)', summary: 'Hide something on every read, with a reason shown in its place',
+    help: `${THING_HELP}
+Every read shows "Redacted by Arbitration: <reason>" in its place: rows, history, diffs, proposals, comments,
+files, search, the command line, the API and the feed. Nothing is deleted, every hash stays, and mosaic unredact
+undoes it. A row version's redaction hides its values wherever the row still holds them; --columns hides only
+some. Every open flag on the same thing is decided with it; --flag names one more, or names the thing alone.
+  mosaic redact k3j9p2m7qx@2 --columns address --reason "A private person's home address" --flag 4`,
+    options: { reason: 'Why it is hidden, shown in its place (required)', columns: 'Only these columns of a row version, like address,phone', flag: 'The flag this decides; alone, it names the thing too' },
+    run: async (ctx, [thing, ...rest], f) => {
+      if (rest.length || (!thing && !f.flag)) throw usage(`name one thing to redact, or --flag <n>. ${THING_SHORT}`);
+      const reason = needReason(f, 'it is hidden');
+      needKey(ctx);
+      const r = await api(ctx, 'redactions', { thing, reason, columns: f.columns ? f.columns.split(',').map((x) => x.trim()).filter(Boolean) : undefined, flag: f.flag ? num(f.flag, 'flag') : undefined });
+      if (ctx.json) return printJson(r);
+      out(`Redacted ${r.thing} (redaction ${r.id}${r.values ? `, ${plural(r.values, 'value')} hidden in rows` : ''}${r.flags.length ? `, deciding ${plural(r.flags.length, 'flag')}` : ''}): ${r.note}`);
+    },
+  },
+  unredact: {
+    args: '<redaction | thing>', group: 'Arbitration (admin)', summary: 'Undo a redaction, saying why; kept as a new row',
+    help: 'Name the redaction by its number (mosaic redactions lists them) or by the thing it hides.',
+    options: { reason: 'Why it can be shown again (required)' },
+    run: async (ctx, [what, ...rest], f) => {
+      if (!what || rest.length) throw usage('name the redaction by its number, or the thing it hides');
+      const reason = needReason(f, 'it can be shown again');
+      needKey(ctx);
+      const r = await api(ctx, 'redactions/undo', /^\d+$/.test(what) ? { id: Number(what), reason } : { thing: what, reason });
+      if (ctx.json) return printJson(r);
+      out(`Undid redaction ${r.undoes} of ${r.thing}; it shows again.`);
+    },
+  },
+  redactions: {
+    args: '', group: 'Flag and redact', summary: 'Every redaction and undo, newest first: what, why and by whom',
+    options: { limit: 'How many (default 200)' },
+    run: async (ctx, a, f) => {
+      const l = await get(ctx, `redactions${q({ limit: count(f.limit, 'limit') })}`);
+      if (ctx.json) return printJson(l);
+      if (!l.length) return out('Nothing is redacted.');
+      for (const x of l) out(x.undoes ? `${x.id}  ${when(x.at)}  undid ${x.undoes} on ${x.thing}, by ${x.by}: ${x.reason}` : `${x.id}  ${when(x.at)}  ${x.thing}  ${x.active ? 'in force' : `undone by ${x.undone_by}`}  ${x.note}`);
+    },
+  },
+  queue: {
+    args: '', group: 'Arbitration (admin)', summary: 'Open proposals whose newest revision Arbitration hasn\'t acted on, and open flags',
+    help: `A proposal leaves the queue when Arbitration comments on its newest revision, stacks a suggestion on it,
+accepts a suggestion of its own into it, merges it or rejects it; a new revision puts it back. A flag leaves it
+when Arbitration redacts what it names or dismisses it. Oldest first.`,
+    run: async (ctx) => {
+      needKey(ctx);
+      const r = await get(ctx, 'queue');
+      if (ctx.json) return printJson(r);
+      if (!r.proposals.length && !r.flags.length) return out('Nothing waiting for Arbitration.');
+      if (r.proposals.length) {
+        out(`Proposals waiting (${r.proposals.length}):`);
+        for (const l of pad(r.proposals.map((p) => [`  #${p.num}`, `rev ${p.rev}`, checksLine(p.checks), cut(`${p.parent ? `(suggests changes to #${p.parent}) ` : ''}${p.title}`, 70), p.rev_by.name, ago(p.rev_at)]))) out(l);
+      }
+      if (r.flags.length) {
+        out(`${r.proposals.length ? '\n' : ''}Flags to decide (${r.flags.length}):`);
+        for (const x of r.flags) out(`  ${flagLine(x)}`);
+      }
+    },
+  },
+  merge: {
+    args: '<num>', group: 'Arbitration (admin)', summary: 'Merge a proposal into Mosaic as one commit',
+    help: '--message is the merger\'s note, kept with the merge and shown on the proposal; the commit keeps the proposal\'s own message.',
+    options: { message: 'A note on why it merges' },
+    run: async (ctx, [n], f) => {
+      const id = num(n);
+      needKey(ctx);
+      const r = await api(ctx, `proposal/${id}/merge`, f.message ? { message: f.message } : {});
+      if (ctx.json) return printJson(r);
+      out(`Merged #${r.num} as commit ${r.commit.seq}: ${ctx.url}/#/commit/${r.commit.seq}`);
+    },
+  },
+  reject: {
+    args: '<num>', group: 'Arbitration (admin)', summary: 'Reject a proposal, saying why',
+    options: { reason: 'Why, shown on the proposal for good (required)' },
+    run: async (ctx, [n], f) => {
+      const id = num(n);
+      const reason = needReason(f, 'it is rejected');
+      needKey(ctx);
+      const r = await api(ctx, `proposal/${id}/reject`, { reason });
+      if (ctx.json) return printJson(r);
+      out(`Rejected #${r.num}.`);
+    },
+  },
+  'agent-log': {
+    args: '[append]', group: 'Arbitration (admin)', summary: 'Arbitration\'s log: read it, or append its steps from stdin (admin)',
+    help: `mosaic agent-log reads the log anyone can read on the site (#/arbitration): --item #12 or --item flag:3 for one
+item, --after <id> for what came after an entry. mosaic agent-log append reads entries from stdin, one JSON
+object per line (or one JSON list), and adds them in order, signed in as the Arbitration account:
+  {"time": "2026-12-17T16:00:00Z", "kind": "tool_call", "tool": "Bash", "input": "mosaic proposal 12 --json",
+   "item": "#12", "cost_usd": 0.42, "run": "a run id"}
+kind is text, thinking, tool_call, tool_result, decision or system; text, input and output are text or JSON, each
+cut to about 20 KB. Nothing can be sent to the agent this way: the log only goes out.`,
+    options: { item: 'Only this proposal (#12) or flag (flag:3)', after: 'Only entries after this id', limit: 'How many (default 200, at most 500)' },
+    run: async (ctx, [sub, ...rest], f) => {
+      if (rest.length || (sub && sub !== 'append')) throw usage('mosaic agent-log, or mosaic agent-log append < entries.jsonl');
+      if (sub === 'append') {
+        needKey(ctx);
+        const raw = readInput('-').trim();
+        if (!raw) throw usage('send entries on stdin, one JSON object per line');
+        let entries;
+        try { entries = raw.startsWith('[') ? JSON.parse(raw) : raw.split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l)); }
+        catch (e) { throw new Fail(`stdin is not JSON lines: ${e.message}`); }
+        if (!Array.isArray(entries)) throw new Fail('send a JSON list, or one JSON object per line');
+        const ids = [];
+        let truncated = 0;
+        for (let i = 0; i < entries.length; i += 50) {
+          const r = await api(ctx, 'arbitration/log', { entries: entries.slice(i, i + 50) });
+          ids.push(...r.ids);
+          truncated += r.truncated;
+        }
+        if (ctx.json) return printJson({ ids, truncated });
+        return out(`Added ${plural(ids.length, 'entry')} to Arbitration's log${truncated ? ` (${truncated} cut to 20 KB)` : ''}.`);
+      }
+      const r = await get(ctx, `arbitration/log${q({ item: f.item, after: f.after, limit: count(f.limit, 'limit') })}`);
+      if (ctx.json) return printJson(r);
+      if (!r.entries.length) return out('Nothing logged.');
+      for (const e of r.entries) {
+        const body = e.redacted ? e.redacted.note : e.kind === 'tool_call' ? `${e.tool} ${firstLine(e.input ?? e.text ?? '')}` : e.kind === 'tool_result' ? `${e.tool} -> ${firstLine(e.output ?? e.text ?? '')}` : firstLine(e.text ?? e.output ?? e.input ?? '');
+        out(`${e.id}  ${when(e.time)}  ${e.item ?? '-'}  ${e.kind}  ${cut(body, 160)}${e.cost_usd != null ? `  ($${e.cost_usd})` : ''}`);
+      }
+    },
+  },
+  watch: {
+    args: '', group: 'Read', summary: 'Print what happens as it happens: proposals, revisions, comments, merges, flags',
+    help: `One line per event; with --json, one JSON object per line, like
+  {"id":812,"at":"...","kind":"revision","by":{"person":"u_...","name":"Ada Example"},"proposal":14,"rev":2}
+Kinds: proposal, revision, comment, merged, rejected, withdrawn, accepted, declined, redacted, unredacted, and
+for the admin account flag and flag_dismissed. It starts from now, or after the event id --after names, and
+reconnects by itself, going on after the last event it printed. Ctrl-C stops it.`,
+    options: { after: 'Start after this event id (0 for everything kept)' },
+    run: (ctx, a, f) => watchFeed(ctx, f),
   },
   upload: {
     args: '<path>...', group: 'Files', summary: 'Upload files; prints the name, size and sha256 of each',
@@ -667,6 +867,7 @@ any would be refused, nothing is uploaded.`,
       if (!sha || !SHA.test(sha)) throw usage(sha ? `"${sha}" is not a sha256; it is 64 characters, 0-9 and a-f` : 'name the file by its sha256, like: mosaic download 9f86d0...');
       const meta = (await get(ctx, `files${q({ ids: sha })}`))[sha];
       if (!meta) throw new Fail(`Mosaic has no file ${sha}`, { status: 404 });
+      if (meta.redacted) throw new Fail(meta.redacted.note, { status: 451 });
       const to = f.output ?? (basename(meta.name.replace(/\\/g, '/')) || sha);
       if (to !== '-' && !f.output && existsSync(to)) throw new Fail(`${to} is already here; say where to save it with -o`);
       let r;
@@ -684,6 +885,20 @@ any would be refused, nothing is uploaded.`,
       renameSync(tmp, to);
       if (ctx.json) return printJson({ ...meta, saved: to });
       out(`Saved ${to} (${FILE_WORDS[meta.type] ?? meta.type}, ${bytesWords(meta.size)})`);
+    },
+  },
+  file: {
+    args: '<get|info> <sha256>', group: 'Files', summary: 'A file by its sha256: get saves it (-o path), info says what it is',
+    help: 'mosaic file get <sha256> -o path saves it, checked against its sha256 (-o - writes it to stdout). A redacted file is refused with the reason.',
+    options: { output: 'Where to save it (- for stdout)' },
+    run: async (ctx, [sub, sha, ...rest], f) => {
+      if (rest.length || !['get', 'info'].includes(sub)) throw usage('mosaic file get <sha256> -o <path>, or mosaic file info <sha256>');
+      if (sub === 'get') return COMMANDS.download.run(ctx, [sha], f);
+      if (!sha || !SHA.test(sha)) throw usage(sha ? `"${sha}" is not a sha256; it is 64 characters, 0-9 and a-f` : 'name the file by its sha256');
+      const meta = (await get(ctx, `files${q({ ids: sha })}`))[sha];
+      if (!meta) throw new Fail(`Mosaic has no file ${sha}`, { status: 404 });
+      if (ctx.json) return printJson(meta);
+      out(meta.redacted ? `${sha}: ${meta.redacted.note}` : `${meta.name}  ${FILE_WORDS[meta.type] ?? meta.type}  ${bytesWords(meta.size)}  uploaded by ${meta.by.name}, ${when(meta.at)}`);
     },
   },
   update: {
@@ -806,13 +1021,121 @@ const needMessage = (f, what) => {
   if (typeof f.message !== 'string' || !f.message.trim()) throw usage(`say why with -m "...": what this ${what}, and where it comes from`);
   return f.message;
 };
+const needReason = (f, what) => {
+  if (typeof f.reason !== 'string' || f.reason.trim().length < 3) throw usage(`say why ${what} with --reason "..." (at least 3 characters)`);
+  return f.reason.trim();
+};
 
-/** Open a proposal of these changes and say what happened, like propose does. */
-async function openOne(ctx, message, changes, uploads) {
+// ---- flags, redactions and the feed (docs/arbitration.md) -------------------------------------------------------
+
+
+function flagLine(x) {
+  const d = x.decision;
+  return `flag ${x.id}  ${x.state}  ${x.thing}  ${x.by.name}, ${ago(x.at)}: ${x.reason}${d ? `\n    ${d.kind} by ${d.by}, ${ago(d.at)}: ${d.reason}` : ''}`;
+}
+
+/** One event of the feed in words. */
+function eventLine(e) {
+  const by = e.by ? ` by ${e.by.name}` : '';
+  const p = e.proposal ? `#${e.proposal}` : '';
+  const what = {
+    proposal: `${p} opened${e.parent ? ` (suggests changes to #${e.parent})` : ''}`, revision: `${p} revision ${e.rev}`, comment: `comment:${e.comment} on ${p}`,
+    merged: `${p} merged as commit ${e.commit}`, rejected: `${p} rejected`, withdrawn: `${p} withdrawn`, accepted: `${p} accepted into #${e.into} as revision ${e.rev}`,
+    declined: `${p} declined`, redacted: `${e.thing} redacted (redaction ${e.redaction})`, unredacted: `${e.thing} shown again (undo ${e.redaction})`,
+    flag: `${e.thing} flagged (flag ${e.flag})`, flag_dismissed: `flag ${e.flag} on ${e.thing} dismissed`,
+  }[e.kind] ?? e.kind;
+  return `${e.id}  ${when(e.at)}  ${what}${by}`;
+}
+
+/** Follow GET /api/watch: server-sent events, one line each. On a drop it reconnects after the last event printed. */
+async function watchFeed(ctx, f) {
+  let after = f.after === undefined ? undefined : /^\d+$/.test(f.after) ? Number(f.after) : NaN;
+  if (Number.isNaN(after)) throw usage('--after is an event id, a whole number');
+  let wait = 1, said = false;
+  for (;;) {
+    const headers = { 'x-mosaic-client': `mosaic-cli/${VERSION}`, 'user-agent': `mosaic-cli/${VERSION}`, accept: 'text/event-stream' };
+    if (ctx.key) headers.authorization = `Bearer ${ctx.key}`;
+    let r;
+    try { r = await fetch(`${ctx.url}/api/watch${after === undefined ? '' : `?after=${after}`}`, { headers }); }
+    catch (e) {
+      process.stderr.write(`can't reach ${ctx.url} (${e.cause?.code || e.message}); trying again in ${wait}s\n`);
+      await sleep(wait); wait = Math.min(wait * 2, 30); continue;
+    }
+    if (!r.ok) {
+      const e = await r.json().catch(() => ({}));
+      if (r.status < 500 && r.status !== 429) throw new Fail(e.error || `Mosaic answered with an error (${r.status})`, { status: r.status });
+      process.stderr.write(`${e.error || `Mosaic answered ${r.status}`}; trying again in ${wait}s\n`);
+      await sleep(wait); wait = Math.min(wait * 2, 30); continue;
+    }
+    wait = 1;
+    if (!said && !ctx.json) { process.stderr.write(`Watching ${ctx.url}. Ctrl-C stops.\n`); said = true; }
+    const dec = new TextDecoder();
+    let buf = '';
+    try {
+      for await (const chunk of r.body) {
+        buf += dec.decode(chunk, { stream: true }).replace(/\r\n/g, '\n');
+        let i;
+        while ((i = buf.indexOf('\n\n')) >= 0) {
+          const block = buf.slice(0, i);
+          buf = buf.slice(i + 2);
+          // The server says where it starts; a reconnect before any event goes on from there.
+          const start = /^: watching after event (\d+)$/m.exec(block);
+          if (start && after === undefined) after = Number(start[1]);
+          const data = block.split('\n').filter((l) => l.startsWith('data:')).map((l) => l.slice(5).replace(/^ /, '')).join('\n');
+          if (!data) continue;
+          let e;
+          try { e = JSON.parse(data); } catch { continue; }
+          if (Number.isSafeInteger(e.id)) after = e.id;
+          out(ctx.json ? JSON.stringify(e) : eventLine(e));
+        }
+      }
+    } catch { /* the connection dropped: go on after the last event */ }
+    await sleep(1);
+  }
+}
+
+
+/**
+ * Open a proposal of these changes and say what happened, like propose does. With --on, the change goes on top of
+ * that proposal's own changes as a suggestion for it: an edit of a row it already edits joins that edit.
+ */
+async function openOne(ctx, message, changes, uploads, f = {}) {
+  if (f.accept && !f.on) throw usage('--accept goes with --on <num>');
+  if (f.on) {
+    const parent = num(f.on);
+    const p = await get(ctx, `proposal/${parent}`);
+    const all = p.raw.map((x) => ({ ...x }));
+    for (const c of changes) {
+      const i = typeof c.record === 'string' ? all.findIndex((x) => x.record === c.record && (x.op === 'put' || x.op === 'delete')) : -1;
+      if (i < 0) all.push(c);
+      else if (c.op === 'put' && all[i].op === 'put') all[i] = { ...all[i], fields: { ...all[i].fields, ...c.fields } };
+      else all[i] = { ...c, base: all[i].base ?? c.base };
+    }
+    return suggestOne(ctx, parent, message, all, uploads, f.accept);
+  }
   const r = await api(ctx, 'proposals', { message, changes });
   if (ctx.json) return printJson(uploads.length ? { ...r, uploads } : r);
   out(`Opened #${r.num}: ${ctx.url}/#/p/${r.num}`);
   printChecks(r.checks);
+}
+
+/** Suggest a revision of a proposal; with accept, accept it into the proposal at once. */
+async function suggestOne(ctx, parent, message, changes, uploads, accept) {
+  const r = await api(ctx, 'proposals', { message, changes, parent });
+  let accepted = null;
+  if (accept) {
+    if (!r.checks.ok) {
+      if (ctx.json) return printJson({ ...r, ...(uploads.length ? { uploads } : {}), accepted: null });
+      out(`Suggested #${r.num} on #${parent}: ${ctx.url}/#/p/${r.num}`);
+      printChecks(r.checks);
+      throw new Fail(`#${r.num} was not accepted because its checks fail; fix it with mosaic edit ${r.num}`);
+    }
+    accepted = await api(ctx, `proposal/${r.num}/accept`, {});
+  }
+  if (ctx.json) return printJson({ ...r, ...(uploads.length ? { uploads } : {}), ...(accept ? { accepted } : {}) });
+  out(`Suggested #${r.num} on #${parent}: ${ctx.url}/#/p/${r.num}`);
+  printChecks(r.checks);
+  if (accepted) out(`Accepted #${r.num} into #${accepted.into} as its revision ${accepted.rev}.`);
 }
 
 /** A row as it stands now, and its table; refused when the row is deleted. */
@@ -1021,7 +1344,7 @@ function changeLines(c, all = [], files = {}, comments = []) {
         : op === 'type_edit' ? `change table ${rest.type}: ${JSON.stringify(rest)}`
           : op === 'field_edit' ? `change column ${rest.field} in ${rest.type}: ${JSON.stringify(rest)}` : JSON.stringify(c.raw ?? c);
   }
-  const said = (x) => `> ${x.by.name}, ${when(x.at)}${x.note ?? ''}: ${x.body.replace(/\n/g, '\n           ')}`;
+  const said = (x) => `> ${x.by.name}, ${when(x.at)}, comment:${x.id}${x.note ?? ''}: ${x.body.replace(/\n/g, '\n           ')}`;
   const lines = [head, ...comments.filter((x) => !x.column || !(c.fields ?? []).some((f) => f.column === x.column)).map((x) => `   ${said(x)}`)];
   const fields = [...(c.fields ?? [])].sort((a, b) => (names.indexOf(a.column) + 1 || 1e9) - (names.indexOf(b.column) + 1 || 1e9));
   for (const x of fields) {
@@ -1170,7 +1493,7 @@ function mainHelp() {
   const lines = ['mosaic: read Mosaic and propose changes to it from the command line.', '', 'Usage: mosaic <command> [options]'];
   const all = Object.entries(COMMANDS);
   const padded = pad(all.map(([n, c]) => [`  ${n}${c.args ? ` ${c.args}` : ''}`, c.summary]));
-  for (const g of ['Sign in', 'Read', 'Propose', 'Files', 'Update']) {
+  for (const g of ['Sign in', 'Read', 'Propose', 'Files', 'Flag and redact', 'Arbitration (admin)', 'Update']) {
     lines.push('', g);
     all.forEach(([, c], i) => { if (c.group === g) lines.push(padded[i]); });
   }
@@ -1197,6 +1520,7 @@ const OPTIONS = {
   example: { type: 'boolean' }, change: { type: 'string' }, column: { type: 'string' }, replace: { type: 'boolean' },
   where: { type: 'string', multiple: true }, sort: { type: 'string' }, fields: { type: 'string' }, all: { type: 'boolean' }, format: { type: 'string' },
   by: { type: 'string' }, table: { type: 'string' },
+  item: { type: 'string' }, reason: { type: 'string' }, columns: { type: 'string' }, flag: { type: 'string' }, after: { type: 'string' }, accept: { type: 'boolean' }, on: { type: 'string' },
   'no-wait': { type: 'boolean' }, name: { type: 'string' }, 'with-key': { type: 'boolean' },
   attach: { type: 'string', multiple: true }, output: { type: 'string', short: 'o' },
 };

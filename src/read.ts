@@ -1,10 +1,15 @@
 // Reading the record (README.md, "How the record works"): the tables, a table's rows, one row at any version,
 // its history, what changed between two versions, what links to it, and the log of commits. Values come back
 // by column name, as the table names them now, so a renamed column still reads under its new name.
+//
+// Redacted content (src/redact.ts) never comes back from here: a hidden value reads as a marker,
+// {redacted: true, note: "Redacted by Arbitration: <reason>", ...}, a redacted proposal's commit message reads as
+// that note, and filters and searches never match a hidden value.
 import type pg from 'pg';
 import { bad, MosaicError } from './errors.ts';
 import { ROW_ID } from './ids.ts';
 import { pointingAt } from './record.ts';
+import { hiddenAt, hiddenProposals, hiddenValues, marker, note, scrubber, type Hidden } from './redact.ts';
 import { findField, isDate, type FieldSpec, type TypeSpec } from './schema.ts';
 
 type Q = pg.Pool | pg.PoolClient;
@@ -31,9 +36,11 @@ export async function tables(q: Q): Promise<Table[]> {
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 
-async function values(q: Q, fieldsText: string, spec: TypeSpec): Promise<Record<string, unknown>> {
+/** A row version's values by column name. With mask, a value hidden in that row reads as a marker, and is never read. */
+async function values(q: Q, fieldsText: string, spec: TypeSpec, mask?: { record: string; hidden: Hidden }): Promise<Record<string, unknown>> {
   const ids = JSON.parse(fieldsText) as Record<string, string>;
-  const hashes = Object.values(ids);
+  const hide = (fid: string, h: string) => (mask ? hiddenAt(mask.hidden, mask.record, fid, h) : undefined);
+  const hashes = Object.entries(ids).filter(([fid, h]) => !hide(fid, h)).map(([, h]) => h);
   const texts = new Map<string, string>();
   if (hashes.length) {
     for (const b of (await q.query<{ hash: string; text: string }>('SELECT hash, text FROM ds.blobs WHERE hash = ANY($1)', [hashes])).rows) texts.set(b.hash, b.text);
@@ -41,9 +48,24 @@ async function values(q: Q, fieldsText: string, spec: TypeSpec): Promise<Record<
   const out: Record<string, unknown> = {};
   for (const [fid, h] of Object.entries(ids)) {
     const name = spec.fields.find((f) => f.id === fid)?.name ?? fid;
-    out[name] = JSON.parse(texts.get(h)!);
+    const i = hide(fid, h);
+    out[name] = i ? marker(i) : JSON.parse(texts.get(h)!);
   }
   return out;
+}
+
+/** SQL: true when this row's value in this column is not hidden by a redaction. */
+const notHidden = (record: string, field: string, hash: string) =>
+  `NOT EXISTS (SELECT 1 FROM arb.hidden_values x WHERE x.record = ${record} AND x.field = ${field} AND x.hash = ${hash})`;
+
+/**
+ * A commit's message, or the note in its place when the proposal it merged is redacted, with any hidden value it
+ * quotes taken out.
+ */
+async function messages<T extends { message: string; proposal: number | null }>(q: Q, list: T[]): Promise<T[]> {
+  const hidden = await hiddenProposals(q, list.map((x) => x.proposal));
+  const clean = await scrubber(q);
+  return list.map((x) => { const i = x.proposal === null ? undefined : hidden.get(x.proposal); return i ? { ...x, message: note(i), redacted: true } : { ...x, message: clean(x.message) }; });
 }
 
 /** Live rows of a table, newest change first. q finds words in any value. */
@@ -115,7 +137,8 @@ const likeOf = (s: string) => `%${s.replace(/[\\%_]/g, '\\$&')}%`;
 function filterSql(spec: TypeSpec, filters: Filter[], sort: string | undefined, params: unknown[]) {
   const p = (v: unknown) => { params.push(v); return `$${params.length}`; };
   // A column's value as jsonb, or NULL when the row has none.
-  const val = (f: FieldSpec) => `(SELECT b.text::jsonb FROM ds.blobs b WHERE b.hash = h.fields_text::jsonb ->> ${p(f.id)})`;
+  // A hidden value counts as empty: no filter or sort ever finds a row by what a redaction hides.
+  const val = (f: FieldSpec) => { const id = p(f.id); return `(SELECT b.text::jsonb FROM ds.blobs b WHERE b.hash = h.fields_text::jsonb ->> ${id} AND ${notHidden('h.record', id, 'b.hash')})`; };
   const typed = (f: FieldSpec, v: string) => {
     switch (f.datatype) {
       case 'number': case 'integer': return `(${v} #>> '{}')::numeric`;
@@ -168,12 +191,14 @@ export async function rows(q: Q, table: string, opts: { q?: string; limit?: numb
   const f = filterSql(t.spec, filters, opts.sort || undefined, params);
   const from = `FROM (SELECT DISTINCT ON (record) record, version, type, op, fields_text, commit_seq FROM ds.versions
         WHERE type = $1 ORDER BY record, version DESC) h JOIN ds.commits c ON c.seq = h.commit_seq
-      WHERE h.op = 'put' AND ($2::text IS NULL OR EXISTS (SELECT 1 FROM jsonb_each_text(h.fields_text::jsonb) f JOIN ds.blobs b ON b.hash = f.value WHERE b.text ILIKE $2)) ${f.where}`;
+      WHERE h.op = 'put' AND ($2::text IS NULL OR EXISTS (SELECT 1 FROM jsonb_each_text(h.fields_text::jsonb) f JOIN ds.blobs b ON b.hash = f.value
+        WHERE b.text ILIKE $2 AND ${notHidden('h.record', 'f.key', 'f.value')})) ${f.where}`;
   const total = Number((await q.query<{ n: string }>(`SELECT count(*) AS n ${from}`, params.slice(0, f.nWhere))).rows[0]!.n);
   const r = await q.query<{ record: string; version: number; fields_text: string; at: Date }>(
     `SELECT h.record, h.version, h.fields_text, c.at ${from} ORDER BY ${f.order} LIMIT ${limit} OFFSET ${offset}`, params);
+  const hidden = await hiddenValues(q, r.rows.map((x) => x.record));
   const out = [];
-  for (const x of r.rows) out.push({ id: x.record, version: x.version, changed_at: x.at.toISOString(), fields: await values(q, x.fields_text, t.spec) });
+  for (const x of r.rows) out.push({ id: x.record, version: x.version, changed_at: x.at.toISOString(), fields: await values(q, x.fields_text, t.spec, { record: x.record, hidden }) });
   return { table: t.spec.name, total, offset, rows: out, next: offset + out.length < total ? offset + out.length : null };
 }
 
@@ -187,13 +212,15 @@ export async function search(q: Q, words: string, opts: { limit?: number; table?
   const r = await q.query<{ record: string; version: number; type: string; fields_text: string; at: Date }>(
     `SELECT h.record, h.version, h.type, h.fields_text, c.at FROM (SELECT DISTINCT ON (record) record, version, type, op, fields_text, commit_seq FROM ds.versions
         WHERE ($3::text IS NULL OR type = $3) ORDER BY record, version DESC) h JOIN ds.commits c ON c.seq = h.commit_seq
-      WHERE h.op = 'put' AND EXISTS (SELECT 1 FROM jsonb_each_text(h.fields_text::jsonb) f JOIN ds.blobs b ON b.hash = f.value WHERE b.text ILIKE $1)
+      WHERE h.op = 'put' AND EXISTS (SELECT 1 FROM jsonb_each_text(h.fields_text::jsonb) f JOIN ds.blobs b ON b.hash = f.value
+        WHERE b.text ILIKE $1 AND ${notHidden('h.record', 'f.key', 'f.value')})
       ORDER BY c.seq DESC, h.record LIMIT $2`, [likeOf(w), limit, type]);
   const all = await specs(q);
+  const hidden = await hiddenValues(q, r.rows.map((x) => x.record));
   const out = [];
   for (const x of r.rows) {
     const spec = all.get(x.type)!.spec;
-    const fields = await values(q, x.fields_text, spec);
+    const fields = await values(q, x.fields_text, spec, { record: x.record, hidden });
     const f = spec.fields.find((f) => f.datatype === 'text' && typeof fields[f.name] === 'string');
     out.push({ id: x.record, table: spec.name, version: x.version, changed_at: x.at.toISOString(), title: f ? String(fields[f.name]).slice(0, 120) : x.record, fields });
   }
@@ -208,17 +235,24 @@ function rowId(id: unknown): string {
 /** One row as it stands, or at an older version, with who made that version, when and why. */
 export async function row(q: Q, id: unknown, version?: number) {
   const rid = rowId(id);
-  const r = await q.query<{ version: number; type: string; op: string; fields_text: string; seq: string; at: Date; person: string; name: string; message: string }>(
-    `SELECT v.version, v.type, v.op, v.fields_text, c.seq, c.at, c.person, c.name, c.message FROM ds.versions v JOIN ds.commits c ON c.seq = v.commit_seq
+  const r = await q.query<{ version: number; type: string; op: string; fields_text: string; seq: string; at: Date; person: string; name: string; message: string; proposal: number | null }>(
+    `SELECT v.version, v.type, v.op, v.fields_text, c.seq, c.at, c.person, c.name, c.message, (c.header_j->'proposal'->>'num')::int AS proposal
+       FROM ds.versions v JOIN ds.commits c ON c.seq = v.commit_seq
       WHERE v.record = $1 AND ($2::int IS NULL OR v.version = $2) ORDER BY v.version DESC LIMIT 1`, [rid, version ?? null]);
   const x = r.rows[0];
   if (!x) throw bad(version ? `row ${rid} has no version ${version}` : `no row ${rid}`);
   const latest = (await q.query<{ v: number }>('SELECT max(version) AS v FROM ds.versions WHERE record = $1', [rid])).rows[0]!.v;
   const t = (await specs(q)).get(x.type)!;
+  const hidden = await hiddenValues(q, [rid]);
+  const [m] = await messages(q, [{ message: x.message, proposal: x.proposal }]);
+  // Which of the row's versions are redacted now, and why: a value they hid reads as a marker wherever it still is.
+  const red = (await q.query<{ id: string; target: string; reason: string; name: string }>(
+    "SELECT id, target, reason, name FROM arb.active WHERE kind = 'version' AND target LIKE $1 ORDER BY id", [`${rid}@%`])).rows;
   return {
     id: rid, table: t.spec.name, version: x.version, latest, deleted: x.op === 'delete',
-    fields: x.op === 'put' ? await values(q, x.fields_text, t.spec) : {},
-    by: { person: x.person, name: x.name }, at: x.at.toISOString(), why: x.message, commit: Number(x.seq),
+    fields: x.op === 'put' ? await values(q, x.fields_text, t.spec, { record: rid, hidden }) : {},
+    by: { person: x.person, name: x.name }, at: x.at.toISOString(), why: m!.message, commit: Number(x.seq),
+    redactions: red.map((r) => ({ thing: r.target, version: Number(r.target.split('@')[1]), redaction: Number(r.id), note: note({ name: r.name, reason: r.reason }), reason: r.reason, by: r.name })),
   };
 }
 
@@ -232,6 +266,7 @@ export async function history(q: Q, id: unknown) {
       WHERE v.record = $1 ORDER BY v.version`, [rid]);
   if (!r.rows.length) throw bad(`no row ${rid}`);
   const all = await specs(q);
+  const why = new Map((await messages(q, r.rows.map((x) => ({ message: x.message, proposal: x.proposal, seq: x.seq })))).map((x) => [x.seq, x.message]));
   let prev: Record<string, string> = {};
   const out = [];
   for (const x of r.rows) {
@@ -241,7 +276,7 @@ export async function history(q: Q, id: unknown) {
       .map((fid) => spec.fields.find((f) => f.id === fid)?.name ?? fid);
     // Everyone credited in the merge that made this version (a proposal's author and anyone whose suggestion went in).
     const authors = x.authors?.length ? x.authors : [{ person: x.person, name: x.name }];
-    out.push({ version: x.version, op: x.op, changed, by: { person: x.person, name: x.name }, authors, proposal: x.proposal, at: x.at.toISOString(), why: x.message, commit: Number(x.seq) });
+    out.push({ version: x.version, op: x.op, changed, by: { person: x.person, name: x.name }, authors, proposal: x.proposal, at: x.at.toISOString(), why: why.get(x.seq) ?? x.message, commit: Number(x.seq) });
     prev = now;
   }
   return out.reverse();
@@ -265,7 +300,7 @@ export async function diff(q: Q, id: unknown, from?: number, to?: number) {
 
 /** The rows that link to this one or mention it in their text, like a wiki's "what links here". */
 export async function linksHere(q: Q, id: unknown) {
-  return pointingAt(q, rowId(id));
+  return pointingAt(q, rowId(id), { skipHidden: true });
 }
 
 /** The commits, newest first: who, when, why, and how much each wrote. */
@@ -275,9 +310,10 @@ export async function log(q: Q, opts: { limit?: number; before?: number } = {}) 
             jsonb_array_length(COALESCE(header_j->'types', '[]')) AS tables, header_j->'authors' AS authors, (header_j->'proposal'->>'num')::int AS proposal
        FROM ds.commits WHERE ($1::bigint IS NULL OR seq < $1) ORDER BY seq DESC LIMIT $2`,
     [opts.before ?? null, Math.min(Math.max(opts.limit ?? 50, 1), 500)]);
-  return r.rows.map((x) => ({
+  const why = await messages(q, r.rows.map((x) => ({ message: x.message, proposal: x.proposal })));
+  return r.rows.map((x, i) => ({
     seq: Number(x.seq), hash: x.hash, at: x.at.toISOString(), by: { person: x.person, name: x.name }, authors: x.authors?.length ? x.authors : [{ person: x.person, name: x.name }],
-    proposal: x.proposal, kind: x.kind, why: x.message, rows: Number(x.rows), tables: Number(x.tables),
+    proposal: x.proposal, kind: x.kind, why: why[i]!.message, rows: Number(x.rows), tables: Number(x.tables),
   }));
 }
 
@@ -296,8 +332,9 @@ export async function commit(q: Q, seq: unknown) {
   const names = await titles(q, vs.map((v) => v.record));
   const h = c.header_j;
   const by = { person: c.person, name: c.name };
+  const [m] = await messages(q, [{ message: c.message, proposal: (h.proposal as { num: number } | undefined)?.num ?? null }]);
   return {
-    seq: Number(c.seq), hash: c.hash, parent: c.parent, at: c.at.toISOString(), kind: c.kind, message: c.message, by,
+    seq: Number(c.seq), hash: c.hash, parent: c.parent, at: c.at.toISOString(), kind: c.kind, message: m!.message, ...(m!.message !== c.message ? { redacted: true } : {}), by,
     merged_by: (h.merged_by as Person | undefined) ?? null, proposal: (h.proposal as { num: number; rev: number } | undefined) ?? null,
     authors: (h.authors as Person[] | undefined)?.length ? h.authors as Person[] : [by],
     records: vs.map((v) => ({ id: v.record, table: all.get(v.type)?.spec.name ?? v.type, title: names[v.record]?.title ?? v.record, version: v.version, op: v.op })),
@@ -312,11 +349,13 @@ export async function titles(q: Q, ids: string[]) {
   const all = await specs(q);
   const r = await q.query<{ record: string; type: string; op: string; fields_text: string }>(
     `SELECT DISTINCT ON (record) record, type, op, fields_text FROM ds.versions WHERE record = ANY($1) ORDER BY record, version DESC`, [ids]);
+  const hidden = await hiddenValues(q, r.rows.map((x) => x.record));
   for (const x of r.rows) {
     const spec = all.get(x.type)!.spec;
     let title = x.record;
     if (x.op === 'put') {
-      const v = await values(q, x.fields_text, spec);
+      // A hidden value is a marker, never a string, so a title skips it for the next text column or the row id.
+      const v = await values(q, x.fields_text, spec, { record: x.record, hidden });
       const f = spec.fields.find((f) => f.datatype === 'text' && typeof v[f.name] === 'string');
       if (f) title = String(v[f.name]).slice(0, 120);
     }
