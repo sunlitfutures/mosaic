@@ -16,3 +16,4 @@ export * from './need-sign-in';
 export * from './proposal-card';
 export * from './log-entry';
 export * from './stamp';
+export * from './column-head';
