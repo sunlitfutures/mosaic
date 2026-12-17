@@ -23,6 +23,9 @@ import { storeFromEnv } from './store.ts';
 import * as redact from './redact.ts';
 import { feed, type FeedEvent } from './feed.ts';
 import { verifyChain } from './verify.ts';
+import * as stamps from './stamps.ts';
+import * as personStamps from './person-stamps.ts';
+import { exportAll } from './export.ts';
 import * as agentlog from './agentlog.ts';
 
 // The page is the React app in web/, built into web/dist (cd web && npm run build). Every file in it is served.
@@ -208,7 +211,21 @@ async function getApi(parts: string[], u: URLSearchParams, me: Me): Promise<unkn
     case 'flags': return redact.flags(pool, me.current ? actor(me) : null, { state: u.get('state') ?? undefined, mine: ['1', 'true'].includes(u.get('mine') ?? ''), limit: int(u.get('limit')) });
     case 'redactions': return redact.redactions(pool, { limit: int(u.get('limit')), thing: u.get('thing') || undefined });
     case 'feed': return feed(pool, { after: int(u.get('after')), limit: int(u.get('limit')), admin: Boolean(me.current?.admin) });
-    case 'verify': return verifyChain(pool);
+    case 'verify': {
+      const chain = await verifyChain(pool);
+      const st = await stamps.verifyStamps(pool);
+      const ps = await personStamps.verifyPersonStamps(pool);
+      return { ...chain, ok: chain.ok && st.ok && ps.ok, problems: [...chain.problems, ...st.problems, ...ps.problems],
+        stamps: { stamped: st.stamped, backfilled: st.backfilled, unstamped: st.unstamped, people: { checked: ps.checked, problems: ps.problems } } };
+    }
+    // Stamps (src/stamps.ts): Mosaic's public keys, and everything needed to check the record offline.
+    case 'stamps': {
+      if (id === 'key') return stamps.keys(pool);
+      // Person stamps (src/person-stamps.ts): anyone reads an account's public stamp keys.
+      if (id === 'keys' && parts.length === 2) return personStamps.listKeys(pool, u.get('person'));
+      throw new MosaicError(404, 'no such path');
+    }
+    case 'export': return exportAll(pool);
     // Arbitration's log (src/agentlog.ts): anyone reads it; nothing here answers or steers the agent.
     case 'arbitration': {
       if (id === 'log') return agentlog.read(pool, { before: int(u.get('before')), after: int(u.get('after')), limit: int(u.get('limit')), item: u.get('item') || undefined, run: u.get('run') || undefined, day: u.get('day') || undefined, tz: u.get('tz') || undefined });
@@ -333,17 +350,25 @@ async function postApi(parts: string[], b: Record<string, unknown>, me: Me, ip: 
       }
       break;
     }
-    case 'proposals': return proposals.open(pool, await writer(me), { message: b.message, changes: b.changes, parent: b.parent ?? undefined });
+    case 'proposals': return proposals.open(pool, await writer(me), { message: b.message, changes: b.changes, parent: b.parent ?? undefined, stamp: b.stamp });
+    // Person stamps: register or revoke this account's own stamp keys, signed in or with its agent key.
+    case 'stamps': {
+      if (id !== 'keys') break;
+      const a = actor(me);
+      if (parts.length === 2) return personStamps.addKey(pool, a, { public_key: b.public_key, label: b.label, proof: b.proof });
+      if (parts.length === 4 && parts[3] === 'revoke') return personStamps.revokeKey(pool, a, action);
+      break;
+    }
     case 'proposal': {
       const num = int(id ?? null);
       const a = await writer(me);
       switch (action) {
-        case 'merge': return proposals.merge(pool, a, num, { message: b.message });
+        case 'merge': return proposals.merge(pool, a, num, { message: b.message, stamp: b.stamp });
         case 'accept': return proposals.accept(pool, a, num);
         case 'reject': return proposals.reject(pool, a, num, b.reason);
         case 'withdraw': return proposals.withdraw(pool, a, num);
         case 'comment': return proposals.comment(pool, a, num, { body: b.body, change: b.change, column: b.column });
-        case 'revise': return proposals.revise(pool, a, num, { message: b.message, changes: b.changes });
+        case 'revise': return proposals.revise(pool, a, num, { message: b.message, changes: b.changes, stamp: b.stamp });
         case 'decline': return proposals.decline(pool, a, num, b.reason);
       }
       break;
@@ -375,7 +400,7 @@ async function postApi(parts: string[], b: Record<string, unknown>, me: Me, ip: 
 // ---- the log of what happens (sql/04-events.sql) ------------------------------------------------------------
 
 // The page polls these to stay current; they say nothing about what anyone read or did.
-const QUIET = new Set(['head', 'me', 'titles', 'photo', 'account', 'cli', 'files', 'feed', 'queue', 'flags', 'verify', 'arbitration']);
+const QUIET = new Set(['stamps', 'export', 'head', 'me', 'titles', 'photo', 'account', 'cli', 'files', 'feed', 'queue', 'flags', 'verify', 'arbitration']);
 const WRITES: Record<string, string> = { signup: 'signup', signin: 'signin', switch: 'switch', signout: 'signout', proposals: 'propose', account: 'account_update', vouch: 'vouch' };
 // Emailed codes: each one sent, and each try, right or wrong. Never the code, and never the email.
 const CODE_KINDS: Record<string, string> = { 'email/send': 'code_send', 'email/verify': 'email_verify', 'signin/code': 'code_send' };
@@ -639,10 +664,16 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
   res.end(f.body);
 }
 
+// Stamps: this server's signing key, published if new, and a stamp on every commit made before it had one.
+const stamping = stamps.signerFromEnv();
+await stamps.useKey(pool, stamping.signer);
+const backfilled = await stamps.backfill(pool);
+
 const port = Number(process.env.PORT ?? 8080);
 createServer((req, res) => { handle(req, res).catch(() => send(res, 500, 'text/plain', 'error')); })
   .listen(port, () => {
     console.log(`mosaic preview on :${port}, build ${build}, files in ${store.where}`);
     if (!files.size) console.log('the page is not built (web/dist is missing): run npm run web');
     console.log(mailer.note);
+    console.log(`${stamping.note}${backfilled ? `; stamped ${backfilled} earlier commits` : ''}`);
   });

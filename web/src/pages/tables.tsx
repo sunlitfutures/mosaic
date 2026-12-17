@@ -8,7 +8,7 @@ import { Input } from '@/components/ui/input';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import {
   A, Actions, ChecksBadge, Counts, DataTable, Diff, EmptyState, FileLink, H2, H3, Linkified, MentionText, ModControls, Mono, Muted,
-  Notice, PageHeader, QuietA, Redacted, RowLink, StateBadge, Tag, Value, WaitingBadge, Badge, ProposalTable } from '@/components/mosaic';
+  Notice, PageHeader, QuietA, Redacted, RowLink, StateBadge, Tag, Value, WaitingBadge, Badge, ProposalTable, CommitStamp } from '@/components/mosaic';
 import { Loaded, usePage } from '@/app/load';
 import { get } from '@/lib/api';
 import { fileMeta, fileRefs, isRedacted, loadFiles, pointers, specOf, specs, titleOf, titlesFor, type Column, type Spec, type TableInfo, type Titles } from '@/lib/data';
@@ -85,7 +85,7 @@ export function CommitPage({ seq }: { seq: number }) {
     const body = rest.join('\n').trim();
     return <>
       <PageHeader crumbs={[{ href: '#/log', label: 'Log' }]} title={<>{title} <span className="text-muted-foreground font-normal">commit #{c.seq}</span></>}
-        lede={<span className="text-sm">{when(c.at)}{c.merged_by ? ` · merged by ${c.merged_by.name}` : ''}{c.proposal ? <> · from <A href={`#/p/${c.proposal.num}?rev=${c.proposal.rev}`}>proposal #{c.proposal.num}</A>, revision {c.proposal.rev}</> : null}</span>} />
+        lede={<span className="text-sm">{when(c.at)}{c.merged_by ? ` · merged by ${c.merged_by.name}` : ''}{c.proposal ? <> · from <A href={`#/p/${c.proposal.num}?rev=${c.proposal.rev}`}>proposal #{c.proposal.num}</A>, revision {c.proposal.rev}</> : null}{c.stamp || c.stamped_by?.length ? <> <CommitStamp stamp={c.stamp} people={c.stamped_by} /></> : null}</span>} />
       {body ? <Card className="py-4"><CardContent className="px-4 whitespace-pre-wrap [overflow-wrap:anywhere]"><Linkified text={body} /></CardContent></Card> : null}
       <H2>Written by</H2>
       <p>{c.authors.map((a: any) => a.name).join(', ')}</p>
