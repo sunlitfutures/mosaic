@@ -4,7 +4,7 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Textarea } from '@/components/ui/textarea';
-import { A, Actions, ChecksBadge, DataTable, ErrorLine, H2, H3, Linkified, ModControls, Mono, Muted, NeedSignIn, Notice, PageHeader, PersonAvatar, QuietA, Redacted, RichText, StateBadge, Tag, WaitingBadge } from '@/components/mosaic';
+import { A, Actions, ChecksBadge, DataTable, ErrorLine, H2, H3, Linkified, ModControls, Mono, Muted, NeedSignIn, Notice, PageHeader, PersonAvatar, QuietA, Redacted, RichText, StateBadge, Tag, WaitingBadge, RevisionStamp } from '@/components/mosaic';
 import { CommentForm, CommentItem, ProposalCard, ProposalTable, ProposalTree, type CardContext, type Comment, type Problem, type ProposalRow } from '@/components/mosaic/proposal-card';
 import { api, get } from '@/lib/api';
 import { fileRefs, loadFiles, newRowNames, pointers, specOf, specs, titleOf, titlesFor, type TableInfo, type Titles } from '@/lib/data';
@@ -200,7 +200,7 @@ function Proposal({ p, all, t }: ProposalData) {
     <Muted className="mb-3">Open any revision to read it as it was.</Muted>
     <DataTable rows={p.revisions} href={(r: any) => revHref(r.rev)} rowClass={(r: any) => cn(r.rev === p.viewing_rev && 'bg-muted/50')} columns={[
       { head: 'Rev', num: true, className: 'w-14', cell: (r: any) => <Mono><A href={revHref(r.rev)}>{r.rev}</A></Mono> },
-      { head: 'By', cell: (r: any) => <>{r.by.name}{r.rev === p.viewing_rev ? <> <Tag>shown</Tag></> : null}</> },
+      { head: 'By', cell: (r: any) => <>{r.by.name}{r.stamp ? <> <RevisionStamp stamp={r.stamp} /></> : null}{r.rev === p.viewing_rev ? <> <Tag>shown</Tag></> : null}</> },
       { head: 'How', hideNarrow: true, cell: (r: any) => <>{r.from ? <>accepted <A href={`#/p/${r.from}`}>suggestion #{r.from}</A></> : r.rev === 1 ? 'opened' : 'edited'}{p.parent && r.parent_rev ? <span className="text-muted-foreground text-sm"> on #{p.parent} revision {r.parent_rev}</span> : null}</> },
       { head: 'When', cell: (r: any) => <span className="text-muted-foreground">{when(r.at)}</span> },
     ]} />
