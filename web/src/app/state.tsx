@@ -66,7 +66,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     const r = route.parts[0];
-    if (r !== 'signin' && r !== 'signup' && r !== 'verify') sessionStorage.setItem('mosaic.back', location.hash || '#/');
+    if (r !== 'signin' && r !== 'signup' && r !== 'verify') sessionStorage.setItem('mosaic.back', location.hash || '/');
   }, [route]);
 
   const heldStill = () => {
@@ -123,5 +123,8 @@ export function useHold(on: boolean) {
   const { hold } = useApp();
   useEffect(() => { if (!on) return; hold(true); return () => hold(false); }, [on]);
 }
-export const goBack = () => { location.hash = sessionStorage.getItem('mosaic.back') || '#/'; };
+export const goBack = () => {
+  const back = sessionStorage.getItem('mosaic.back') || '#/';
+  location.hash = back === '/' ? '' : back;
+};
 export const go = (hash: string) => { location.hash = hash; };

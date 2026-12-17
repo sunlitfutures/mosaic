@@ -1,6 +1,7 @@
 // The frame around every page: the header (name, Preview tag, nav, Offline, the account at the right),
 // the stale bar under it, and the preview footer.
 import { useEffect, useRef, useState, type ReactNode } from 'react';
+import mark from '@/brand/sunlit.svg';
 import { ChevronDown } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -28,7 +29,7 @@ export function Layout({ children }: { children: ReactNode }) {
   return <div className="min-h-svh">
     <header ref={header} className="sticky top-0 z-20 border-b bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/80">
       <div className="mx-auto flex max-w-5xl flex-wrap items-center gap-x-4 gap-y-1 px-4 py-2.5 sm:px-6">
-        <a href="#/" className="text-lg font-semibold tracking-tight text-foreground">Mosaic</a>
+        <a href="/" className="inline-flex items-center gap-1.5 text-lg font-semibold tracking-tight text-foreground" title="Search Mosaic"><img src={mark} width="18" height="18" alt="" className="dark:invert" />Mosaic</a>
         {mode === 'preview' ? <Badge variant="outline" className="hidden sm:inline-flex">Preview</Badge> : null}
         <nav className="order-3 -mx-2 flex w-full gap-1 sm:order-none sm:mx-0 sm:w-auto">
           {NAV.map(([k, href, label]) => <Button key={k} asChild variant="ghost" size="sm" className={cn('text-muted-foreground', on === k && 'bg-accent text-accent-foreground')}>

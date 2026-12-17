@@ -1,0 +1,298 @@
+.mosaic-index {
+  --paper: #fffbf5;
+  --ink: #211e22;
+  --rust: #b33e22;
+  --muted-text: #635f5d;
+  --placeholder: #756e69;
+  --rule: #e7dfd5;
+  --search-rule: #393633;
+  --sunrise-ink: #c74021;
+  color-scheme: light;
+  background: var(--paper);
+  color: var(--ink);
+  min-height: 100svh;
+  display: flex;
+  flex-direction: column;
+  font: 400 18px/1.43 serif;
+}
+@media (prefers-color-scheme: dark) {
+  .mosaic-index {
+    --paper: #0a0a0a;
+    --ink: #fafafa;
+    --rust: #f0a080;
+    --muted-text: #bdbdbd;
+    --placeholder: #a3a3a3;
+    --rule: #292929;
+    --search-rule: #737373;
+    --sunrise-ink: #ff9a74;
+    color-scheme: dark;
+  }
+  .mosaic-index .sunlit img {
+    filter: invert(1);
+  }
+}
+.mosaic-index :is(a, button) {
+  cursor: pointer;
+  transition: color 0.2s;
+}
+.mosaic-index :is(a, button):hover {
+  color: var(--rust);
+}
+.mosaic-index :focus-visible {
+  outline: 2px solid #5c84c8;
+  outline-offset: 3px;
+}
+.mosaic-index :is(header, footer, nav, .sunlit, .enter, .eyebrow, .lookup, .hit) {
+  display: flex;
+  align-items: center;
+}
+.mosaic-index :is(header, footer, .eyebrow) {
+  justify-content: space-between;
+}
+.mosaic-index header {
+  height: 76px;
+  border-bottom: 1px solid var(--rule);
+  padding: 0 5%;
+}
+.mosaic-index .sunlit {
+  font-size: 21px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: -0.025em;
+  gap: 6px;
+}
+.mosaic-index nav {
+  gap: 26px;
+  font-size: 16px;
+}
+.mosaic-index .enter {
+  position: relative;
+  min-height: 44px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.mosaic-index .enter::after {
+  content: '';
+  position: absolute;
+  inset: auto 0 7px;
+  height: 1px;
+  background: var(--rust);
+  transform: scaleX(0);
+  transform-origin: left;
+}
+.mosaic-index .enter:is(:hover, :focus-visible)::after {
+  transform: scaleX(1);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .mosaic-index .enter::after {
+    transition: transform 160ms ease-out;
+  }
+}
+.mosaic-index .sky {
+  position: relative;
+  overflow: hidden;
+}
+.mosaic-index .sky > svg {
+  width: 100%;
+  height: clamp(300px, min(32vw, 46vh), 680px);
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+  mask-image: linear-gradient(#0009, #000 15%, #000 74%, transparent);
+}
+.mosaic-index .sky button {
+  position: absolute;
+  right: 4%;
+  bottom: 3%;
+  padding: 10px;
+  color: var(--muted-text);
+}
+.mosaic-index .sunrise-label {
+  fill: var(--sunrise-ink);
+  stroke: var(--paper);
+}
+.mosaic-index .band {
+  animation: sky-drift 12s linear infinite alternate;
+}
+.mosaic-index .band:nth-child(odd) {
+  animation-direction: alternate-reverse;
+  animation-duration: 18s;
+}
+.mosaic-index .still .band {
+  animation-play-state: paused;
+}
+@keyframes sky-drift {
+  from {
+    translate: -12px;
+  }
+  to {
+    translate: 16px;
+  }
+}
+.mosaic-index .catalog {
+  width: 89%;
+  max-width: 1330px;
+  margin: 4vh auto 0;
+  display: grid;
+  grid-template-columns: 42% minmax(0, 1fr);
+  gap: 7%;
+  padding-bottom: 70px;
+}
+.mosaic-index h1 {
+  font-size: clamp(86px, 10vw, 190px);
+  font-weight: 500;
+  line-height: 0.9;
+  letter-spacing: -0.055em;
+}
+.mosaic-index p {
+  color: var(--muted-text);
+  text-wrap: pretty;
+  overflow-wrap: anywhere;
+}
+.mosaic-index .lead p {
+  max-width: 380px;
+  font-size: 21px;
+  margin-top: 22px;
+}
+
+.mosaic-index .eyebrow {
+  font-size: 16px;
+  color: var(--muted-text);
+  gap: 16px;
+  overflow-wrap: anywhere;
+}
+.mosaic-index .eyebrow :is(a, button) {
+  color: var(--rust);
+  white-space: nowrap;
+}
+.mosaic-index .eyebrow button:disabled {
+  color: var(--muted-text);
+  cursor: default;
+}
+.mosaic-index .index-table {
+  display: grid;
+  align-items: center;
+  grid-template-columns: 1fr 28% 78px;
+  gap: 15px;
+  text-align: left;
+  font-size: 19px;
+  padding: 14px 0;
+  width: 100%;
+  border-bottom: 1px solid var(--rule);
+  overflow-wrap: anywhere;
+}
+.index-table small {
+  text-align: right;
+  color: var(--muted-text);
+  font-variant-numeric: tabular-nums;
+}
+.index-table .ticks i {
+  display: block;
+  height: 14px;
+  background: repeating-linear-gradient(to right, currentColor 0 3px, transparent 3px 5px);
+  transition: transform 0.2s;
+}
+.index-table:hover .ticks i {
+  transform: scaleY(1.35);
+}
+.mosaic-index .hint {
+  margin-top: 15px;
+  font-size: 16px;
+}
+.mosaic-index .lookup + .eyebrow {
+  margin-top: 16px;
+}
+.mosaic-index .lookup {
+  border-bottom: 1px solid var(--search-rule);
+  gap: 10px;
+  margin: 6px 0 0;
+}
+.mosaic-index input {
+  min-width: 0;
+  flex: 1;
+  font-family: inherit;
+  font-size: 24px;
+  line-height: 1.8;
+  color: var(--ink);
+}
+.mosaic-index input::-webkit-search-cancel-button {
+  display: none;
+}
+.mosaic-index input::placeholder {
+  color: var(--placeholder);
+}
+.mosaic-index .lookup button {
+  padding: 8px;
+}
+.mosaic-index .hit {
+  gap: 10px;
+  padding: 13px 0;
+  border-bottom: 1px solid var(--rule);
+}
+.mosaic-index .hit span {
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+.mosaic-index .hit small {
+  color: var(--muted-text);
+  max-width: 40%;
+  overflow-wrap: anywhere;
+}
+.mosaic-index footer {
+  border-top: 1px solid var(--rule);
+  padding: 22px 5%;
+  font-size: 15px;
+  margin-top: auto;
+  color: var(--muted-text);
+  gap: 16px;
+  flex-wrap: wrap;
+}
+@media (max-width: 760px) {
+  .mosaic-index header {
+    height: 68px;
+  }
+  .mosaic-index .sunlit {
+    font-size: 17px;
+  }
+  .mosaic-index nav {
+    gap: 14px;
+    font-size: 15px;
+  }
+  .mosaic-index .catalog {
+    display: block;
+    margin-top: 14px;
+    padding-bottom: 44px;
+  }
+  .mosaic-index .lead p {
+    margin-top: 14px;
+    font-size: 18px;
+  }
+  .mosaic-index .explore {
+    margin-top: 32px;
+  }
+  .mosaic-index .sky > svg {
+    height: clamp(185px, 30svh, 320px);
+  }
+  .mosaic-index .index-table {
+    font-size: 17px;
+    gap: 9px;
+    grid-template-columns: 1fr 25% 64px;
+  }
+  .mosaic-index input {
+    font-size: 22px;
+  }
+}
+@media (max-width: 430px) {
+  .mosaic-index header a[href='#/proposals'] {
+    display: none;
+  }
+}
+@media (max-width: 360px) {
+  .mosaic-index header nav {
+    gap: 7px;
+  }
+  .mosaic-index .enter {
+    font-size: 14px;
+  }
+  .mosaic-index .sunlit {
+    font-size: 15px;
+  }
+}
