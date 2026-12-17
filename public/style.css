@@ -113,18 +113,16 @@ textarea { min-height: 70px; resize: vertical; }
 .msg, .comment { overflow-wrap: anywhere; }
 td { overflow-wrap: anywhere; }
 
-/* Polish: labels on one line, changed fields marked, the guide */
+/* Polish: labels on one line, changed fields marked */
 form.stack label .lab { color: var(--ink2); font-size: 13px; }
 form.stack label .lab b { color: var(--ink); font-weight: 600; }
 form.stack label.changed { box-shadow: inset 3px 0 0 var(--accent); padding-left: 10px; }
 form.stack label.check { display: flex; gap: 8px; align-items: center; color: var(--ink); font-size: 14px; }
 form.stack .two { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.stepper { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin: 12px 0; }
+.stepper .btn { white-space: nowrap; }
+.stepper > span.muted { text-align: center; }
 .linkbtn { font: inherit; background: none; border: 0; color: var(--accent); cursor: pointer; padding: 0 0 0 6px; text-decoration: underline; }
-.guide-banner { display: flex; gap: 6px; flex-wrap: wrap; align-items: baseline; }
-.step { display: grid; grid-template-columns: 32px 1fr; gap: 12px; padding: 16px 0; border-bottom: 1px solid var(--line); }
-.step .num { width: 28px; height: 28px; border-radius: 50%; background: var(--ink); color: var(--bg); display: grid; place-items: center; font-weight: 650; font-size: 14px; }
-.step h3 { margin: 2px 0 4px; font-size: 16px; }
-.step p { margin: 0 0 4px; }
 @media (max-width: 600px) { nav { gap: 10px; } form.stack .two { grid-template-columns: 1fr; } }
 [hidden] { display: none !important; }
 .change details summary { font-size: 12px; color: var(--ink3); }
@@ -144,15 +142,12 @@ form.stack .two { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .counts .rem { color: var(--bad); }
 
 /* Every version of a row */
-.stepper { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin: 12px 0; }
 .ver { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; margin: 10px 0; overflow: hidden; }
 .ver.here { border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); box-shadow: inset 3px 0 0 var(--accent); }
 .ver .vhead { padding: 10px 12px 2px; display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; }
 .ver .vhead a { color: var(--ink); text-decoration: none; }
 .ver .vwhy { padding: 2px 12px 10px; font-size: 14px; }
 .ver table { border: 0; border-top: 1px solid var(--line); border-radius: 0; }
-.stepper .btn { white-space: nowrap; }
-.stepper > span.muted { text-align: center; }
 
 /* Who wrote this row */
 .authors { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
