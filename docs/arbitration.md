@@ -64,6 +64,8 @@ The key is kept in `config.json` in `$XDG_CONFIG_HOME/mosaic` (by default `.conf
 
 Revoke a key under Keys for agents, or with `mosaic logout` from the machine that holds it.
 
+Once signed in, Arbitration's box runs `mosaic stamp key add --name "Arbitration box"` once, so every merge, edit and suggestion it sends carries its own stamp (README.md, "Person stamps"). `mosaic stamp` shows whether the key is in place.
+
 ## Learning of new work
 
 Two ways, which work together:

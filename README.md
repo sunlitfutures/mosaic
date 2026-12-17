@@ -10,7 +10,7 @@ Mosaic is being built in stages. Each stage is one pull request, reviewed before
 | — | A browse page: tables, rows, versions, what changed, what links here, the log | Done |
 | 2 | Edit proposals: every change is proposed, checked, discussed and merged whole or not at all; suggestions stack on proposals | Done (with preview accounts) |
 | 3 | A web API and a `mosaic` command line | Partly done: the command line, on the API the page uses (not yet documented or versioned on its own) |
-| 4 | Stamps: every change signed by its author | |
+| 4 | Stamps: every change signed by Mosaic, and by its author when they choose | Done |
 | 5 | Accounts and levels | |
 | 6 | Pages to browse and review | |
 | 7 | Files: documents and sources attached to rows | Done |
@@ -186,6 +186,7 @@ Sign in
   login                          Sign in through the site; keeps a key for this computer
   logout                         Forget this computer's key and revoke it
   whoami                         Who you are signed in as, and whether vouched and email verified
+  stamp [key add|list|revoke]    Sign what you propose and merge with your own key
 
 Read
   tables                         Every table and what it means
@@ -257,6 +258,30 @@ A row can carry the documents it comes from: a law's official text, a court's ru
 - **Reading needs no account.** `GET /api/files/<sha256>` sends the bytes with the type Mosaic found, `X-Content-Type-Options: nosniff`, and a cache of an hour (a redaction can stop a file being sent). Images and PDFs open in the browser; anything else downloads. Nothing a file holds can run on Mosaic's own pages. `GET /api/files?ids=<sha256>,...` says what each file is.
 - **What is known about each file** is in `ds.files` (sql/11-files.sql), append-only like the canon, and every upload goes in the event log.
 - **Where the bytes go** is a setting (src/store.ts). With `MOSAIC_S3_BUCKET` they go in that S3 bucket under `files/<sha256>`, signed with the instance's role or `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, in `AWS_REGION`; the app needs `s3:PutObject` and `s3:GetObject` on `files/*`. Without it they go in the folder `MOSAIC_FILES_DIR` (by default `data/files`), as `<sha256>`. Moving them is a copy and a change of setting, since the database only holds sha256s.
+
+## Stamps
+
+Every commit is signed. Mosaic signs each one with its own key, and a person can sign what they propose and merge with theirs. Anyone can check every signature with nothing but the public keys, offline.
+
+- **Mosaic's stamp.** When a proposal merges, the server signs the commit in the same transaction: an Ed25519 signature over the canonical JSON `{"hash":"<commit hash>","seq":<seq>,"what":"mosaic.commit"}`. The commit's hash already covers its header and the hash of the commit before it, so one stamp vouches for the whole history up to it. Commits made before stamps existed were stamped once when the server first started with its key, and are marked `backfilled`.
+- **The public key.** `GET /api/stamps/key` lists every key Mosaic has stamped with, oldest first, with the one in use as `current`. A stamp names its key by id, the sha256 of the raw 32-byte public key. A new key is added when the server starts with one it hasn't used; stamps made with an older key stay valid. Mosaic's key since December 17, 2026:
+  - id `a14a3b4965027d88c695a3794a5da5836edf8f68cc8b0c0de53123a8ffbc2999`
+  - public key (base64, raw 32 bytes) `3Bnue1jGlFtasxwHulJtpUWmnnPs9+0tOYmq7g9Lqy0=`
+- **Where they show.** `GET /api/commit/<seq>` and each log entry have `stamp` (key, sig, at, backfilled), and the page shows a Stamped mark on the commit; tap it for who signed and with which key. Keys and stamps are only ever added (`ds.stamp_keys`, `ds.commit_stamps`, sql/14-stamps.sql).
+- **Check it yourself.** `mosaic verify` downloads `GET /api/export` (every commit with its header, every row and table version, every value, every stamp and key) and checks it on your computer: each commit follows the one before, each hash is the sha256 of its header, every version and value matches the hash its commit names, Mosaic's stamp on each commit holds, and every person's stamp holds. It says plainly what passed, lists any problem and exits 1 if there is one. `mosaic verify -o export.json` keeps the export; `mosaic verify --file export.json` checks a saved one. `GET /api/verify` runs the same checks on the server, against the database itself.
+- **Redactions.** An export leaves out what is redacted: a hidden value's text, and the header of a redacted proposal's commit (its note in its place). Their hashes stay, so the chain still links and every stamp still checks; `mosaic verify` says how many hashes it took as given.
+- **Running it.** The server reads its key from `MOSAIC_STAMP_KEY`, the 32-byte Ed25519 seed in base64; in production it comes from Parameter Store (`/sunlit/prod/mosaic-stamp-key`). Without one, a dev or test server uses a throwaway key, and production stamps nothing until the key is set, then stamps what it missed at the next start.
+
+### Person stamps
+
+A person can sign what they write and merge with their own key, so anyone can check who wrote a revision and who merged it without trusting Mosaic.
+
+- **One command sets it up.** `mosaic stamp key add` makes an Ed25519 key on this computer. The private key stays in the config folder as `stamp-<account id>.pem`, readable only by you. The public key goes to Mosaic with a proof that you hold it. From then on every proposal, edit, suggestion and merge the command line sends for that account is stamped. `mosaic stamp` shows the state; `mosaic stamp key list` and `mosaic stamp key revoke <id>` manage keys. Without a key, everything works as before, unstamped.
+- **A stamp signs hashes, not content.** It signs a canonical JSON statement (src/canon.ts). A revision's says `{"at","changes":sha256(canonical changes),"message":sha256(message),"on":<the proposal it is on, or null>,"person","what":"mosaic.revision"}`; a merge's says `{"at","changes":sha256(the revision's changes),"person","proposal","rev","what":"mosaic.merge"}`. A redaction never needs to hide one.
+- **The server checks it before keeping it.** A request carries `"stamp": {"key","statement","sig"}` on `POST /api/proposals`, `proposal/<n>/revise` or `proposal/<n>/merge`. The key must be the acting account's and not revoked, the signature must hold, every field must match what is stored, a merge must name the newest revision, and `at` must be within 10 minutes. Anything else is refused with 400 and nothing is written.
+- **Accepted suggestions keep their stamp.** When a suggestion becomes a proposal's next revision, its author's stamp comes with it; it named that proposal as the one it is on.
+- **Where they show.** Each revision in `GET /api/proposal/<n>` has `stamp` (name, person, key, at) and `changes_hash`. `GET /api/commit/<seq>` and the log have `stamped_by`: the merged revision's author and the merger. `GET /api/stamps/keys?person=<id>` lists anyone's keys, revoked ones too. `GET /api/verify` checks every stamp (`stamps.people`), and `GET /api/export` has `person_keys` and `person_stamps`, each checkable with the public key alone.
+- **Keys are revoked, never removed.** A revoked key stamps nothing new; what it stamped before still checks. Keys and stamps live in `acct.stamp_keys` and `ds.person_stamps` (sql/15-person-stamps.sql), and the database refuses any other change.
 
 ## Arbitration
 
