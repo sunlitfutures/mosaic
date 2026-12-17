@@ -210,8 +210,9 @@ async function getApi(parts: string[], u: URLSearchParams, me: Me): Promise<unkn
     case 'verify': return verifyChain(pool);
     // Arbitration's log (src/agentlog.ts): anyone reads it; nothing here answers or steers the agent.
     case 'arbitration': {
-      if (id === 'log') return agentlog.read(pool, { before: int(u.get('before')), after: int(u.get('after')), limit: int(u.get('limit')), item: u.get('item') || undefined, run: u.get('run') || undefined });
+      if (id === 'log') return agentlog.read(pool, { before: int(u.get('before')), after: int(u.get('after')), limit: int(u.get('limit')), item: u.get('item') || undefined, run: u.get('run') || undefined, day: u.get('day') || undefined, tz: u.get('tz') || undefined });
       if (id === 'items') return agentlog.logItems(pool, int(u.get('limit')) ?? 100);
+      if (id === 'days') return agentlog.logDays(pool, { tz: u.get('tz') || undefined });
       throw new MosaicError(404, 'no such path');
     }
     default: throw new MosaicError(404, 'no such path');

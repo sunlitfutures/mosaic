@@ -151,10 +151,15 @@ Arbitration's server reports every step its agent takes, and anyone can read the
 | `item` | the proposal (`#12`, or `12`) or flag (`flag:3`) it is about |
 | `cost_usd` | dollars spent so far in this run (`cost` works too) |
 | `run` | an id for one run of the agent |
+| `usage` | what one turn used, on its "turn done" entry: `{input, cache_write, cache_read, output, cost_usd}`, tokens as whole numbers and the turn's own cost in dollars (not a running total) |
 
 Each of `text`, `input` and `output` is cut to 20,000 characters, ending with `… [cut: N more characters]`, and the entry is marked `truncated`. At least one of them is needed. The answer is `{"ids": [...], "truncated": n}`. Entries are append-only (`arb.log`), and the database refuses one from any account but an admin.
 
-**Reading**: `GET /api/arbitration/log` answers the newest 200 entries, oldest first: `{"entries": [{id, at, time, run, kind, tool, text, input, output, item, cost_usd, truncated, redacted?}], "items": {"#12": {kind: "proposal", num, title, state, parent}, "flag:3": {kind: "flag", id, thing, thing_kind, proposal, state}}, "first", "last", "more"}`. `before=<id>` pages back, `after=<id>` gives what is new, `item=#12` keeps one item, `limit` up to 500. `GET /api/arbitration/items` lists the items with entries. `mosaic agent-log [--item #12] [--after id] --json` reads it.
+**Reading**: `GET /api/arbitration/log` answers the newest 200 entries, oldest first: `{"entries": [{id, at, time, run, kind, tool, text, input, output, item, cost_usd, truncated, redacted?}], "items": {"#12": {kind: "proposal", num, title, state, parent}, "flag:3": {kind: "flag", id, thing, thing_kind, proposal, state}}, "first", "last", "more"}`. `before=<id>` pages back, `after=<id>` gives what is new, `item=#12` keeps one item, `day=2026-12-17` keeps one day, counted in the time zone `tz` (a named zone like `America/New_York`; UTC when none), `limit` up to 500. An entry that reported usage has it as `usage`. `GET /api/arbitration/items` lists the items with entries.
+
+`GET /api/arbitration/days?tz=America/New_York` lists the days with entries, newest first, each with a summary: `{day, entries, did: {reviewed, merged, rejected, commented, fixed, flags}, tokens: {input, cache_write, cache_read, output, total} | null, cost_usd}`. `did` counts the proposals it worked on, its merges (and accepts), rejections, comments, suggested fixes and flag decisions that day. Tokens add up the turns that reported usage, and are null on a day with none; the cost adds those turns' costs and, for runs that never reported usage, how much each run's running `cost_usd` rose that day.
+
+The page shows one day at a time, today first, picked on a calendar where only days with entries can be picked, with that day's summary above its steps, newest first. A link from a proposal or flag (`#/arbitration?item=#12`) shows every step on that one thing instead. `mosaic agent-log [--item #12] [--after id] --json` reads it.
 
 An entry about a redacted proposal, or about a flag on something redacted, shows only the redaction's note, and any hidden text quoted in other entries reads as `[redacted]`.
 

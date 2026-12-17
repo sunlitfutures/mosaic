@@ -62,7 +62,28 @@ function entry(x: unknown, i: number) {
   const run = e.run === undefined || e.run === null || e.run === '' ? null : String(e.run).slice(0, 100);
   let item: string | null;
   try { item = itemOf(e.item); } catch (err) { throw bad(`${at}: ${(err as Error).message}`); }
-  return { time, kind: e.kind as LogKind, tool, text: text.text, input: input.text, output: output.text, item, cost, run, truncated: text.cut || input.cut || output.cut };
+  let usage: Usage | null;
+  try { usage = usageOf(e.usage); } catch (err) { throw bad(`${at}: ${(err as Error).message}`); }
+  return { time, kind: e.kind as LogKind, tool, text: text.text, input: input.text, output: output.text, item, cost, run, usage, truncated: text.cut || input.cut || output.cut };
+}
+
+/** What one turn used: tokens in four parts and the turn's own cost in dollars (not a running total). */
+export type Usage = { input: number; cache_write: number; cache_read: number; output: number; cost_usd: number };
+const USAGE_TOKENS = ['input', 'cache_write', 'cache_read', 'output'] as const;
+function usageOf(v: unknown): Usage | null {
+  if (v === undefined || v === null) return null;
+  if (typeof v !== 'object' || Array.isArray(v)) throw bad('usage is {input, cache_write, cache_read, output, cost_usd}');
+  const u = v as In;
+  const out = {} as Usage;
+  for (const k of USAGE_TOKENS) {
+    const n = u[k] === undefined || u[k] === null ? 0 : Number(u[k]);
+    if (!(Number.isSafeInteger(n) && n >= 0)) throw bad(`usage.${k} is a count of tokens, a whole number from 0`);
+    out[k] = n;
+  }
+  const c = u.cost_usd === undefined || u.cost_usd === null ? 0 : Number(u.cost_usd);
+  if (!(Number.isFinite(c) && c >= 0 && c < 1e6)) throw bad('usage.cost_usd is what the turn cost in dollars, a number from 0');
+  out.cost_usd = c;
+  return out;
 }
 
 /** Add entries to the log: {entries: [...]} or one entry. The admin account only. */
@@ -78,9 +99,9 @@ export async function append(p: pg.Pool, who: Who, body: In) {
     const ids: number[] = [];
     for (const r of rows) {
       const x = await c.query<{ id: string }>(
-        `INSERT INTO arb.log (time, person, run, kind, tool, text, input, output, item, cost_usd, truncated)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id`,
-        [r.time, who.person, r.run, r.kind, r.tool, r.text, r.input, r.output, r.item, r.cost, r.truncated]);
+        `INSERT INTO arb.log (time, person, run, kind, tool, text, input, output, item, cost_usd, usage, truncated)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING id`,
+        [r.time, who.person, r.run, r.kind, r.tool, r.text, r.input, r.output, r.item, r.cost, r.usage, r.truncated]);
       ids.push(Number(x.rows[0]!.id));
     }
     await c.query('COMMIT');
@@ -91,7 +112,7 @@ export async function append(p: pg.Pool, who: Who, body: In) {
   } finally { c.release(); }
 }
 
-type Row = { id: string; at: Date; time: Date; run: string | null; kind: LogKind; tool: string | null; text: string | null; input: string | null; output: string | null; item: string | null; cost_usd: string | null; truncated: boolean };
+type Row = { id: string; at: Date; time: Date; run: string | null; kind: LogKind; tool: string | null; text: string | null; input: string | null; output: string | null; item: string | null; cost_usd: string | null; usage: Usage | null; truncated: boolean };
 
 /** What each item an entry names is: a proposal's title and state, or a flag's thing and state, never a flag's reason. */
 async function items(q: Q, names: string[], clean: (s: string) => string) {
@@ -119,23 +140,43 @@ async function items(q: Q, names: string[], clean: (s: string) => string) {
   return out;
 }
 
+// A time zone name (America/New_York); days are counted in it. UTC when none is given.
+function zoneOf(tz: unknown): string {
+  if (tz === undefined || tz === null || tz === '') return 'UTC';
+  // Only named zones: Postgres reads an offset like +05:00 the other way round (POSIX), so it would count days wrong.
+  const no = () => bad(`tz is a time zone like America/New_York, not "${String(tz).slice(0, 40)}"`);
+  let z: string;
+  try { z = new Intl.DateTimeFormat('en-US', { timeZone: String(tz) }).resolvedOptions().timeZone; } catch { throw no(); }
+  if (z !== 'UTC' && !/^[A-Za-z]+(\/[A-Za-z0-9_+-]+)+$/.test(z)) throw no();
+  return z;
+}
+function dayOf(day: unknown): string | null {
+  if (day === undefined || day === null || day === '') return null;
+  const s = String(day);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s) || Number.isNaN(Date.parse(`${s}T00:00:00Z`)) || new Date(`${s}T00:00:00Z`).toISOString().slice(0, 10) !== s) throw bad(`day is a date like 2026-12-17, not "${s.slice(0, 40)}"`);
+  return s;
+}
+
 /**
  * The log, oldest first: the newest limit entries, or those before an id (paging back), or after one (what is new).
- * item keeps only one proposal's or flag's entries. Anyone may read it.
+ * item keeps only one proposal's or flag's entries; day (YYYY-MM-DD, in time zone tz) only one day's. Anyone may read it.
  */
-export async function read(q: Q, opts: { before?: number; after?: number; limit?: number; item?: string; run?: string } = {}) {
+export async function read(q: Q, opts: { before?: number; after?: number; limit?: number; item?: string; run?: string; day?: string; tz?: string } = {}) {
   for (const k of ['before', 'after'] as const) if (opts[k] !== undefined && !(Number.isSafeInteger(opts[k]) && opts[k]! >= 0)) throw bad(`${k} is an entry id, a whole number`);
   const limit = Math.min(Math.max(Number.isSafeInteger(opts.limit) ? opts.limit! : 200, 1), 500);
   const item = opts.item ? itemOf(opts.item) : null;
   const run = opts.run ? String(opts.run).slice(0, 100) : null;
-  const where = '($1::text IS NULL OR item = $1) AND ($2::text IS NULL OR run = $2)';
-  const cols = 'id, at, time, run, kind, tool, text, input, output, item, cost_usd, truncated';
+  const day = dayOf(opts.day);
+  const tz = zoneOf(opts.tz);
+  const where = '($1::text IS NULL OR item = $1) AND ($2::text IS NULL OR run = $2) AND ($3::date IS NULL OR (time AT TIME ZONE $4)::date = $3)';
+  const by = [item, run, day, tz];
+  const cols = 'id, at, time, run, kind, tool, text, input, output, item, cost_usd, usage, truncated';
   const rows = opts.after !== undefined
-    ? (await q.query<Row>(`SELECT ${cols} FROM arb.log WHERE ${where} AND id > $3 ORDER BY id LIMIT $4`, [item, run, opts.after, limit])).rows
-    : (await q.query<Row>(`SELECT ${cols} FROM arb.log WHERE ${where} AND ($3::bigint IS NULL OR id < $3) ORDER BY id DESC LIMIT $4`, [item, run, opts.before ?? null, limit])).rows.reverse();
+    ? (await q.query<Row>(`SELECT ${cols} FROM arb.log WHERE ${where} AND id > $5 ORDER BY id LIMIT $6`, [...by, opts.after, limit])).rows
+    : (await q.query<Row>(`SELECT ${cols} FROM arb.log WHERE ${where} AND ($5::bigint IS NULL OR id < $5) ORDER BY id DESC LIMIT $6`, [...by, opts.before ?? null, limit])).rows.reverse();
   const first = rows[0] ? Number(rows[0].id) : null;
   const more = first !== null && opts.after === undefined
-    ? Boolean((await q.query(`SELECT 1 FROM arb.log WHERE ${where} AND id < $3 LIMIT 1`, [item, run, first])).rowCount) : false;
+    ? Boolean((await q.query(`SELECT 1 FROM arb.log WHERE ${where} AND id < $5 LIMIT 1`, [...by, first])).rowCount) : false;
   const clean = await scrubber(q);
   const names = [...new Set(rows.map((r) => r.item).filter((x): x is string => x !== null))];
   const info = await items(q, names, clean);
@@ -160,17 +201,62 @@ export async function read(q: Q, opts: { before?: number; after?: number; limit?
       return {
         id: Number(r.id), at: r.at.toISOString(), time: r.time.toISOString(), run: r.run, kind: r.kind, tool: r.tool,
         text: show(r.text), input: show(r.input), output: show(r.output), item: r.item,
-        cost_usd: r.cost_usd === null ? null : Number(r.cost_usd), truncated: r.truncated, ...(h ? { redacted: redactedOut(h) } : {}),
+        cost_usd: r.cost_usd === null ? null : Number(r.cost_usd), truncated: r.truncated, ...(r.usage ? { usage: r.usage } : {}), ...(h ? { redacted: redactedOut(h) } : {}),
       };
     }),
     items: info, first, last, more,
   };
 }
 
-/** The items the log has entries for, newest first, with how many each: for the page's filter. */
+/** The items the log has entries for, newest first, with how many each. */
 export async function logItems(q: Q, limit = 100) {
   const r = await q.query<{ item: string; n: number; last: string }>(
     'SELECT item, count(*)::int AS n, max(id) AS last FROM arb.log WHERE item IS NOT NULL GROUP BY item ORDER BY max(id) DESC LIMIT $1', [Math.min(Math.max(limit, 1), 500)]);
   const info = await items(q, r.rows.map((x) => x.item), await scrubber(q));
   return r.rows.map((x) => ({ item: x.item, entries: x.n, last: Number(x.last), ...(info[x.item] ?? {}) }));
+}
+
+/**
+ * The days the log has entries on, newest first, counted in time zone tz (UTC when none): for the page's calendar and
+ * each day's summary. Each day has its entry count; what Arbitration did that day (proposals it worked on, merged,
+ * rejected and commented on, fixes it suggested, flags it decided); and what it cost. Tokens come from the turns that
+ * reported usage; a day with none has tokens null, and its cost comes from the running totals in cost_usd instead.
+ */
+export async function logDays(q: Q, opts: { tz?: string } = {}) {
+  const tz = zoneOf(opts.tz);
+  const day = (col: string) => `(${col} AT TIME ZONE $1)::date::text`;
+  const admins = 'person IN (SELECT id FROM acct.accounts WHERE admin)';
+  const [entries, used, legacy, reviewed, outcomes, comments, fixes, flags] = await Promise.all([
+    q.query<{ day: string; n: number }>(`SELECT ${day('time')} AS day, count(*)::int AS n FROM arb.log GROUP BY 1 ORDER BY 1 DESC`, [tz]),
+    q.query<{ day: string; input: string; cache_write: string; cache_read: string; output: string; cost: string }>(
+      `SELECT ${day('time')} AS day, sum((usage->>'input')::bigint) AS input, sum((usage->>'cache_write')::bigint) AS cache_write,
+              sum((usage->>'cache_read')::bigint) AS cache_read, sum((usage->>'output')::bigint) AS output, sum((usage->>'cost_usd')::numeric) AS cost
+         FROM arb.log WHERE usage IS NOT NULL GROUP BY 1`, [tz]),
+    // Runs that never reported usage: cost_usd is what the run had spent so far, so a day's share is how much its
+    // highest total rose since the day before (a total that drops is a new run under the same name).
+    q.query<{ day: string; cost: string }>(
+      `WITH d AS (SELECT ${day('time')} AS day, COALESCE(run, '') AS run, max(cost_usd) AS hi FROM arb.log
+                   WHERE cost_usd IS NOT NULL
+                     AND COALESCE(run, '') NOT IN (SELECT DISTINCT COALESCE(run, '') FROM arb.log WHERE usage IS NOT NULL) GROUP BY 1, 2),
+            r AS (SELECT day, hi, lag(hi) OVER (PARTITION BY run ORDER BY day) AS prev FROM d)
+       SELECT day, sum(CASE WHEN prev IS NULL OR hi < prev THEN hi ELSE hi - prev END) AS cost FROM r GROUP BY day`, [tz]),
+    q.query<{ day: string; n: number }>(`SELECT ${day('time')} AS day, count(DISTINCT item)::int AS n FROM arb.log WHERE item LIKE '#%' GROUP BY 1`, [tz]),
+    q.query<{ day: string; kind: string; n: number }>(`SELECT ${day('at')} AS day, kind, count(*)::int AS n FROM ds.outcomes WHERE ${admins} AND kind IN ('merged', 'accepted', 'rejected') GROUP BY 1, 2`, [tz]),
+    q.query<{ day: string; n: number }>(`SELECT ${day('at')} AS day, count(*)::int AS n FROM ds.comments WHERE ${admins} GROUP BY 1`, [tz]),
+    q.query<{ day: string; n: number }>(`SELECT ${day('at')} AS day, count(*)::int AS n FROM ds.proposals WHERE ${admins} AND parent IS NOT NULL GROUP BY 1`, [tz]),
+    q.query<{ day: string; n: number }>(`SELECT ${day('at')} AS day, count(*)::int AS n FROM arb.flag_decisions GROUP BY 1`, [tz]),
+  ]);
+  const by = <T extends { day: string }>(rows: T[]) => new Map(rows.map((r) => [r.day, r]));
+  const u = by(used.rows), l = by(legacy.rows), rv = by(reviewed.rows), cm = by(comments.rows), fx = by(fixes.rows), fl = by(flags.rows);
+  const out = (d: string, kinds: string[]) => outcomes.rows.filter((r) => r.day === d && kinds.includes(r.kind)).reduce((n, r) => n + r.n, 0);
+  return entries.rows.map(({ day: d, n }) => {
+    const x = u.get(d);
+    const tokens = x ? { input: Number(x.input), cache_write: Number(x.cache_write), cache_read: Number(x.cache_read), output: Number(x.output) } : null;
+    return {
+      day: d, entries: n,
+      did: { reviewed: rv.get(d)?.n ?? 0, merged: out(d, ['merged', 'accepted']), rejected: out(d, ['rejected']), commented: cm.get(d)?.n ?? 0, fixed: fx.get(d)?.n ?? 0, flags: fl.get(d)?.n ?? 0 },
+      tokens: tokens && { ...tokens, total: tokens.input + tokens.cache_write + tokens.cache_read + tokens.output },
+      cost_usd: Math.round((Number(x?.cost ?? 0) + Number(l.get(d)?.cost ?? 0)) * 1e6) / 1e6,
+    };
+  });
 }
