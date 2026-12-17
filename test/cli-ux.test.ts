@@ -221,7 +221,7 @@ test('reading proposals: changes column by column, comments in place, revisions,
   // The list: one line each with what matters, and filters on the server.
   const l = await mosaic(['proposals', '--by', 'wes']);
   assert.equal(l.code, 0, l.stderr);
-  assert.match(l.stdout, new RegExp(`^#${n + 1} +open +checks pass +\\(suggests changes to #${n}\\) Same, from Wes +Wes Example +just now +0 comments$`, 'm'));
+  assert.match(l.stdout, new RegExp(`^#${n + 1} +open, waiting for Arbitration +checks pass +\\(suggests changes to #${n}\\) Same, from Wes +Wes Example +just now +0 comments$`, 'm'));
   assert.equal(l.stdout.includes('Admin'), false);
   assert.match((await mosaic(['proposals', '--by', 'admin', '--limit', '1'])).stdout, new RegExp(`^#${n} +open +checks pass +Say where it applies +Admin +just now +2 comments\\n$`));
   const places = await mosaic(['proposals', '--table', 'places', '--json']);

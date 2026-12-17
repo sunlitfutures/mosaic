@@ -20,6 +20,10 @@ import { ROW_ID } from './ids.ts';
 import * as proposals from './proposals.ts';
 import { commit, diff, history, linksHere, log, row, rows, search, tables, titles } from './read.ts';
 import { storeFromEnv } from './store.ts';
+import * as redact from './redact.ts';
+import { feed, type FeedEvent } from './feed.ts';
+import { verifyChain } from './verify.ts';
+import * as agentlog from './agentlog.ts';
 
 const pub = new URL('../public/', import.meta.url);
 const TYPES: Record<string, string> = { html: 'text/html; charset=utf-8', js: 'text/javascript; charset=utf-8', css: 'text/css; charset=utf-8', svg: 'image/svg+xml' };
@@ -164,10 +168,10 @@ async function getApi(parts: string[], u: URLSearchParams, me: Me): Promise<unkn
   switch (what) {
     case 'head': {
       const r = await pool.query<{ seq: string; hash: string }>('SELECT seq, hash FROM ds.commits ORDER BY seq DESC LIMIT 1');
-      const pr = await pool.query<{ n: string | null; c: string | null; o: string | null }>(
-        `SELECT (SELECT max(num) FROM ds.proposals) AS n, (SELECT max(id) FROM ds.comments) AS c, (SELECT count(*) FROM ds.outcomes) AS o`);
+      const pr = await pool.query<{ n: string | null; c: string | null; o: string | null; r: string | null }>(
+        `SELECT (SELECT max(num) FROM ds.proposals) AS n, (SELECT max(id) FROM ds.comments) AS c, (SELECT count(*) FROM ds.outcomes) AS o, (SELECT max(id) FROM arb.redactions) AS r`);
       const x = pr.rows[0]!;
-      return { build, seq: Number(r.rows[0]?.seq ?? 0), hash: r.rows[0]?.hash ?? null, activity: `${x.n ?? 0}.${x.c ?? 0}.${x.o ?? 0}`, mode: (await settings()).mode };
+      return { build, seq: Number(r.rows[0]?.seq ?? 0), hash: r.rows[0]?.hash ?? null, activity: `${x.n ?? 0}.${x.c ?? 0}.${x.o ?? 0}.${x.r ?? 0}`, mode: (await settings()).mode };
     }
     case 'me': return { ...(await meOut(me.current, me.accounts)), key: me.key ? { label: me.key.label } : undefined };
     case 'person': return person(pool, String(id ?? ''));
@@ -193,6 +197,23 @@ async function getApi(parts: string[], u: URLSearchParams, me: Me): Promise<unkn
     case 'titles': return titles(pool, (u.get('ids') ?? '').split(',').filter((x) => ROW_ID.test(x)).slice(0, 200));
     case 'proposals': return proposals.list(pool, { state: u.get('state') ?? undefined, person: u.get('person') ?? undefined, by: u.get('by') || undefined, touches: u.get('touches') ?? undefined, table: u.get('table') || undefined, limit: int(u.get('limit')) });
     case 'proposal': return proposals.get(pool, int(id ?? null), { rev: int(u.get('rev')) });
+    // Arbitration (docs/arbitration.md): its queue and every flag are the admin account's; anyone else sees their own
+    // flags (mine=1). Redactions, the feed and the chain's check are for anyone.
+    case 'queue': {
+      const a = actor(me);
+      if (!a.admin) throw new MosaicError(403, 'the queue is the admin account’s; mosaic proposals --state open lists open proposals');
+      return { at: new Date().toISOString(), proposals: await proposals.queue(pool), flags: await redact.flags(pool, a, { state: 'open' }) };
+    }
+    case 'flags': return redact.flags(pool, me.current ? actor(me) : null, { state: u.get('state') ?? undefined, mine: ['1', 'true'].includes(u.get('mine') ?? ''), limit: int(u.get('limit')) });
+    case 'redactions': return redact.redactions(pool, { limit: int(u.get('limit')), thing: u.get('thing') || undefined });
+    case 'feed': return feed(pool, { after: int(u.get('after')), limit: int(u.get('limit')), admin: Boolean(me.current?.admin) });
+    case 'verify': return verifyChain(pool);
+    // Arbitration's log (src/agentlog.ts): anyone reads it; nothing here answers or steers the agent.
+    case 'arbitration': {
+      if (id === 'log') return agentlog.read(pool, { before: int(u.get('before')), after: int(u.get('after')), limit: int(u.get('limit')), item: u.get('item') || undefined, run: u.get('run') || undefined });
+      if (id === 'items') return agentlog.logItems(pool, int(u.get('limit')) ?? 100);
+      throw new MosaicError(404, 'no such path');
+    }
     default: throw new MosaicError(404, 'no such path');
   }
 }
@@ -315,7 +336,7 @@ async function postApi(parts: string[], b: Record<string, unknown>, me: Me, ip: 
       const num = int(id ?? null);
       const a = await writer(me);
       switch (action) {
-        case 'merge': return proposals.merge(pool, a, num);
+        case 'merge': return proposals.merge(pool, a, num, { message: b.message });
         case 'accept': return proposals.accept(pool, a, num);
         case 'reject': return proposals.reject(pool, a, num, b.reason);
         case 'withdraw': return proposals.withdraw(pool, a, num);
@@ -323,6 +344,27 @@ async function postApi(parts: string[], b: Record<string, unknown>, me: Me, ip: 
         case 'revise': return proposals.revise(pool, a, num, { message: b.message, changes: b.changes });
         case 'decline': return proposals.decline(pool, a, num, b.reason);
       }
+      break;
+    }
+    // Flags: any vouched account flags; only the admin account dismisses one.
+    case 'flags': {
+      const a = await writer(me);
+      if (!id) return redact.flag(pool, a, { thing: b.thing, kind: b.kind, target: b.target, reason: b.reason });
+      if (action === 'dismiss') return redact.dismiss(pool, a, id, b.reason);
+      break;
+    }
+    // Arbitration's log: its box appends each step, signed in as the Arbitration account (the admin account) only.
+    case 'arbitration': {
+      if (id === 'log' && !action) return agentlog.append(pool, actor(me), b);
+      break;
+    }
+    // Redactions: the admin account only, to make one or undo one.
+    case 'redactions': {
+      const a = actor(me);
+      if (!id) return redact.redact(pool, a, { thing: b.thing, kind: b.kind, target: b.target, reason: b.reason, columns: b.columns, flag: b.flag });
+      if (id === 'undo' && !action) return redact.unredact(pool, a, { id: b.id, thing: b.thing, kind: b.kind, target: b.target, reason: b.reason });
+      if (action === 'undo') return redact.unredact(pool, a, { id, reason: b.reason });
+      break;
     }
   }
   throw new MosaicError(404, 'no such path');
@@ -331,7 +373,7 @@ async function postApi(parts: string[], b: Record<string, unknown>, me: Me, ip: 
 // ---- the log of what happens (sql/04-events.sql) ------------------------------------------------------------
 
 // The page polls these to stay current; they say nothing about what anyone read or did.
-const QUIET = new Set(['head', 'me', 'titles', 'photo', 'account', 'cli', 'files']);
+const QUIET = new Set(['head', 'me', 'titles', 'photo', 'account', 'cli', 'files', 'feed', 'queue', 'flags', 'verify', 'arbitration']);
 const WRITES: Record<string, string> = { signup: 'signup', signin: 'signin', switch: 'switch', signout: 'signout', proposals: 'propose', account: 'account_update', vouch: 'vouch' };
 // Emailed codes: each one sent, and each try, right or wrong. Never the code, and never the email.
 const CODE_KINDS: Record<string, string> = { 'email/send': 'code_send', 'email/verify': 'email_verify', 'signin/code': 'code_send' };
@@ -360,6 +402,8 @@ function eventOf(req: IncomingMessage, parts: string[], q: URLSearchParams, me: 
     const ids = (what === 'rows' || what === 'search') && Array.isArray(o.rows) ? o.rows.map((r: { id: string }) => r.id).filter((x: unknown) => typeof x === 'string') : one;
     return { kind: `read_${what}`.slice(0, 40).replace(/[^a-z_]/g, '_'), reader, target: id ?? q.get('table') ?? null, ids, ...base };
   }
+  // Arbitration's log is its own record of each step; the event log keeps only refused writes to it.
+  if (what === 'arbitration' && !err) return null;
   // The command line's sign-in: polls that find it still waiting are not kept, and the key itself never is.
   if (what === 'cli') {
     if (id === 'poll' && o.state === 'pending') return null;
@@ -383,10 +427,17 @@ function eventOf(req: IncomingMessage, parts: string[], q: URLSearchParams, me: 
   }
   const account = (what === 'signup' || what === 'signin') ? (o.current?.id ?? null) : (me.current?.id ?? null);
   const kind = what === 'proposal' ? (action ?? 'proposal').replace(/[^a-z_]/g, '_') : what === 'keys' ? (action === 'revoke' ? 'key_revoke' : 'key_make')
-    : what === 'vouch' ? (action === 'revoke' ? 'vouch_revoke' : 'vouch') : WRITES[what] ?? 'unknown';
-  const target = what === 'proposal' || what === 'vouch' ? (id ?? null) : what === 'proposals' ? (o.num != null ? String(o.num) : null) : what === 'switch' ? account : null;
+    : what === 'vouch' ? (action === 'revoke' ? 'vouch_revoke' : 'vouch')
+    : what === 'flags' ? (action === 'dismiss' ? 'flag_dismiss' : 'flag') : what === 'redactions' ? (id === 'undo' || action === 'undo' ? 'unredact' : 'redact') : WRITES[what] ?? 'unknown';
+  const target = what === 'proposal' || what === 'vouch' ? (id ?? null) : what === 'proposals' ? (o.num != null ? String(o.num) : null) : what === 'switch' ? account
+    : what === 'flags' || what === 'redactions' ? (o.thing ?? null) : null;
   const extra: Record<string, unknown> = {};
   if (what === 'proposals' && o.checks) extra.checks_ok = o.checks.ok;
+  if (what === 'proposals' && o.num != null && b.parent != null) extra.parent = Number(b.parent);
+  if (action === 'comment' && o.id) { extra.comment = o.id; extra.rev = o.rev; }
+  // A flag's or redaction's number and what it names; never its reason, which can quote what it hides.
+  if (what === 'flags' && !err) { extra.flag = o.id; extra.thing = o.thing; }
+  if (what === 'redactions' && !err) { extra.redaction = o.id; extra.thing = o.thing; }
   if (action === 'merge' && o.commit) { extra.commit = o.commit.seq; }
   if (action === 'accept' && o.into) { extra.into = o.into; extra.rev = o.rev; }
   if (action === 'revise' && o.rev) { extra.rev = o.rev; extra.checks_ok = o.checks?.ok; }
@@ -459,10 +510,13 @@ async function sendFile(req: IncomingMessage, res: ServerResponse, sha: string) 
     client: clientOf(req), path: `/api/files/${sha}`.slice(0, 300), target: sha.slice(0, 100), status, ms: Date.now() - started });
   const f = SHA256.test(sha) ? (await fileInfo(pool, [sha]))[sha] : undefined;
   if (!f) { send(res, 404, 'application/json', JSON.stringify({ error: 'no such file' })); return done(404); }
+  // A redacted file's bytes are never sent: 451, with the note in their place (src/redact.ts).
+  if (f.redacted) { send(res, 451, 'application/json', JSON.stringify({ error: f.redacted.note, redacted: f.redacted })); return done(451); }
   const h: Record<string, string> = {
     'content-type': f.type.startsWith('text/') || f.type === 'application/json' ? `${f.type}; charset=utf-8` : f.type,
     'content-length': String(f.size), 'content-disposition': disposition(f.type, f.name),
-    'x-content-type-options': 'nosniff', 'cache-control': 'public, max-age=31536000, immutable', etag: `"${f.sha256}"`,
+    // The bytes never change, but a redaction can stop them being sent, so a copy is kept an hour at most.
+    'x-content-type-options': 'nosniff', 'cache-control': 'public, max-age=3600', etag: `"${f.sha256}"`,
   };
   // Nothing a file holds may run here. A PDF is left to the browser's own viewer, which a sandbox would block.
   if (f.type !== 'application/pdf') h['content-security-policy'] = "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox";
@@ -480,10 +534,58 @@ async function sendFile(req: IncomingMessage, res: ServerResponse, sha: string) 
   done(200);
 }
 
+// ---- the live feed (src/feed.ts) ---------------------------------------------------------------------------------
+
+// Open watches: each polls the event log once a second for what came after the last event it sent.
+const watchers = new Set<ServerResponse>();
+const MAX_WATCHERS = 100;
+
+/**
+ * GET /api/watch: the feed as server-sent events, one per write, each with its event id. It starts after ?after=<id>,
+ * or the Last-Event-ID a reconnecting client sends, or else from now. A comment line every 20 seconds keeps proxies
+ * from closing it. Anyone may watch; flag events go only to the admin account.
+ */
+async function watch(req: IncomingMessage, res: ServerResponse, q: URLSearchParams) {
+  let me: Me;
+  try { me = await whoIs(req); } catch (e) {
+    if (e instanceof MosaicError) return send(res, e.status, 'application/json', JSON.stringify({ error: e.message }));
+    throw e;
+  }
+  if (watchers.size >= MAX_WATCHERS) return send(res, 503, 'application/json', JSON.stringify({ error: 'too many open watches right now; poll GET /api/feed?after=<id> instead' }));
+  const admin = Boolean(me.current?.admin);
+  const given = q.get('after') ?? (typeof req.headers['last-event-id'] === 'string' ? req.headers['last-event-id'] : null);
+  if (given !== null && !/^\d{1,15}$/.test(given)) return send(res, 400, 'application/json', JSON.stringify({ error: 'after is an event id, a whole number' }));
+  let cursor = given !== null ? Number(given) : (await feed(pool, { limit: 1, admin })).last;
+  res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store', connection: 'keep-alive', 'x-accel-buffering': 'no' });
+  res.write(`retry: 3000\n: watching after event ${cursor}\n\n`);
+  let open = true, busy = false;
+  const tick = async () => {
+    if (busy || !open) return;
+    busy = true;
+    try {
+      for (;;) {
+        const f = await feed(pool, { after: cursor, limit: 500, admin });
+        for (const e of f.events as FeedEvent[]) if (open) res.write(`id: ${e.id}\nevent: ${e.kind}\ndata: ${JSON.stringify(e)}\n\n`);
+        cursor = f.last;
+        if (f.events.length < 500) break;
+      }
+    } catch (e) { console.error('watch:', e instanceof Error ? e.message : e); }
+    finally { busy = false; }
+  };
+  const poll = setInterval(() => void tick(), 1000);
+  const ping = setInterval(() => { if (open) res.write(': ping\n\n'); }, 20_000);
+  watchers.add(res);
+  const stop = () => { open = false; clearInterval(poll); clearInterval(ping); watchers.delete(res); };
+  req.on('close', stop);
+  res.on('error', stop);
+  void tick();
+}
+
 async function handle(req: IncomingMessage, res: ServerResponse) {
   const url = new URL(req.url ?? '/', 'http://local');
   if (url.pathname.startsWith('/api/')) {
     const parts = url.pathname.slice(5).split('/').filter(Boolean);
+    if (parts[0] === 'watch' && parts.length === 1 && req.method === 'GET') return watch(req, res, url.searchParams);
     // A profile photo: the picture itself, not JSON.
     if (parts[0] === 'photo' && parts.length === 2 && req.method === 'GET') {
       const ph = /^u_[0-9a-hjkmnp-tv-z]{10}$/.test(parts[1]!) ? await photoOf(pool, parts[1]!).catch(() => null) : null;

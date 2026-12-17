@@ -217,3 +217,23 @@ dl.fields > *, .stack > *, label, select { min-width: 0; }
 .filefield { display: grid; gap: 6px; }
 .filefield .files-list:empty { display: none; }
 .file-item { font-size: 14px; }
+
+/* Arbitration (docs/arbitration.md): redacted content, its verdicts and comments, and proposals waiting for it. */
+.redacted { color: var(--ink2); font-style: italic; border: 1px dashed color-mix(in srgb, var(--bad) 45%, var(--line)); border-radius: 4px; padding: 0 6px; overflow-wrap: anywhere; }
+.b-wait { color: var(--ink2); border-color: var(--line); }
+.b-red { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 40%, transparent); }
+.comment.arb { border-left-color: var(--accent); }
+.modpanel textarea { width: 100%; box-sizing: border-box; }
+.linkbtn.small { font-size: 12px; }
+.loggroup { border: 1px solid var(--line); border-radius: 8px; margin: 12px 0; background: var(--surface); }
+.loghead { padding: 8px 12px; border-bottom: 1px solid var(--line); background: var(--head); border-radius: 8px 8px 0 0; overflow-wrap: anywhere; }
+.logbody { padding: 4px 12px 8px; }
+.logentry { padding: 6px 0; border-bottom: 1px dashed var(--line); }
+.logentry:last-child { border-bottom: 0; }
+.logtext { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 2px; }
+.logthink .logtext { color: var(--ink2); font-style: italic; }
+.logsystem { color: var(--ink2); font-size: 13px; }
+.logdecision { background: color-mix(in srgb, var(--good) 7%, transparent); margin: 4px -12px; padding: 8px 12px; }
+.logtool summary { cursor: pointer; overflow-wrap: anywhere; }
+.logpre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 420px; overflow: auto; font-size: 12px; background: var(--head); border: 1px solid var(--line); border-radius: 6px; padding: 8px; margin: 6px 0; }
+.b-closed { color: var(--ink2); border-color: var(--line); }

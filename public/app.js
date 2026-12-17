@@ -133,6 +133,7 @@ const bytesWords = (n) => n < 1024 ? plural(n, 'byte') : n < 1024 * 1024 ? `${(n
 function fileLink(sha) {
   const m = fileMeta[sha];
   if (!m) return `<span class="mono" title="${esc(sha)}">${esc(String(sha).slice(0, 12))}…</span> <span class="muted small">(a file Mosaic doesn’t have)</span>`;
+  if (m.redacted) return `${redactedHtml(m.redacted.note)} <span class="muted small mono" title="${esc(sha)}">${esc(String(sha).slice(0, 12))}…</span>`;
   const opens = m.type === 'application/pdf' || m.type.startsWith('image/');
   return `<a href="/api/files/${m.sha256}" ${opens ? 'target="_blank" rel="noopener"' : `download="${esc(m.name)}"`}>${esc(m.name)}</a> <span class="muted small">${esc(FILE_TYPES[m.type] ?? m.type)} · ${bytesWords(m.size)}</span>`;
 }
@@ -153,8 +154,13 @@ let newRowNames = {};
 const rowLink = (id, t) => id.startsWith('$') ? `${esc(newRowNames[id] ?? id)} <span class="kind">new</span>`
   : `<a href="#/r/${encodeURIComponent(id)}">${esc(t?.[id]?.title ?? id)}</a>${t?.[id]?.deleted ? ' <span class="deleted">(deleted)</span>' : ''}`;
 
+// A value, file, comment or proposal a redaction hides reads as its note, never as what it held (docs/arbitration.md).
+const isRedacted = (v) => Boolean(v && typeof v === 'object' && !Array.isArray(v) && v.redacted);
+const redactedHtml = (noteText) => `<span class="redacted">${esc(noteText)}</span>`;
+
 function show(f, v, t) {
   if (v == null || v === '') return '<span class="muted">—</span>';
+  if (isRedacted(v)) return redactedHtml(v.note);
   switch (f.datatype) {
     case 'link': return typeof v === 'string' && (/^[0-9a-hjkmnp-tv-z]{10}$/.test(v) || v.startsWith('$')) ? rowLink(v, t) : `<span class="err">${esc(JSON.stringify(v))}</span>`;
     case 'links': return Array.isArray(v) ? v.map((id) => rowLink(String(id), t)).join(', ') : esc(JSON.stringify(v));
@@ -186,6 +192,7 @@ const titleOf = (spec, fields, id) => {
 };
 const STATES = { open: 'Open', merged: 'Merged', accepted: 'Accepted', rejected: 'Rejected', withdrawn: 'Withdrawn', declined: 'Declined', closed: 'Closed' };
 const stateBadge = (s) => `<span class="badge b-${esc(s)}">${STATES[s] || esc(s)}</span>`;
+const waitingBadge = (p) => p.state === 'open' && p.waiting ? '<span class="badge b-wait" title="Arbitration hasn’t acted on its newest revision yet">Waiting for Arbitration</span>' : '';
 const checksBadge = (c) => c == null ? '' : c.ok ? '<span class="badge b-pass">Checks pass</span>' : `<span class="badge b-fail">Checks fail${c.problems > 1 ? ` (${c.problems})` : ''}</span>`;
 // A person's photo, or their initials when they have none.
 const initials = (name) => esc(String(name || '?').split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0]).join('').toUpperCase());
@@ -200,6 +207,54 @@ const needSignIn = () => me.unknown ? `<div class="box">Mosaic can’t be reache
   : `<div class="box">To propose, suggest or comment, <a href="#/signin">sign in</a> or <a href="#/signup">make an account</a>.</div>`;
 
 // ---- accounts --------------------------------------------------------------------------------------------------
+
+// ---- flags and redactions (docs/arbitration.md) ------------------------------------------------------------------
+// A vouched account flags a row version, a proposal, a comment or a file for Arbitration, the admin account, which
+// redacts it or dismisses the flag. Signed in as the admin account, the same buttons redact and undo.
+function modControls(thing, redacted) {
+  const admin = me.current?.admin;
+  if (redacted) return admin ? `<button type="button" class="linkbtn small" data-mod="unredact" data-thing="${esc(thing)}">Undo redaction…</button>` : '';
+  if (admin) return `<button type="button" class="linkbtn small" data-mod="redact" data-thing="${esc(thing)}">Redact…</button>`;
+  return canWrite() ? `<button type="button" class="linkbtn small" data-mod="flag" data-thing="${esc(thing)}" title="Ask Arbitration to look at this">Flag</button>` : '';
+}
+const MOD_WORDS = {
+  flag: { h: 'Flag this for Arbitration', p: 'Say what in it must not be shown, and why. Arbitration decides: it hides it, with its reason shown in its place, or leaves it as it is.', go: 'Flag it', done: 'Flagged. Arbitration will decide; if it hides this, its reason shows here.' },
+  redact: { h: 'Redact this', p: 'It will be hidden everywhere it is read, with “Redacted by Arbitration” and your reason in its place. Nothing is deleted, and it can be undone. Open flags on it are decided with it.', go: 'Redact it' },
+  unredact: { h: 'Undo this redaction', p: 'It shows again everywhere. Say why; the undo is kept with the redaction for good.', go: 'Show it again' },
+};
+function openModPanel(b) {
+  const kind = b.dataset.mod, thing = b.dataset.thing, w = MOD_WORDS[kind];
+  if (!w) return;
+  for (const x of main.querySelectorAll('.modpanel')) x.remove();
+  const f = document.createElement('form');
+  f.className = `box modpanel${kind === 'unredact' ? '' : ' badbox'}`;
+  f.innerHTML = `<h3>${esc(w.h)}</h3><p class="muted small">${esc(w.p)}</p>
+    <textarea name="why" rows="3" maxlength="1000" placeholder="Why"></textarea>
+    <div class="actions"><button class="btn${kind === 'flag' ? '' : ' danger'}">${esc(w.go)}</button><button type="button" class="btn" data-cancel>Cancel</button></div><div class="err" hidden></div>`;
+  (b.closest('.modhost, .comment, .ver') ?? b.parentElement).append(f);
+  f.querySelector('[data-cancel]').onclick = () => f.remove();
+  f.elements.why.focus({ preventScroll: true });
+  f.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    const reason = f.elements.why.value.trim();
+    if (reason.length < 3) return showError(f.querySelector('.err'), 'Say why, in a few words.');
+    const go = f.querySelector('button:not([data-cancel])');
+    go.disabled = true;
+    try {
+      if (kind === 'flag') {
+        await api('flags', { thing, reason });
+        f.className = 'box modpanel good';
+        f.innerHTML = `<div>${esc(w.done)}</div>`;
+        b.replaceWith(Object.assign(document.createElement('span'), { className: 'muted small', textContent: 'Flagged' }));
+        return;
+      }
+      await api(kind === 'redact' ? 'redactions' : 'redactions/undo', { thing, reason });
+      await route();
+    } catch (x) { go.disabled = false; showError(f.querySelector('.err'), x.message); }
+  };
+}
+main.addEventListener('click', (e) => { const b = e.target.closest('[data-mod]'); if (b) openModPanel(b); });
 
 async function loadMe() { me = await get('me'); drawAcct(); }
 // On first load a failed /api/me still draws the page, signed out; poll() says Offline.
@@ -509,7 +564,7 @@ function versionCounts(d, h, spec) {
   if (!d) return h.changed.map(esc).join(', ');
   return d.changes.map((c) => {
     const f = spec.fields.find((x) => x.name === c.column);
-    return f && f.datatype !== 'text' ? esc(c.column) : `${esc(c.column)} ${counts(mosaicDiff.diff(c.from, c.to))}`;
+    return (f && f.datatype !== 'text') || isRedacted(c.from) || isRedacted(c.to) ? esc(c.column) : `${esc(c.column)} ${counts(mosaicDiff.diff(c.from, c.to))}`;
   }).join('<br>');
 }
 
@@ -553,7 +608,7 @@ async function rowAuthors(id, spec, hist, perVersion, upto) {
       const f = spec.fields.find((x) => x.name === c.column);
       if (!f) continue;
       const who = colAuthor(h, c.column, values);
-      const d = mosaicDiff.diff(c.from, c.to);
+      const d = isRedacted(c.from) || isRedacted(c.to) ? { added: 0, removed: 0 } : mosaicDiff.diff(c.from, c.to);
       person(who).versions.push({ version: h.version, proposal: h.proposal, column: c.column, text: f.datatype === 'text', added: d.added, removed: d.removed });
       if (f.datatype === 'text' && (typeof c.to === 'string' || c.to == null)) {
         const old = seg[f.name] ?? [];
@@ -586,6 +641,9 @@ async function rowAuthors(id, spec, hist, perVersion, upto) {
 function fieldsHtml(spec, fields, changed, t, who, blame) {
   return spec.fields.map((f) => {
     let body = show(f, fields[f.name], t);
+    // Each file can be flagged (or, by the admin account, redacted) on its own.
+    const files = !who && !isRedacted(fields[f.name]) ? fileRefs({ fields: [f] }, fields) : [];
+    if (files.length) body = files.map((x) => `<span class="modhost">${fileLink(x)} ${modControls(x, Boolean(fileMeta[x]?.redacted))}</span>`).join('<br>');
     let mine = false;
     if (who && f.datatype === 'text' && blame.seg[f.name]) {
       body = blame.seg[f.name].map(([x, w]) => (w === who ? `<mark>${textHtml(x, t)}</mark>` : textHtml(x, t))).join('');
@@ -606,10 +664,14 @@ async function rowPage(id, v) {
     loadFiles([...fileRefs(spec, r.fields), ...changedFiles(d), ...perVersion.flatMap(changedFiles)])]);
   const blame = await rowAuthors(id, spec, hist, perVersion, r.version);
   const old = r.version !== r.latest;
+  const redactedV = new Set((r.redactions ?? []).map((x) => x.version));
   main.innerHTML = `
     <div class="crumbs"><a href="#/">Tables</a> / <a href="#/t/${encodeURIComponent(r.table)}">${esc(r.table)}</a></div>
     <h1>${esc(titleOf(spec, r.fields, id))}</h1>
-    <div class="muted small"><span class="mono">${id}</span> · version ${r.version} of ${r.latest}${r.deleted ? ' · <span class="deleted">deleted</span>' : ''}</div>
+    <div class="muted small modhost"><span class="mono">${id}</span> · version ${r.version} of ${r.latest}${r.deleted ? ' · <span class="deleted">deleted</span>' : ''}
+      ${r.deleted || redactedV.has(r.version) ? '' : modControls(`${id}@${r.version}`, false)}</div>
+    ${r.redactions?.length ? `<div class="box badbox">${r.redactions.map((x) => `<div class="modhost">${x.version === r.version ? 'This version' : `<a href="#/r/${id}?v=${x.version}">Version ${x.version}</a>`}: ${redactedHtml(x.note)} ${modControls(x.thing, true)}</div>`).join('')}
+      <div class="muted small">What a redacted version held shows as its note wherever the row still holds it. Nothing was deleted.</div></div>` : ''}
     ${r.latest > 1 ? `<div class="stepper">
       ${r.version > 1 ? `<a class="btn" href="#/r/${id}?v=${r.version - 1}">‹ Version ${r.version - 1}</a>` : '<span></span>'}
       <span class="muted small">${old ? `As it was ${when(hist.find((h) => h.version === r.version)?.at ?? r.at)}` : 'As it is now'}</span>
@@ -622,7 +684,8 @@ async function rowPage(id, v) {
     <dl class="fields" id="fields">${fieldsHtml(spec, r.fields, changed, t, null, blame)}</dl>
     <h2>Every version</h2>
     ${hist.map((h, i) => { const dd = perVersion[i]; const by = (blame.byVersion[h.version]?.length ? blame.byVersion[h.version] : [h.by]).map((a) => esc(a.name)).join(', '); return `<div class="ver${h.version === r.version ? ' here' : ''}">
-      <div class="vhead"><a href="#/r/${id}${h.version === r.latest ? '' : `?v=${h.version}`}"><b>Version ${h.version}</b></a>${h.version === r.latest ? ' <span class="kind">now</span>' : ''}${h.version === 1 ? ' <span class="muted small">created</span>' : ''} <span class="muted small">${when(h.at)} · ${by}</span></div>
+      <div class="vhead"><a href="#/r/${id}${h.version === r.latest ? '' : `?v=${h.version}`}"><b>Version ${h.version}</b></a>${h.version === r.latest ? ' <span class="kind">now</span>' : ''}${h.version === 1 ? ' <span class="muted small">created</span>' : ''} <span class="muted small">${when(h.at)} · ${by}</span>${redactedV.has(h.version) ? ' <span class="badge b-red">Redacted</span>' : ''}
+        ${h.op === 'put' ? modControls(`${id}@${h.version}`, redactedV.has(h.version)) : ''}</div>
       <div class="vwhy">${h.proposal ? `<a href="#/p/${h.proposal}">#${h.proposal}</a> ` : ''}${esc(h.why.split('\n')[0])}</div>
       ${h.op === 'delete' ? '<div class="vwhy deleted">Deleted</div>' : dd && dd.changes.length ? `<table><tbody>${[...dd.changes].sort((a, b) => spec.fields.findIndex((f) => f.name === a.column) - spec.fields.findIndex((f) => f.name === b.column)).map((c) => { const f = spec.fields.find((x) => x.name === c.column) ?? { datatype: 'text' }; return `<tr><td class="col">${esc(c.column)}</td><td>${changeHtml(f, c.from, c.to, t)}</td></tr>`; }).join('')}</tbody></table>` : ''}
     </div>`; }).join('')}
@@ -655,9 +718,9 @@ function proposalTable(list, none = 'None.') {
   if (!list.length) return `<p class="muted">${none}</p>`;
   return `<table><thead><tr><th class="n">#</th><th>Proposal</th><th class="hide-narrow">By</th><th>State</th></tr></thead><tbody>
     ${list.map((p) => `<tr class="click" data-href="#/p/${p.num}"><td class="n mono">${p.num}</td>
-      <td><a href="#/p/${p.num}">${esc(p.title)}</a>${p.parent ? ` <span class="kind">on #${p.parent}</span>` : ''}${p.suggestions ? ` <span class="muted small">${plural(p.suggestions, 'suggestion')}</span>` : ''}
+      <td><a href="#/p/${p.num}">${p.redacted ? redactedHtml(p.title) : esc(p.title)}</a>${p.parent ? ` <span class="kind">on #${p.parent}</span>` : ''}${p.suggestions ? ` <span class="muted small">${plural(p.suggestions, 'suggestion')}</span>` : ''}
         <div class="muted small">${plural(p.changes, 'change')}${p.revisions > 1 ? ` · revision ${p.revisions}` : ''} · ${when(p.at)}</div></td>
-      <td class="hide-narrow">${esc(p.by.name)}</td><td>${stateBadge(p.state)} ${p.state === 'open' ? checksBadge(p.checks) : ''}</td></tr>`).join('')}
+      <td class="hide-narrow">${esc(p.by.name)}</td><td>${stateBadge(p.state)} ${p.state === 'open' ? checksBadge(p.checks) : ''} ${waitingBadge(p)}</td></tr>`).join('')}
     </tbody></table>`;
 }
 
@@ -677,7 +740,7 @@ async function proposalsPage(state, person) {
 
 function treeHtml(family, here) {
   const kids = (n) => family.filter((x) => x.parent === n);
-  const node = (x) => `<li><span class="${x.num === here ? 'here' : ''}"><a href="#/p/${x.num}">#${x.num}</a> ${esc(x.title)}</span> ${stateBadge(x.state)} ${x.state === 'open' && x.ok != null ? checksBadge({ ok: x.ok, problems: 1 }) : ''} <span class="muted small">${esc(x.by.name)}</span>
+  const node = (x) => `<li><span class="${x.num === here ? 'here' : ''}"><a href="#/p/${x.num}">#${x.num}</a> ${x.redacted ? redactedHtml(x.title) : esc(x.title)}</span> ${stateBadge(x.state)} ${x.state === 'open' && x.ok != null ? checksBadge({ ok: x.ok, problems: 1 }) : ''} <span class="muted small">${esc(x.by.name)}</span>
     ${kids(x.num).length ? `<ul>${kids(x.num).map(node).join('')}</ul>` : ''}</li>`;
   const root = family.find((x) => x.parent === null) ?? family[0];
   return `<ul class="tree">${node(root)}</ul>`;
@@ -745,13 +808,16 @@ async function proposalPage(num, viewRev) {
   const parentsAuthor = me.current && parent && me.current.id === parent.by.person;
   const isOpen = p.state === 'open';
   const live = isOpen && !old;
-  const canMerge = live && admin && p.parent === null;
-  const canAccept = live && p.parent !== null && parent?.state === 'open' && !p.stale && (admin || parentsAuthor);
+  // A redacted proposal can be rejected, withdrawn, declined or discussed, but nothing can be built from what it hides.
+  const hiddenP = Boolean(p.redacted);
+  const canMerge = live && admin && p.parent === null && !hiddenP;
+  const canAccept = live && p.parent !== null && parent?.state === 'open' && !p.stale && (admin || parentsAuthor) && !hiddenP;
   const canDecline = live && p.parent !== null && parent?.state === 'open' && (admin || parentsAuthor);
-  const canUpdate = live && mine && p.parent !== null && p.stale && parent?.state === 'open';
-  const canEdit = live && mine && !canUpdate;
+  const canUpdate = live && mine && p.parent !== null && p.stale && parent?.state === 'open' && !hiddenP;
+  const canEdit = live && mine && !canUpdate && !hiddenP;
   const commentsFor = (i, col) => p.comments.filter((c) => c.change === i && c.column === col);
-  const commentHtml = (c) => `<div class="comment"><div class="who">${esc(c.by.name)} · ${when(c.at)}${c.rev !== p.latest_rev ? ` · on revision ${c.rev}` : ''}</div><div class="msg">${linkify(c.body)}</div></div>`;
+  // Arbitration's comments stand out; a redacted comment shows its note; each can be flagged on its own.
+  const commentHtml = (c) => `<div class="comment${c.admin ? ' arb' : ''}" id="comment-${c.id}"><div class="who">${esc(c.by.name)}${c.admin && c.by.name !== 'Arbitration' ? ' <span class="kind">Arbitration</span>' : ''} · ${when(c.at)}${c.rev !== p.latest_rev ? ` · on revision ${c.rev}` : ''} ${modControls(`comment:${c.id}`, Boolean(c.redacted))}</div><div class="msg">${c.redacted ? redactedHtml(c.body) : linkify(c.body)}</div></div>`;
   // Every problem, in plain words with rows linked; the ones about one change also show on that change.
   const checks = p.checks && (!old || p.checks.rev === p.viewing_rev) ? p.checks : null;
   const problems = checks ? await Promise.all(checks.problems.map(async (x) => ({ ...x, html: await richText(Number.isInteger(x.change) ? x.message.replace(/^change \d+:\s*/, '') : x.message) }))) : [];
@@ -769,8 +835,11 @@ async function proposalPage(num, viewRev) {
   main.innerHTML = `
     <div class="crumbs"><a href="#/proposals">Proposals</a>${p.parent ? ` / <a href="#/p/${p.parent}">#${p.parent}</a>` : ''}</div>
     <h1>${esc(title)} <span class="muted">#${p.num}</span></h1>
-    <div>${stateBadge(p.state)} ${live ? checksBadge(p.checks && { ok: p.checks.ok, problems: p.checks.problems.length }) : ''}
+    <div>${stateBadge(p.state)} ${live ? checksBadge(p.checks && { ok: p.checks.ok, problems: p.checks.problems.length }) : ''} ${waitingBadge(p)}
       <span class="muted small byline">${avatar(p.by.person, p.by.name, 20)} <a class="quiet" href="#/people/${esc(p.by.person)}">${esc(p.by.name)}</a> proposed this ${when(p.revisions[0].at)}${p.latest_rev > 1 ? ` · revision ${p.viewing_rev} of ${p.latest_rev}` : ''}</span></div>
+    <div class="modhost small">${modControls(`#${p.num}`, hiddenP)}</div>
+    ${hiddenP ? `<div class="box badbox"><h3>${esc(p.redacted.note)}</h3><div class="muted small">Its messages and changes are hidden everywhere they are read. Nothing was deleted.</div></div>` : ''}
+    ${p.state === 'open' && p.waiting ? '<div class="note">Waiting for Arbitration. It reads every proposal and each new revision, then comments, suggests changes, merges or rejects, always saying why.</div>' : ''}
     ${old ? `<div class="note">You’re reading revision ${p.viewing_rev}, an older one. <a href="#/p/${p.num}">See the newest, revision ${p.latest_rev}</a>.</div>` : ''}
     ${p.parent ? `<div class="note">A suggested revision of <a href="#/p/${p.parent}">#${p.parent}</a>${parent ? ` (${esc(parent.title)})` : ''}, built on its revision ${p.parent_rev}.
       ${isOpen && p.stale ? ` #${p.parent} has a newer revision since. ${canUpdate ? 'Bring this up to date to build on it.' : `${esc(p.by.name)} can bring it up to date; until then it can’t be accepted.`}` : isOpen ? ` If accepted, it becomes #${p.parent}’s next revision.` : ''}</div>` : ''}
@@ -781,7 +850,7 @@ async function proposalPage(num, viewRev) {
       ${canAccept ? `<button class="btn primary" id="accept">Accept into #${p.parent}</button>` : ''}
       ${canUpdate ? `<a class="btn primary" href="#/p/${p.num}/update">Bring it up to date</a>` : ''}
       ${canEdit ? `<a class="btn" href="#/p/${p.num}/edit">Edit</a>` : ''}
-      ${live && canWrite() ? `<a class="btn" href="#/p/${p.num}/suggest" title="Change anything in it. Your version stacks on this one until it is accepted.">Suggest a revision</a>` : ''}
+      ${live && canWrite() && !hiddenP ? `<a class="btn" href="#/p/${p.num}/suggest" title="Change anything in it. Your version stacks on this one until it is accepted.">Suggest a revision</a>` : ''}
       ${canDecline ? `<button class="btn danger" id="decline">Decline…</button>` : ''}
       ${live && admin ? `<button class="btn danger" id="reject">Reject…</button>` : ''}
       ${live && mine ? `<button class="btn" id="withdraw">Withdraw</button>` : ''}
@@ -790,11 +859,11 @@ async function proposalPage(num, viewRev) {
     <div class="err" id="e" hidden></div>
     ${!canWrite() && isOpen ? needSignIn() : ''}
     ${p.family.length > 1 ? `<h2>Stack</h2><div class="box">${treeHtml(p.family, p.num)}</div>` : ''}
-    <h2>Message</h2><div class="box msg">${linkify(p.message)}</div>
+    <h2>Message</h2><div class="box msg">${hiddenP ? redactedHtml(p.message) : linkify(p.message)}</div>
     ${checks ? `<div class="box ${checks.ok ? 'good' : 'badbox'}"><h3>${checks.ok ? 'Checks pass' : `Checks fail: ${plural(problems.length, 'problem')}`}</h3>
       ${problems.length ? `<ul class="problems">${problems.map((x) => `<li>${Number.isInteger(x.change) ? `${changeLabel(x.change)}: ` : ''}${x.html}</li>`).join('')}</ul>` : ''}
       <div class="muted small">Run on revision ${checks.rev} against Mosaic ${checks.current ? 'as it stands now' : `as it stood at commit #${checks.canon_seq}`}. ${checks.ok ? '' : live ? `It can’t merge until they pass. ${mine ? 'Edit it to fix them, or anyone can suggest a revision.' : 'A suggested revision can fix it.'}` : ''}</div></div>` : ''}
-    <h2>${plural(p.changes.length, 'change')}</h2>
+    <h2>${hiddenP ? 'Changes' : plural(p.changes.length, 'change')}</h2>${hiddenP ? `<p>${redactedHtml(p.redacted.note)}</p>` : ''}
     ${p.changes.map((c) => `<div class="change" id="change-${c.index}"><div class="head"><span class="muted small">${c.index + 1}.</span> ${changeHead(c, c.new ? (p.raw[c.index] ? newLabel(p.raw[c.index]) : '') : '')}<span class="credit">by ${esc(names[headBy(c)] ?? p.by.name)}</span></div>
       ${problems.filter((x) => x.change === c.index).map((x) => `<div class="pad err">${x.html}</div>`).join('')}
       ${(c.fields ?? []).length ? `<table><tbody>${byOrder(c.table, c.fields).map((fv) => { const f = fieldOf(c.table, fv.column); const cs = commentsFor(c.index, fv.column); return `<tr><td class="col">${esc(fv.column)}</td>
@@ -838,9 +907,10 @@ async function proposalPage(num, viewRev) {
     return reason;
   };
   const panels = {
-    merge: () => ask('merge', `<h3>Merge #${p.num} into Mosaic?</h3><p class="muted small">This can’t be undone. Every change in it lands at once, as one commit.</p>
+    merge: () => ask('merge', `<h3>Merge #${p.num} into Mosaic?</h3><p class="muted small">This can’t be undone. Every change in it lands at once, as one commit. A note on why is kept with the merge and shows here.</p>
+      <textarea name="why" rows="2" placeholder="Why it merges (optional)"></textarea>
       <div class="actions"><button class="btn primary" data-go>Merge</button><button type="button" class="btn" data-cancel>Cancel</button></div>`,
-      (f) => act(`proposal/${p.num}/merge`, {}, f)),
+      (f) => { const message = f.elements.why.value.trim(); if (message && message.length < 3) return showError(f.querySelector('.err'), 'A note is at least 3 characters, or leave it empty.'); act(`proposal/${p.num}/merge`, message ? { message } : {}, f); }),
     withdraw: () => ask('withdraw', `<h3>Withdraw #${p.num}?</h3><p class="muted small">It closes, and stays visible with everything said on it. You can’t reopen it, but you can open a new one.</p>
       <div class="actions"><button class="btn" data-go>Withdraw it</button><button type="button" class="btn" data-cancel>Keep it open</button></div>`,
       (f) => act(`proposal/${p.num}/withdraw`, {}, f)),
@@ -1473,12 +1543,13 @@ let needReload = false; // the page's own code changed while someone was writing
 async function route() {
   const [path, query] = location.hash.replace(/^#\/?/, '').split('?');
   current = path ?? '';
+  if (current !== 'arbitration') logState = null;
   touched = false;
   hideStaleBar();
   const params = new URLSearchParams(query ?? '');
   const parts = (path || '').split('/').filter(Boolean).map((x) => { try { return decodeURIComponent(x); } catch { return x; } });
   if (parts[0] !== 'signin' && parts[0] !== 'signup' && parts[0] !== 'verify') sessionStorage.setItem('mosaic.back', location.hash || '#/');
-  for (const a of document.querySelectorAll('nav a')) a.classList.toggle('on', a.dataset.nav === ({ p: 'proposals', proposals: 'proposals', propose: 'proposals', log: 'log', commit: 'log' }[parts[0]] ?? (parts[0] === undefined || parts[0] === 't' || parts[0] === 'r' ? 'tables' : '')));
+  for (const a of document.querySelectorAll('nav a')) a.classList.toggle('on', a.dataset.nav === ({ p: 'proposals', proposals: 'proposals', propose: 'proposals', log: 'log', commit: 'log', arbitration: 'arbitration' }[parts[0]] ?? (parts[0] === undefined || parts[0] === 't' || parts[0] === 'r' ? 'tables' : '')));
   const n = (x) => /^\d+$/.test(x ?? '') ? Number(x) : NaN;
   // ?v= and ?rev= are whole numbers from 1; anything else is a page that can't exist.
   const ver = (k) => { const x = params.get(k); return x === null || x === '' ? undefined : /^\d+$/.test(x) && Number(x) > 0 ? Number(x) : null; };
@@ -1506,6 +1577,7 @@ async function route() {
     else if (parts[0] === 'account' && parts.length === 1) await accountPage();
     else if (parts[0] === 'people' && parts[1] && parts.length === 2) await personPage(parts[1]);
     else if (parts[0] === 'commit' && n(parts[1]) && parts.length === 2) await commitPage(n(parts[1]));
+    else if (parts[0] === 'arbitration' && parts.length === 1) await arbitrationPage(params.get('item'));
     else notFound();
   } catch (e) {
     // Where to go instead of a page that isn't there.
@@ -1522,6 +1594,127 @@ async function route() {
     }
   }
 }
+// ---- Arbitration's log ---------------------------------------------------------------------------------------------
+// Every step the Arbitration agent takes, as it happens, for anyone to read: newest at the bottom, grouped by the
+// proposal or flag it was working on, tool calls folded. Read only: nothing on this page reaches the agent.
+let logState = null;
+const LOG_KIND_WORDS = { text: 'Said', thinking: 'Thinking', tool_call: 'Tool', tool_result: 'Result', decision: 'Decision', system: 'System' };
+const clock = (iso) => new Date(iso).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit', second: '2-digit' });
+const money = (n) => `$${Number(n).toFixed(n < 1 ? 3 : 2)}`;
+const firstWords = (s, n = 110) => { const t = String(s ?? '').replace(/\s+/g, ' ').trim(); return t.length > n ? `${t.slice(0, n - 1)}…` : t; };
+
+function thingHref(it) {
+  if (it.thing_kind === 'version') { const [id, v] = String(it.thing).split('@'); return `#/r/${id}?v=${v}`; }
+  if (it.thing_kind === 'proposal' || it.thing_kind === 'comment') return it.proposal ? `#/p/${it.proposal}` : null;
+  return null;
+}
+function logItemHead(name, items) {
+  if (!name) return '<b>Arbitration</b> <span class="muted small">not about one proposal or flag</span>';
+  const it = items[name];
+  if (!it) return `<b>${esc(name)}</b>`;
+  if (it.kind === 'proposal') return `<a href="#/p/${it.num}"><b>#${it.num}</b> ${it.redacted ? redactedHtml(it.title) : esc(it.title)}</a> ${stateBadge(it.state)}${it.parent ? ` <span class="kind">on #${it.parent}</span>` : ''}`;
+  const href = thingHref(it);
+  return `<b>Flag ${it.id}</b> on ${href ? `<a href="${href}">${esc(it.thing)}</a>` : `<span class="mono small">${esc(String(it.thing).slice(0, 16))}${String(it.thing).length > 16 ? '…' : ''}</span>`} <span class="badge b-${it.state === 'open' ? 'open' : it.state === 'redacted' ? 'red' : 'closed'}">${esc(it.state === 'open' ? 'Open' : it.state === 'redacted' ? 'Redacted' : 'Dismissed')}</span>`;
+}
+function logEntryHtml(e) {
+  const meta = `<span class="muted small" title="${esc(e.time)}">${clock(e.time)}</span>`;
+  const cut = e.truncated ? ' <span class="muted small">(cut to 20 KB)</span>' : '';
+  const cost = e.cost_usd != null && (e.kind === 'decision' || e.kind === 'system') ? ` <span class="muted small">${money(e.cost_usd)} so far</span>` : '';
+  if (e.redacted) return `<div class="logentry">${meta} <span class="kind">${LOG_KIND_WORDS[e.kind] ?? esc(e.kind)}</span> ${redactedHtml(e.redacted.note)}</div>`;
+  const pre = (s) => `<pre class="logpre">${esc(s)}</pre>`;
+  switch (e.kind) {
+    case 'tool_call':
+      return `<details class="logentry logtool">${'<summary>'}${meta} <span class="kind">Tool</span> <b>${esc(e.tool ?? '')}</b> <span class="muted small">${esc(firstWords(e.input ?? e.text))}</span>${cut}</summary>${e.text ? `<div class="logtext">${linkify(e.text)}</div>` : ''}${e.input ? pre(e.input) : ''}${e.output ? pre(e.output) : ''}</details>`;
+    case 'tool_result':
+      return `<details class="logentry logtool">${'<summary>'}${meta} <span class="kind">Result</span> <b>${esc(e.tool ?? '')}</b> <span class="muted small">${esc(firstWords(e.output ?? e.text))}</span>${cut}</summary>${e.text ? `<div class="logtext">${linkify(e.text)}</div>` : ''}${e.input ? pre(e.input) : ''}${e.output ? pre(e.output) : ''}</details>`;
+    case 'decision':
+      return `<div class="logentry logdecision">${meta} <span class="badge b-pass">Decision</span>${cost}${cut}<div class="logtext">${linkify(e.text ?? e.output ?? e.input ?? '')}</div></div>`;
+    case 'thinking':
+      return `<div class="logentry logthink">${meta} <span class="kind">Thinking</span>${cut}<div class="logtext">${linkify(e.text ?? e.output ?? e.input ?? '')}</div></div>`;
+    case 'system':
+      return `<div class="logentry logsystem">${meta} <span class="kind">System</span>${cost}${cut} <span class="logtext">${linkify(e.text ?? e.output ?? e.input ?? '')}</span></div>`;
+    default:
+      return `<div class="logentry">${meta}${cut}<div class="logtext">${linkify(e.text ?? e.output ?? e.input ?? '')}</div></div>`;
+  }
+}
+// Entries in groups: one for each run of steps on the same proposal or flag.
+function logGroups(entries, items) {
+  const groups = [];
+  for (const e of entries) {
+    const g = groups[groups.length - 1];
+    if (g && g.item === e.item) g.entries.push(e); else groups.push({ item: e.item, entries: [e] });
+  }
+  return groups.map((g) => `<section class="loggroup" data-item="${esc(g.item ?? '')}"><div class="loghead">${logItemHead(g.item, items)}</div><div class="logbody">${g.entries.map(logEntryHtml).join('')}</div></section>`).join('');
+}
+function appendLog(box, entries, items) {
+  if (!entries.length) return;
+  const nearBottom = window.innerHeight + window.scrollY >= document.body.scrollHeight - 200;
+  const lastGroup = box.lastElementChild;
+  let i = 0;
+  if (lastGroup && lastGroup.dataset.item === (entries[0].item ?? '')) {
+    const body = lastGroup.querySelector('.logbody');
+    while (i < entries.length && (entries[i].item ?? '') === lastGroup.dataset.item) body.insertAdjacentHTML('beforeend', logEntryHtml(entries[i++]));
+  }
+  box.querySelector('.logempty')?.remove();
+  box.insertAdjacentHTML('beforeend', logGroups(entries.slice(i), items));
+  if (nearBottom) window.scrollTo({ top: document.body.scrollHeight });
+}
+
+async function arbitrationPage(item) {
+  const q = item ? `&item=${encodeURIComponent(item)}` : '';
+  const [log, items] = await Promise.all([get(`arbitration/log?limit=200${q}`), get('arbitration/items')]);
+  const label = (x) => x.kind === 'proposal' ? `#${x.num} ${firstWords(x.title, 60)}` : x.kind === 'flag' ? `Flag ${x.id} on ${firstWords(x.thing, 24)}` : x.item;
+  main.innerHTML = `<h1>Arbitration</h1>
+    <p class="lede">Arbitration is the agent that reviews every edit proposal and every flag. It comments, suggests changes, merges, rejects or redacts, and always says why. This is everything it does, step by step, as it happens.</p>
+    <p class="muted small">Read only: nothing on this page reaches the agent. Its decisions also show on each proposal, and anything a redaction hides stays hidden here.</p>
+    <div class="actions"><label class="small">Show <select id="logitem" data-live-ok>
+      <option value="">Everything</option>
+      ${item && !items.some((x) => x.item === item) ? `<option value="${esc(item)}" selected>${esc(item)}</option>` : ''}
+      ${items.map((x) => `<option value="${esc(x.item)}"${x.item === item ? ' selected' : ''}>${esc(label(x))} (${x.entries})</option>`).join('')}
+    </select></label>${log.entries.length > 5 ? '<button type="button" class="linkbtn small" id="lognewest">Jump to the newest</button>' : ''}</div>
+    ${log.more ? '<p><button type="button" class="btn" id="logolder">Show earlier steps</button></p>' : ''}
+    <div id="logbox">${log.entries.length ? logGroups(log.entries, log.items) : `<p class="muted logempty">${item ? 'Nothing logged for this yet.' : 'Nothing logged yet. Steps show here as Arbitration takes them.'}</p>`}</div>`;
+  logState = { item: item || '', last: log.last, first: log.first, items: log.items };
+  const box = document.getElementById('logbox');
+  document.getElementById('logitem').onchange = (e) => { location.hash = `#/arbitration${e.target.value ? `?item=${encodeURIComponent(e.target.value)}` : ''}`; };
+  document.getElementById('lognewest')?.addEventListener('click', () => window.scrollTo({ top: document.body.scrollHeight, behavior: 'smooth' }));
+  const older = document.getElementById('logolder');
+  if (older) older.onclick = async () => {
+    older.disabled = true;
+    try {
+      const page = await get(`arbitration/log?limit=200&before=${logState.first}${q}`);
+      Object.assign(logState.items, page.items);
+      const h = document.body.scrollHeight;
+      // An earlier page that ends on the same item as the first group shown joins it.
+      const firstGroup = box.firstElementChild;
+      let entries = page.entries;
+      if (firstGroup?.dataset.item !== undefined) {
+        let j = entries.length;
+        while (j > 0 && (entries[j - 1].item ?? '') === firstGroup.dataset.item) j--;
+        firstGroup.querySelector('.logbody').insertAdjacentHTML('afterbegin', entries.slice(j).map(logEntryHtml).join(''));
+        entries = entries.slice(0, j);
+      }
+      box.insertAdjacentHTML('afterbegin', logGroups(entries, logState.items));
+      window.scrollBy(0, document.body.scrollHeight - h);
+      logState.first = page.first ?? logState.first;
+      if (page.more) older.disabled = false; else older.closest('p').remove();
+    } catch (x) { older.disabled = false; older.insertAdjacentHTML('afterend', `<span class="err small"> ${esc(x.message)}</span>`); }
+  };
+}
+
+// Called by the page's own poll while #/arbitration is open: new steps join the bottom.
+async function arbitrationTick() {
+  if (!logState || current !== 'arbitration') return;
+  const box = document.getElementById('logbox');
+  if (!box) return;
+  const s = logState;
+  const page = await get(`arbitration/log?after=${s.last}${s.item ? `&item=${encodeURIComponent(s.item)}` : ''}`);
+  if (s !== logState) return;
+  Object.assign(s.items, page.items);
+  s.last = page.last;
+  appendLog(box, page.entries, s.items);
+}
+
 // ---- a person's page --------------------------------------------------------------------------------------------
 
 async function personPage(id) {
@@ -1695,7 +1888,9 @@ async function poll() {
     setHeaderHeight();
     // New page code: reload, unless someone is mid-way through something; then the Refresh bar reloads.
     if (head && h.build !== head.build) { if (!heldStill()) return location.reload(); needReload = true; showStaleBar(); }
-    if (head && (h.seq !== head.seq || h.activity !== head.activity)) {
+    // Arbitration's log takes new steps in by itself, without a redraw that would fold what someone opened.
+    if (current === 'arbitration') await arbitrationTick().catch(() => {});
+    else if (head && (h.seq !== head.seq || h.activity !== head.activity)) {
       tableSpecs = null;
       if (heldStill()) showStaleBar();
       else {

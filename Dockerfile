@@ -7,7 +7,7 @@ COPY src ./src
 COPY public ./public
 COPY cli ./cli
 COPY sql ./sql
-COPY scripts/seed-example.ts scripts/admin-account.ts ./scripts/
+COPY scripts/seed-example.ts scripts/admin-account.ts scripts/agent-key.ts ./scripts/
 ENV NODE_ENV=production PORT=8080
 USER node
 EXPOSE 8080

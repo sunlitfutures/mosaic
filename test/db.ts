@@ -48,6 +48,8 @@ export async function startDb(opts: { testAdmin?: boolean } = {}): Promise<TestD
   // The admin account the tests merge with (test/land.ts): the database checks that whoever merges is one.
   if (opts.testAdmin !== false) await admin.query("INSERT INTO acct.accounts (id, username, name, pass, admin) VALUES ('u_adm0000000', 'admin', 'Admin', 'not-a-password', true)");
   const db = new pg.Pool({ connectionString: url('mosaic', 'mosaic'), max: 4 });
+  // Postgres stopping at the end of a test can end an idle connection first; that is not a failure of the test.
+  for (const p of [db, admin]) p.on('error', () => {});
   return {
     db, admin, url: url('mosaic', 'mosaic'),
     stop: async () => {
