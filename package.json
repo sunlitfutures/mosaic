@@ -2,8 +2,12 @@
   "name": "mosaic",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=22.18" },
-  "bin": { "mosaic": "cli/mosaic.mjs" },
+  "engines": {
+    "node": ">=22.18"
+  },
+  "bin": {
+    "mosaic": "cli/mosaic.mjs"
+  },
   "scripts": {
     "test": "node --test --test-concurrency=1 test/*.test.ts",
     "check": "tsc -p tsconfig.json",
@@ -17,5 +21,6 @@
     "@types/node": "^22.10.0",
     "@types/pg": "^8.11.10",
     "typescript": "^5.7.2"
-  }
+  },
+  "license": "Apache-2.0"
 }

@@ -14,4 +14,4 @@ Facts, tables and columns go through Mosaic itself, not this repository. Make an
 
 `main` takes changes only through reviewed pull requests, and it cannot be force-pushed or deleted. Whatever lands on `main` goes live.
 
-Data in Mosaic is released under CC0 (see DATA-LICENSE).
+Code is licensed under Apache 2.0 (see LICENSE); by contributing code you agree to license it the same way. Data in Mosaic is released under CC0 (see DATA-LICENSE).
