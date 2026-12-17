@@ -189,6 +189,6 @@ test('a merged table change still shows the table as it read it; a long title en
   assert.equal(p.checks.ok, true, JSON.stringify(p.checks.problems));
   await merge(t.db, admin, p.num);
   const g = await get(t.db, p.num);
-  assert.equal(g.changes[0].was.description, 'A country, state or other place that makes its own laws');
+  assert.equal((g.changes[0] as { was?: { description: string } }).was?.description, 'A country, state or other place that makes its own laws');
   assert.equal(g.title, 'Say more about what a place is, so people know which places belong here and which do not belong at all.');
 });

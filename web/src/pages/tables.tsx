@@ -153,8 +153,9 @@ function CommitTable({ commits, byDay = false }: { commits: any[]; byDay?: boole
   return <DataTable rows={commits} href={(c) => `#/commit/${c.seq}`} columns={[
     { head: '#', num: true, className: 'w-12', cell: (c) => <Mono><A href={`#/commit/${c.seq}`}>{c.seq}</A></Mono> },
     { head: 'Why', cell: (c) => <><QuietA href={`#/commit/${c.seq}`}>{c.why.split('\n')[0]}</QuietA>
-      <div className="text-muted-foreground mt-0.5 text-[13px]">{[c.tables ? plural(c.tables, 'table') : '', c.rows ? plural(c.rows, 'row') : ''].filter(Boolean).join(' · ')}{byDay ? <span className="sm:hidden"> · {clock(c.at)}</span> : null}</div></> },
-    { head: 'Who', cell: (c) => (c.authors ?? [c.by]).map((a: any) => a.name).join(', ') },
+      <div className="text-muted-foreground mt-0.5 text-[13px]">{[c.tables ? plural(c.tables, 'table') : '', c.rows ? plural(c.rows, 'row') : ''].filter(Boolean).join(' · ')}
+        <span className="sm:hidden">{c.tables || c.rows ? ' · ' : ''}{(c.authors ?? [c.by]).map((a: any) => a.name).join(', ')} · {byDay ? clock(c.at) : when(c.at)}</span></div></> },
+    { head: 'Who', hideNarrow: true, cell: (c) => (c.authors ?? [c.by]).map((a: any) => a.name).join(', ') },
     { head: 'When', hideNarrow: true, className: 'text-muted-foreground whitespace-nowrap', cell: (c) => byDay ? clock(c.at) : when(c.at) },
   ]} />;
 }
