@@ -2,7 +2,7 @@
 @media (prefers-color-scheme: dark) { :root { --ink: #eaecf0; --ink2: #a2a9b1; --ink3: #72777d; --line: #2e3136; --bg: #000000; --surface: #000000; --head: #101418; --accent: #88a3e8; --good: #2cb491; --bad: #fd7865; } }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
-header { display: flex; align-items: center; gap: 12px; padding: 12px 24px; border-bottom: 1px solid var(--line); position: sticky; top: 0; background: var(--bg); z-index: 1; }
+header { display: flex; align-items: center; gap: 12px; padding: 12px 24px; position: sticky; top: 0; background: var(--bg); z-index: 1; }
 .brand { font-weight: 650; font-size: 17px; color: var(--ink); text-decoration: none; }
 .tag { font-size: 12px; color: var(--ink2); border: 1px solid var(--line); border-radius: 999px; padding: 1px 8px; }
 nav { display: flex; gap: 16px; margin-left: 12px; }
