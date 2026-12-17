@@ -1489,9 +1489,9 @@ async function poll() {
     const h = await get('head');
     setMode(h.mode);
     if (me.unknown) { await loadMe(); if (!heldStill()) await route(); }
-    live.classList.remove('off');
+    // The page updates by itself; the corner only speaks up when it can't reach Mosaic.
+    live.hidden = true;
     setHeaderHeight();
-    live.innerHTML = `Live${h.seq ? `<span class="seq"> · commit ${h.seq}</span>` : ''}`;
     // New page code: reload, unless someone is mid-way through something; then the Refresh bar reloads.
     if (head && h.build !== head.build) { if (!heldStill()) return location.reload(); needReload = true; showStaleBar(); }
     if (head && (h.seq !== head.seq || h.activity !== head.activity)) {
@@ -1502,13 +1502,12 @@ async function poll() {
         await route();
         window.scrollTo(0, y);
       }
-      live.classList.add('flash');
-      setTimeout(() => live.classList.remove('flash'), 1200);
     }
     head = h;
   } catch {
+    live.hidden = false;
     live.classList.add('off');
-    live.textContent = 'Offline';
+    live.textContent = 'Offline, retrying';
   }
 }
 

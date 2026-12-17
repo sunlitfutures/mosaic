@@ -8,6 +8,7 @@ header { display: flex; align-items: center; gap: 12px; padding: 12px 24px; bord
 nav { display: flex; gap: 16px; margin-left: 12px; }
 nav a { color: var(--ink2); text-decoration: none; }
 nav a:hover { color: var(--ink); }
+#live[hidden] { display: none; }
 #live { margin-left: auto; font-size: 13px; color: var(--ink3); display: flex; align-items: center; gap: 6px; }
 #live::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--good); }
 #live.off::before { background: var(--ink3); }
