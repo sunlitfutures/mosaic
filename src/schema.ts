@@ -6,11 +6,12 @@
 //
 // Every table and every column must say what it means. A link column points at another row and must name the
 // table it points at, so a law points at a real place and never at loose text; a links column holds several.
-// A picklist (enum) column takes only the values on its list. Text can mention a row as [[id|words]].
+// A picklist (enum) column takes only the values on its list. Text can mention a row as [[id|words]]. A file
+// column holds a file's sha256 (src/files.ts), and a files column several, so a row can carry its sources.
 import { bad } from './errors.ts';
 import { shortId, ROW_ID } from './ids.ts';
 
-export const DATATYPES = ['text', 'number', 'integer', 'boolean', 'date', 'datetime', 'url', 'enum', 'list', 'link', 'links'] as const;
+export const DATATYPES = ['text', 'number', 'integer', 'boolean', 'date', 'datetime', 'url', 'enum', 'list', 'link', 'links', 'file', 'files'] as const;
 export type Datatype = typeof DATATYPES[number];
 
 export type FieldSpec = {
@@ -84,6 +85,15 @@ function hasNul(v: unknown): boolean {
 }
 
 export const isLinkType = (dt: Datatype) => dt === 'link' || dt === 'links';
+export const isFileType = (dt: Datatype) => dt === 'file' || dt === 'files';
+const SHA256 = /^[0-9a-f]{64}$/;
+
+/** The files (their sha256) a value names, in a file or files column. */
+export function filesIn(f: Pick<FieldSpec, 'datatype'>, v: unknown): string[] {
+  if (f.datatype === 'file') return typeof v === 'string' ? [v] : [];
+  if (f.datatype === 'files') return Array.isArray(v) ? (v as string[]) : [];
+  return [];
+}
 
 /** A mention of a row in text: [[id]] or [[id|the words shown]]. */
 export const MENTION = /\[\[([0-9a-hjkmnp-tv-z]{10})(?:\|([^\]\n]{1,200}))?\]\]/g;
@@ -135,6 +145,9 @@ function kindProblem(f: Pick<FieldSpec, 'datatype' | 'options'>, v: unknown): st
     case 'link': return typeof v === 'string' && ROW_ID.test(v) ? null : 'a link to one row (pick a row)';
     case 'links': return Array.isArray(v) && v.length >= 1 && v.length <= 1000 && v.every((x) => typeof x === 'string' && ROW_ID.test(x)) && new Set(v).size === v.length
       ? null : 'links to different rows, at least one (pick rows)';
+    case 'file': return typeof v === 'string' && SHA256.test(v) ? null : 'a file: the sha256 an upload gave';
+    case 'files': return Array.isArray(v) && v.length >= 1 && v.length <= 1000 && v.every((x) => typeof x === 'string' && SHA256.test(x)) && new Set(v).size === v.length
+      ? null : 'different files, at least one: the sha256 each upload gave';
     case 'text': return typeof v === 'string' && v.length <= MAX_TEXT ? null : `text up to ${MAX_TEXT} characters`;
     case 'number': return typeof v === 'number' && Number.isFinite(v) ? null : 'a number';
     case 'integer': return Number.isSafeInteger(v) ? null : 'a whole number';
@@ -235,11 +248,11 @@ function limits(f: In, dt: Datatype, where: string, into: FieldSpec) {
   if (into.min !== undefined && into.max !== undefined && into.min > into.max) throw bad(`${where}: min is bigger than max`);
   if (f.max_length !== undefined) {
     if (f.max_length === null) delete into.max_length;
-    else if ((dt === 'text' || dt === 'list' || dt === 'links') && Number.isSafeInteger(f.max_length) && (f.max_length as number) >= 1) into.max_length = f.max_length as number;
+    else if ((dt === 'text' || dt === 'list' || dt === 'links' || dt === 'files') && Number.isSafeInteger(f.max_length) && (f.max_length as number) >= 1) into.max_length = f.max_length as number;
     else throw bad(`${where}: max_length is a whole number of characters, for text and list columns`);
   }
   if (!n && !d) { delete into.min; delete into.max; }
-  if (dt !== 'text' && dt !== 'list' && dt !== 'links') delete into.max_length;
+  if (dt !== 'text' && dt !== 'list' && dt !== 'links' && dt !== 'files') delete into.max_length;
 }
 
 /** A link column must name the table it points at; until a change is done that may be a name, then its id. */

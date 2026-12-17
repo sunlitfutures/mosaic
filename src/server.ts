@@ -3,7 +3,8 @@
 // rejecting need an account that is vouched for (README.md, "Vouching"); a browser can be signed in to several
 // accounts and switch between them. Run:
 //   DATABASE_URL=postgres://... node src/server.ts  (PORT, default 8080; PUBLIC_URL, the address people reach it at,
-//   when the Host and X-Forwarded-Proto headers don't say it)
+//   when the Host and X-Forwarded-Proto headers don't say it; MOSAIC_S3_BUCKET or MOSAIC_FILES_DIR, where file bytes
+//   go: src/store.ts)
 import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -12,9 +13,11 @@ import { endSession, isVouched, keyAccount, listKeys, mustBeVouched, newKey, new
 import { decideLogin, loginRequest, pollLogin, startLogin } from './cli-login.ts';
 import { MosaicError, bad } from './errors.ts';
 import { logEvent, readerId, type Event } from './events.ts';
+import { disposition, info as fileInfo, MAX_FILE, SHA256, upload } from './files.ts';
 import { ROW_ID } from './ids.ts';
 import * as proposals from './proposals.ts';
 import { commit, diff, history, linksHere, log, row, rows, search, tables, titles } from './read.ts';
+import { storeFromEnv } from './store.ts';
 
 const pub = new URL('../public/', import.meta.url);
 const TYPES: Record<string, string> = { html: 'text/html; charset=utf-8', js: 'text/javascript; charset=utf-8', css: 'text/css; charset=utf-8', svg: 'image/svg+xml' };
@@ -31,6 +34,7 @@ const installSh = readFileSync(new URL('../cli/install.sh', import.meta.url), 'u
 const DEFAULT_URL = 'https://mosaic.sunlitfutures.com';
 
 const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 8 });
+const store = storeFromEnv();
 const int = (v: string | null) => (v === null || v === '' ? undefined : Number.isInteger(Number(v)) ? Number(v) : NaN);
 
 // ---- who is asking -----------------------------------------------------------------------------------------
@@ -152,6 +156,7 @@ async function getApi(parts: string[], u: URLSearchParams, me: Me): Promise<unkn
     case 'commit': return commit(pool, int(id ?? null));
     case 'search': return search(pool, u.get('q') ?? '', { limit: int(u.get('limit')) });
     case 'cli': { actor(me); return loginRequest(pool, id); }
+    case 'files': return fileInfo(pool, (u.get('ids') ?? '').split(','));
     case 'titles': return titles(pool, (u.get('ids') ?? '').split(',').filter((x) => ROW_ID.test(x)).slice(0, 200));
     case 'proposals': return proposals.list(pool, { state: u.get('state') ?? undefined, person: u.get('person') ?? undefined, touches: u.get('touches') ?? undefined });
     case 'proposal': return proposals.get(pool, int(id ?? null), { rev: int(u.get('rev')) });
@@ -263,7 +268,7 @@ async function postApi(parts: string[], b: Record<string, unknown>, me: Me, ip: 
 // ---- the log of what happens (sql/04-events.sql) ------------------------------------------------------------
 
 // The page polls these to stay current; they say nothing about what anyone read or did.
-const QUIET = new Set(['head', 'me', 'titles', 'photo', 'account', 'cli']);
+const QUIET = new Set(['head', 'me', 'titles', 'photo', 'account', 'cli', 'files']);
 const WRITES: Record<string, string> = { signup: 'signup', signin: 'signin', switch: 'switch', signout: 'signout', proposals: 'propose', account: 'account_update', vouch: 'vouch' };
 
 // Which app asked: its own name if it gives one (x-mosaic-client), else "browser", else the first word of its
@@ -299,6 +304,12 @@ function eventOf(req: IncomingMessage, parts: string[], q: URLSearchParams, me: 
     const detail = err ? { error: err.message } : id === 'poll' ? { state: o.state, key: o.key_id } : undefined;
     return { kind, account, reader: account ? null : reader, target, ...base, detail };
   }
+  // An upload: which file, its name, type and size, and whether those bytes were there already.
+  if (what === 'files') {
+    const account = me.current?.id ?? null;
+    return { kind: 'upload', account, reader: account ? null : reader, target: o.sha256 ?? null, ...base,
+      detail: err ? { error: err.message } : { name: o.name, type: o.type, size: o.size, existed: o.existed } };
+  }
   // Writes name the account that made them, or for a refused sign-in or sign-up, only the reader id.
   const account = (what === 'signup' || what === 'signin') ? (o.current?.id ?? null) : (me.current?.id ?? null);
   const kind = what === 'proposal' ? (action ?? 'proposal').replace(/[^a-z_]/g, '_') : what === 'keys' ? (action === 'revoke' ? 'key_revoke' : 'key_make')
@@ -333,6 +344,70 @@ function send(res: ServerResponse, status: number, type: string, payload: string
   res.end(payload);
 }
 
+// ---- files (src/files.ts) -------------------------------------------------------------------------------------
+
+// Uploads by one account in the last hour: enough for real work, too few to fill the bucket.
+const uploads = new Map<string, { t: number; size: number }[]>();
+const MAX_UPLOADS = 100, MAX_UPLOAD_BYTES = 500 * 1024 * 1024;
+
+/** POST /api/files?name=report.pdf with the bytes as the body: a vouched account, signed in or with a key. */
+async function uploadFile(req: IncomingMessage, res: ServerResponse, q: URLSearchParams, me: Me) {
+  const a = await writer(me);
+  if (!(req.headers['content-type'] ?? '').startsWith('application/octet-stream')) {
+    throw bad('send the file itself as the body, with content-type application/octet-stream, and its name as ?name=report.pdf');
+  }
+  const tooBig = () => { res.setHeader('connection', 'close'); return new MosaicError(413, 'a file is at most 25 MB'); };
+  if (Number(req.headers['content-length'] ?? 0) > MAX_FILE) throw tooBig();
+  const now = Date.now();
+  const mine = (uploads.get(a.person) ?? []).filter((x) => now - x.t < 3_600_000);
+  uploads.set(a.person, mine);
+  if (mine.length >= MAX_UPLOADS || mine.reduce((n, x) => n + x.size, 0) >= MAX_UPLOAD_BYTES) {
+    throw new MosaicError(429, `${MAX_UPLOADS} files or 500 MB an hour is the most for now; try again later`);
+  }
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const ch of req) {
+    size += (ch as Buffer).length;
+    if (size > MAX_FILE) throw tooBig();
+    chunks.push(ch as Buffer);
+  }
+  mine.push({ t: now, size });
+  return upload(pool, store, { id: a.person, name: a.name }, q.get('name'), Buffer.concat(chunks));
+}
+
+/**
+ * GET /api/files/<sha256>: the bytes, for anyone. The type is the one Mosaic found in the bytes, never what the
+ * uploader said; images and PDFs open in the browser and everything else downloads; nothing is sniffed again.
+ */
+async function sendFile(req: IncomingMessage, res: ServerResponse, sha: string) {
+  const started = Date.now();
+  const c = cookies(req);
+  const ip = (String(req.headers['x-forwarded-for'] ?? '').split(',').map((x) => x.trim()).filter(Boolean).pop() ?? req.socket.remoteAddress ?? '').trim();
+  const done = (status: number) => record({ kind: 'read_file', reader: readerId(c.mosaic_s?.split('.')[0] || `${ip} ${req.headers['user-agent'] ?? ''}`),
+    client: clientOf(req), path: `/api/files/${sha}`.slice(0, 300), target: sha.slice(0, 100), status, ms: Date.now() - started });
+  const f = SHA256.test(sha) ? (await fileInfo(pool, [sha]))[sha] : undefined;
+  if (!f) { send(res, 404, 'application/json', JSON.stringify({ error: 'no such file' })); return done(404); }
+  const h: Record<string, string> = {
+    'content-type': f.type.startsWith('text/') || f.type === 'application/json' ? `${f.type}; charset=utf-8` : f.type,
+    'content-length': String(f.size), 'content-disposition': disposition(f.type, f.name),
+    'x-content-type-options': 'nosniff', 'cache-control': 'public, max-age=31536000, immutable', etag: `"${f.sha256}"`,
+  };
+  // Nothing a file holds may run here. A PDF is left to the browser's own viewer, which a sandbox would block.
+  if (f.type !== 'application/pdf') h['content-security-policy'] = "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox";
+  if (req.headers['if-none-match'] === h.etag) { res.writeHead(304, { etag: h.etag, 'cache-control': h['cache-control']! }); res.end(); return done(304); }
+  if (req.method === 'HEAD') { res.writeHead(200, h); res.end(); return done(200); }
+  const body = await store.get(f.sha256);
+  if (!body) {
+    console.error(`file ${f.sha256} is in ds.files but not in ${store.where}`);
+    send(res, 502, 'application/json', JSON.stringify({ error: 'that file’s bytes can’t be read right now' }));
+    return done(502);
+  }
+  res.writeHead(200, h);
+  body.on('error', (e) => { console.error('file read:', e.message); res.destroy(); });
+  body.pipe(res);
+  done(200);
+}
+
 async function handle(req: IncomingMessage, res: ServerResponse) {
   const url = new URL(req.url ?? '/', 'http://local');
   if (url.pathname.startsWith('/api/')) {
@@ -344,6 +419,7 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
       res.writeHead(200, { 'content-type': ph.mime, 'cache-control': 'public, max-age=300', 'x-content-type-options': 'nosniff' });
       return void res.end(ph.bytes);
     }
+    if (parts[0] === 'files' && parts.length === 2 && (req.method === 'GET' || req.method === 'HEAD')) return sendFile(req, res, parts[1]!);
     let me: Me = { tokens: [], accounts: [], current: null, cookies: [] };
     const started = Date.now();
     // The proxy in front adds the address it saw last, so the last entry is the one a client can't make up.
@@ -356,8 +432,11 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
         // Only this page may change things: a browser always says where a request came from.
         const origin = req.headers.origin;
         if (origin && new URL(origin).host !== req.headers.host) throw new MosaicError(403, 'requests come from this page only');
-        if (!(req.headers['content-type'] ?? '').startsWith('application/json')) throw bad('send JSON');
-        out = await postApi(parts, await body(req), me, ip, originOf(req));
+        if (parts[0] === 'files' && parts.length === 1) out = await uploadFile(req, res, url.searchParams, me);
+        else {
+          if (!(req.headers['content-type'] ?? '').startsWith('application/json')) throw bad('send JSON');
+          out = await postApi(parts, await body(req), me, ip, originOf(req));
+        }
       } else throw new MosaicError(405, 'GET or POST');
       send(res, 200, 'application/json', JSON.stringify(out), me.cookies);
       return record(eventOf(req, parts, url.searchParams, me, ip, out, 200, Date.now() - started));
@@ -381,4 +460,4 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
 
 const port = Number(process.env.PORT ?? 8080);
 createServer((req, res) => { handle(req, res).catch(() => send(res, 500, 'text/plain', 'error')); })
-  .listen(port, () => console.log(`mosaic preview on :${port}, build ${build}`));
+  .listen(port, () => console.log(`mosaic preview on :${port}, build ${build}, files in ${store.where}`));
