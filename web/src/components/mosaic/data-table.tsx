@@ -12,7 +12,7 @@ export function DataTable<T>({ columns, rows, href, rowClass, none = 'None.', cl
   return <div className={cn('overflow-hidden rounded-md border', className)}>
     <Table className="table-fixed sm:table-auto">
       <TableHeader>
-        <TableRow className="hover:bg-transparent">{columns.map((c, i) => <TableHead key={i} className={cls(c)}>{c.head}</TableHead>)}</TableRow>
+        <TableRow className="bg-muted hover:bg-muted">{columns.map((c, i) => <TableHead key={i} className={cn('text-muted-foreground h-9 text-xs font-semibold', cls(c))}>{c.head}</TableHead>)}</TableRow>
       </TableHeader>
       <TableBody>
         {rows.length === 0

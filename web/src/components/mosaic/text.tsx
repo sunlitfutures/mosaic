@@ -6,7 +6,7 @@ import { titlesFor, type Titles } from '@/lib/data';
 
 /** A link in running text, shadcn's typography link. */
 export function A({ className, ...p }: React.ComponentProps<'a'>) {
-  return <a className={cn('font-medium text-primary underline underline-offset-4', className)} {...p} />;
+  return <a className={cn('text-link underline-offset-2 hover:underline', className)} {...p} />;
 }
 /** A quiet link: a crumb, a link in a muted line. */
 export function QuietA({ className, ...p }: React.ComponentProps<'a'>) {

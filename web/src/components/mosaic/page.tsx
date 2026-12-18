@@ -14,12 +14,12 @@ export function Crumbs({ items }: { items: { href?: string; label: ReactNode }[]
   </Breadcrumb>;
 }
 export function PageHeader({ crumbs, title, side, lede, className }: { crumbs?: { href?: string; label: ReactNode }[]; title: ReactNode; side?: ReactNode; lede?: ReactNode; className?: string }) {
-  return <div className={cn('mb-4', className)}>
+  return <div className={cn('mb-6', className)}>
     {crumbs?.length ? <Crumbs items={crumbs} /> : null}
-    <div className="flex flex-wrap items-center gap-2"><h1 className="text-2xl font-semibold tracking-tight">{title}</h1>{side}</div>
-    {lede ? <div className="text-muted-foreground mt-1">{lede}</div> : null}
+    <div className="flex flex-wrap items-end gap-x-3 gap-y-2 border-b pb-2"><h1 className="text-[28px] leading-tight sm:text-[32px]">{title}</h1>{side}</div>
+    {lede ? <div className="text-muted-foreground mt-3 max-w-3xl">{lede}</div> : null}
   </div>;
 }
-export const H2 = ({ className, ...p }: React.ComponentProps<'h2'>) => <h2 className={cn('mt-8 mb-3 text-lg font-semibold tracking-tight', className)} {...p} />;
+export const H2 = ({ className, ...p }: React.ComponentProps<'h2'>) => <h2 className={cn('mt-10 mb-3 border-b pb-1.5 text-[22px] leading-tight', className)} {...p} />;
 export const H3 = ({ className, ...p }: React.ComponentProps<'h3'>) => <h3 className={cn('text-base font-semibold', className)} {...p} />;
 export const Actions = ({ className, ...p }: React.ComponentProps<'div'>) => <div className={cn('my-4 flex flex-wrap items-center gap-2', className)} {...p} />;
