@@ -294,7 +294,7 @@ function creditFromAll(ops: Op[], person: string, befores: { ops: Op[]; credit: 
 
 // ---- actions ------------------------------------------------------------------------------------------------
 
-/** Open a proposal, or a suggested revision of one (parent). Kept even when its checks fail. */
+/** Open a proposal, or a suggested revision of one (parent). Kept even when its checks fail, except under direct merging, which refuses it. */
 export async function open(p: pg.Pool, a: Actor, input: { message?: unknown; changes?: unknown; parent?: unknown; stamp?: unknown }, opts: { noWait?: boolean } = {}) {
   checkActor(a);
   const message = checkMessage(input.message);
@@ -332,6 +332,11 @@ export async function open(p: pg.Pool, a: Actor, input: { message?: unknown; cha
     if (DIRECT_MERGE && e.ok && !parent) {
       const merged = await mergeIn(c, await autoMerger(c), await proposalRow(c, num), AUTO_NOTE);
       return { num, checks: { ok: true, problems: [] }, merged: { commit: merged.commit.seq } };
+    }
+    // Direct merging keeps nothing that fails: the edit is refused with its problems and the transaction undoes it.
+    if (DIRECT_MERGE && !e.ok && !parent) {
+      const problems = await scrubbed(c, e.problems);
+      throw new MosaicError(400, `not saved: ${problems.map((x: any) => x.message).join('; ')}`, { checks: { ok: false, problems } });
     }
     return { num, checks: { ok: e.ok, problems: await scrubbed(c, e.problems) } };
   });
