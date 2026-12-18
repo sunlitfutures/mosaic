@@ -13,7 +13,25 @@
   min-height: 100svh;
   display: flex;
   flex-direction: column;
-  font: 400 18px/1.43 serif;
+  font: 400 16px/1.5 system-ui, sans-serif;
+}
+.mosaic-index.dark {
+  --paper: #0a0a0a;
+  --ink: #fafafa;
+  --rust: #f0a080;
+  --muted-text: #a3a3a3;
+  --placeholder: #8a8a8a;
+  --rule: #262626;
+  --search-rule: #737373;
+  color-scheme: dark;
+}
+.mosaic-index.dark .sunlit img {
+  filter: invert(1);
+}
+.mosaic-index .theme {
+  padding: 8px;
+  margin-right: -8px;
+  color: var(--muted-text);
 }
 .mosaic-index :is(a, button) {
   cursor: pointer;
@@ -38,19 +56,12 @@
   border-bottom: 1px solid var(--rule);
   padding: 0 5%;
 }
-/* The Sunlit lockup as sunlitfutures.com sets it: the mark at 0.8em, EB Garamond 300 for the name. */
-@font-face {
-  font-family: 'EB Garamond';
-  src: url(../brand/fonts/ebg-latin.woff2) format('woff2');
-  font-weight: 400 800;
-  font-display: block;
-}
+/* The Sunlit lockup: the mark at 0.8em beside the name, as sunlitfutures.com sets it. */
 .mosaic-index .sunlit {
-  font-family: 'EB Garamond', ui-serif, Georgia, serif;
-  font-size: 21px;
-  font-weight: 300;
+  font-size: 17px;
+  font-weight: 600;
   line-height: 1;
-  letter-spacing: -0.042em;
+  letter-spacing: -0.02em;
   white-space: nowrap;
   gap: 0.17em;
 }
@@ -65,9 +76,7 @@
   font-size: 16px;
 }
 .mosaic-index header nav {
-  font-family: 'EB Garamond', ui-serif, Georgia, serif;
-  font-size: 19px;
-  letter-spacing: -0.02em;
+  font-size: 14px;
 }
 .mosaic-index .enter {
   position: relative;
@@ -92,20 +101,62 @@
     transition: transform 160ms ease-out;
   }
 }
-.mosaic-index .hero {
+/* Layouts: the graphic (art), the title and words (lead) and search (explore), placed by grid areas. */
+.mosaic-index main {
   width: 89%;
-  max-width: 1330px;
-  margin: 4vh auto 0;
+  max-width: 1240px;
+  margin: 6vh auto 0;
   padding-bottom: 70px;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr);
-  align-items: center;
-  gap: 7%;
+  gap: 36px 7%;
+  align-content: start;
+}
+.mosaic-index .art {
+  grid-area: art;
+  align-self: center;
+}
+.mosaic-index .lead {
+  grid-area: lead;
+}
+.mosaic-index .explore {
+  grid-area: explore;
+}
+/* split: title and search on the left, the graphic on the right */
+.mosaic-index main.layout-split {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
+  grid-template-areas: 'lead art' 'explore art';
+}
+/* mirror: the graphic on the left */
+.mosaic-index main.layout-mirror {
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+  grid-template-areas: 'art lead' 'art explore';
+}
+/* band: title beside the graphic, search full width under both */
+.mosaic-index main.layout-band {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
+  grid-template-areas: 'lead art' 'explore explore';
+}
+/* center: everything in one column, like a search page */
+.mosaic-index main.layout-center {
+  grid-template-areas: 'art' 'lead' 'explore';
+  justify-items: center;
+  text-align: center;
+  max-width: 680px;
+  row-gap: 28px;
+}
+.mosaic-index main.layout-center .art {
+  width: min(100%, 520px);
+}
+.mosaic-index main.layout-center .lead p {
+  margin-inline: auto;
+}
+.mosaic-index main.layout-center .explore {
+  width: 100%;
+  text-align: left;
 }
 .mosaic-index .logo-sun {
   position: relative;
-  justify-self: end;
-  width: min(100%, 620px);
+  color: var(--ink);
 }
 .mosaic-index .logo-sun svg {
   display: block;
@@ -128,7 +179,7 @@
   }
 }
 .mosaic-index h1 {
-  font-size: clamp(86px, 10vw, 190px);
+  font-size: clamp(52px, 6.5vw, 112px);
   font-weight: 500;
   line-height: 0.9;
   letter-spacing: -0.055em;
@@ -138,17 +189,14 @@
   text-wrap: pretty;
   overflow-wrap: anywhere;
 }
-.mosaic-index .lead .explore {
-  margin-top: 40px;
-}
 .mosaic-index .lead p {
   max-width: 380px;
-  font-size: 21px;
+  font-size: 17px;
   margin-top: 22px;
 }
 
 .mosaic-index .eyebrow {
-  font-size: 16px;
+  font-size: 14px;
   color: var(--muted-text);
   gap: 16px;
   overflow-wrap: anywhere;
@@ -167,7 +215,7 @@
   grid-template-columns: 1fr 28% 78px;
   gap: 15px;
   text-align: left;
-  font-size: 19px;
+  font-size: 16px;
   padding: 14px 0;
   width: 100%;
   border-bottom: 1px solid var(--rule);
@@ -189,7 +237,7 @@
 }
 .mosaic-index .hint {
   margin-top: 15px;
-  font-size: 16px;
+  font-size: 14px;
 }
 .mosaic-index .lookup + .eyebrow {
   margin-top: 16px;
@@ -203,7 +251,7 @@
   min-width: 0;
   flex: 1;
   font-family: inherit;
-  font-size: 24px;
+  font-size: 19px;
   line-height: 1.8;
   color: var(--ink);
 }
@@ -233,7 +281,7 @@
 .mosaic-index footer {
   border-top: 1px solid var(--rule);
   padding: 22px 5%;
-  font-size: 15px;
+  font-size: 13px;
   margin-top: auto;
   color: var(--muted-text);
   gap: 16px;
@@ -250,31 +298,22 @@
     gap: 14px;
     font-size: 15px;
   }
-  .mosaic-index .lead .explore {
-  margin-top: 40px;
-}
-.mosaic-index .lead p {
+  .mosaic-index .lead p {
     margin-top: 14px;
-    font-size: 18px;
+    font-size: 16px;
   }
-
-  .mosaic-index .hero {
-    display: flex;
-    flex-direction: column-reverse;
-    align-items: stretch;
-    gap: 28px;
+  .mosaic-index main[class] {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas: 'art' 'lead' 'explore';
     margin-top: 20px;
   }
-  .mosaic-index .logo-sun {
-    justify-self: auto;
-  }
   .mosaic-index .index-table {
-    font-size: 17px;
+    font-size: 15px;
     gap: 9px;
     grid-template-columns: 1fr 25% 64px;
   }
   .mosaic-index input {
-    font-size: 22px;
+    font-size: 18px;
   }
 }
 @media (max-width: 430px) {
@@ -292,4 +331,47 @@
   .mosaic-index .sunlit {
     font-size: 15px;
   }
+}
+
+.palette-compare {
+  padding: 40px 5% 80px;
+}
+.palette-compare h1 {
+  font-size: 40px;
+  margin-bottom: 32px;
+}
+.palette-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  max-width: 1200px;
+  gap: 36px 28px;
+}
+.palette-grid .logo-sun {
+  width: 100%;
+}
+.palette-grid figcaption {
+  margin-top: 10px;
+  font-size: 15px;
+}
+@media (max-width: 760px) {
+  .palette-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.mosaic-index footer nav {
+  font-size: inherit;
+}
+@font-face {
+  font-family: 'EB Garamond';
+  src: url(../brand/fonts/ebg-latin.woff2) format('woff2');
+  font-weight: 400 800;
+  font-display: block;
+}
+.mosaic-index.garamond {
+  font-family: 'EB Garamond', ui-serif, Georgia, serif;
+  font-size: 18px;
+}
+.mosaic-index.garamond h1 {
+  font-weight: 400;
+  letter-spacing: -0.04em;
 }
