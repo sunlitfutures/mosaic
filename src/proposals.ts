@@ -21,6 +21,17 @@ import { stampCommit } from './stamps.ts';
 import * as personStamps from './person-stamps.ts';
 
 export type Actor = Author & { admin?: boolean };
+
+/** MOSAIC_DIRECT_MERGE=1: every proposal merges as soon as its checks pass, as its author's own commit, with no review and no suggestions. */
+const DIRECT_MERGE = process.env.MOSAIC_DIRECT_MERGE === '1';
+const AUTO_NOTE = 'Merged automatically: its checks passed, and every proposal goes in at once for now.';
+
+/** Who merges under direct merging: the admin account, as the database requires; the commit stays the author's. */
+async function autoMerger(c: Q): Promise<Actor> {
+  const r = (await c.query<{ id: string; name: string }>('SELECT id, name FROM acct.accounts WHERE admin ORDER BY id LIMIT 1')).rows[0];
+  if (!r) throw new MosaicError(500, 'direct merging needs an admin account');
+  return { person: r.id, name: r.name, admin: true };
+}
 export type { Problem };
 export type State = 'open' | 'merged' | 'accepted' | 'rejected' | 'withdrawn' | 'declined' | 'closed';
 type Op = Record<string, unknown>;
@@ -301,6 +312,7 @@ export async function open(p: pg.Pool, a: Actor, input: { message?: unknown; cha
     let before: { ops: Op[]; credit: Record<string, string> } | undefined;
     let parentRev: number | null = null;
     if (input.parent !== undefined && input.parent !== null) {
+      if (DIRECT_MERGE) throw new MosaicError(409, 'suggestions are off for now: every proposal goes into Mosaic as soon as its checks pass, so propose your change on its own');
       parent = await proposalRow(c, input.parent);
       mustBeOpen(parent, 'revised');
       await mustNotBeRedacted(c, parent.num, 'suggested on');
@@ -316,6 +328,11 @@ export async function open(p: pg.Pool, a: Actor, input: { message?: unknown; cha
     // The author's own stamp (src/person-stamps.ts), checked against what was just stored: a mismatch undoes it all.
     if (stamp) await personStamps.keep(c, a, stamp, num, 1, { kind: 'revision', on: parent?.num ?? null, changes, message });
     const e = await recordChecks(c, num, 1, changes);
+    // Direct merging: a proposal whose checks pass goes into Mosaic at once, as its author's own commit.
+    if (DIRECT_MERGE && e.ok && !parent) {
+      const merged = await mergeIn(c, await autoMerger(c), await proposalRow(c, num), AUTO_NOTE);
+      return { num, checks: { ok: true, problems: [] }, merged: { commit: merged.commit.seq } };
+    }
     return { num, checks: { ok: e.ok, problems: await scrubbed(c, e.problems) } };
   });
 }
@@ -334,6 +351,13 @@ export async function merge(p: pg.Pool, a: Actor, num: unknown, opts: { message?
   }
   return tx(p, async (c) => {
     const pr = await proposalRow(c, num);
+    return mergeIn(c, a, pr, why, stamp);
+  });
+}
+
+/** The merge itself, inside a transaction: by the admin account, or straight from open() while direct merging is on. */
+async function mergeIn(c: pg.PoolClient, a: Actor, pr: PRow, why: string | null, stamp?: ReturnType<typeof personStamps.stampOf>): Promise<{ num: number; commit: Written; message: string | null }> {
+  {
     mustBeOpen(pr, 'merged');
     if (pr.parent !== null) throw new MosaicError(409, `#${pr.num} is a suggestion for #${pr.parent}; it goes into that proposal, not straight into Mosaic`);
     await mustNotBeRedacted(c, pr.num, 'merged');
@@ -364,7 +388,7 @@ export async function merge(p: pg.Pool, a: Actor, num: unknown, opts: { message?
     const open = await c.query<{ num: number }>('SELECT p.num::int AS num FROM ds.proposals p WHERE NOT EXISTS (SELECT 1 FROM ds.outcomes o WHERE o.proposal = p.num) ORDER BY p.num');
     for (const o of open.rows) { const r = await latestRev(c, o.num); await recordChecks(c, o.num, r.rev, r.changes); }
     return { num: pr.num, commit, message: why };
-  });
+  }
 }
 
 /** Accept a suggestion into the proposal it is stacked on: that proposal's author or the admin account. */
@@ -452,6 +476,11 @@ export async function revise(p: pg.Pool, a: Actor, num: unknown, input: { messag
       [pr.num, rev, a.person, a.name, message, changes, await head(c), JSON.stringify(creditFromAll(ops, a.person, befores)), parentRev]);
     if (stamp) await personStamps.keep(c, a, stamp, pr.num, rev, { kind: 'revision', on: pr.num, changes, message });
     const e = await recordChecks(c, pr.num, rev, changes);
+    // Direct merging: a fixed proposal goes in as soon as its checks pass.
+    if (DIRECT_MERGE && e.ok && pr.parent === null) {
+      const merged = await mergeIn(c, await autoMerger(c), pr, AUTO_NOTE);
+      return { num: pr.num, rev, checks: { ok: true, problems: [] }, merged: { commit: merged.commit.seq } };
+    }
     return { num: pr.num, rev, checks: { ok: e.ok, problems: await scrubbed(c, e.problems) } };
   });
 }
