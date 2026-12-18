@@ -1,5 +1,5 @@
-import { memo, useEffect, useMemo, useState } from 'react';
-import { ArrowUpRight, Pause, Play, Search, X } from 'lucide-react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowUpRight, Search, X } from 'lucide-react';
 import { usePage } from '@/app/load';
 import { useApp } from '@/app/state';
 import { get } from '@/lib/api';
@@ -12,69 +12,81 @@ type Hit = { id: string; table: string; title: string; version: number };
 const palette = ['#5c84c8', '#9388b4', '#de7a80', '#ed955e', '#e59525'];
 const fallback = ['Mosaic', 'Sunlit Futures', 'Evidence', 'Research', 'Public record'];
 
-// The sky is typeset from public titles, never raw field values or hidden revisions.
-const Sunrise = memo(function Sunrise({ words }: { words: string[] }) {
-  const [paused, setPaused] = useState(() => matchMedia('(prefers-reduced-motion: reduce)').matches);
+// The logo, big, drawn in type: its white parts are text. Rows of public titles rise in perspective up the rays and
+// set into the sun, which is itself lines of text. Geometry is web/src/brand/sunlit.svg's own (viewBox 300, horizon
+// at y 184.5), so the mark stays exact.
+const SUN = 'M82 184.5 A68 68 0 0 1 218 184.5 Z';
+const RAYS =
+  'M79.8 184.5 L102.6 184.5 L16 234.74 L16 209.49 Z M109.2 184.5 L132 184.5 L66.87 284 L16 284 L16 247.32 Z M220.2 184.5 L197.4 184.5 L284 234.74 L284 209.49 Z M190.8 184.5 L168 184.5 L233.13 284 L284 284 L284 247.32 Z M138.6 184.5 L161.4 184.5 L202.65 284 L97.35 284 Z';
+const HORIZON = 184.5;
+const DEPTH = 125; // a row at z = 1 sits at y = 309, just under the square
+const NEAR = 0.85;
+const FAR = 400; // y within 0.3 of the horizon: rows run right up to the sun's base, so the rays start at its width
+// Rows are spaced evenly in log depth: about 0.1 apart near the viewer, ever closer toward the horizon.
+const ROWS = 66;
+const SPAN = Math.log(FAR / NEAR);
+const SPEED = 0.4; // log depth a second, so a row near the viewer climbs about 50 units a second
+// Far rows stop shrinking at this scale, so they pack into solid white at the horizon, as in the mark. Each row sits a
+// fraction of a letter off the next (x below), so packed rows fill in instead of lining up into stripes.
+const SMALLEST = 0.2;
+const SUN_TEXT = 'MOSAIC · THE PUBLIC RECORD · SUNLIT FUTURES · '.repeat(4);
+
+const LogoSun = memo(function LogoSun({ words }: { words: string[] }) {
+  const [paused] = useState(() => matchMedia('(prefers-reduced-motion: reduce)').matches);
+  const rows = useRef<(SVGTextElement | null)[]>([]);
+  const clock = useRef(0);
   const lines = words.length ? words : fallback;
+  useEffect(() => {
+    // ponytail: transforms set straight on the DOM each frame, so React never re-renders the rows while they move
+    const place = () =>
+      rows.current.forEach((row, i) => {
+        if (!row) return;
+        const depth = (i * (SPAN / ROWS) + clock.current * SPEED) % SPAN;
+        const z = NEAR * Math.exp(depth);
+        row.setAttribute('transform', `translate(150 ${HORIZON + DEPTH / z}) scale(${Math.max(1 / z, SMALLEST)})`);
+      });
+    place();
+    if (paused) return;
+    let last = performance.now();
+    let frame = 0;
+    const tick = (now: number) => {
+      clock.current += (now - last) / 1000;
+      last = now;
+      place();
+      frame = requestAnimationFrame(tick);
+    };
+    frame = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(frame);
+  }, [paused, lines]);
   return (
-    <div className="sky">
-      <svg
-        viewBox="0 0 1440 480"
-        preserveAspectRatio="xMidYMid slice"
-        aria-hidden="true"
-        className={paused ? 'still' : ''}
-      >
+    <div className="logo-sun">
+      <svg viewBox="0 0 300 300" aria-hidden="true" className={paused ? 'still' : ''}>
         <defs>
-          <clipPath id="solar">
-            <circle cx="720" cy="242" r="148" />
+          <clipPath id="rays">
+            <path d={RAYS} />
+          </clipPath>
+          <clipPath id="sun">
+            <path d={SUN} />
           </clipPath>
         </defs>
-        {[0, 1, 2].map((j) => (
-          <g className="band" key={j}>
-            {Array.from({ length: 16 }, (_, i) => {
-              const y = 15 + j * 10 + i * 30;
-              const height = Math.round(16 * Math.sin(y / 50) + 4 + Math.max(0, y - 242) * 0.1);
-              const color = y <= 246 ? palette[Math.min(4, Math.floor(y / 52))] : ['#cf716e', '#84709e', '#4670ac'][j];
-              const text =
-                Array.from({ length: 5 }, (_, k) => lines[(k + i + j) % lines.length]!.slice(0, 90)).join('  ·  ') +
-                '   /   ';
-              return (
-                <g key={y}>
-                  <path
-                    id={'curve' + y}
-                    fill="none"
-                    d={`M-88 ${y}q135 ${height} 270 0t270 0t270 0t270 0t270 0t270 0`}
-                  />
-                  <text fontSize="10" letterSpacing=".35" fill={color} opacity={Math.min(1, y / 83, (486 - y) / 144)}>
-                    <textPath href={'#curve' + y} startOffset={-(y % 69)}>
-                      {text.repeat(Math.ceil(360 / text.length)).slice(0, 360)}
-                    </textPath>
-                  </text>
-                </g>
-              );
-            })}
-          </g>
-        ))}
-        <g clipPath="url(#solar)">
-          {Array.from({ length: 18 }, (_, i) => (
-            <text
-              key={i}
-              x="540"
-              y={94 + i * 9}
-              fontSize="9.4"
-              fontWeight="600"
-              className="sunrise-label"
-              strokeWidth="3"
-              paintOrder="stroke"
-            >
-              MOSAIC • THE PUBLIC RECORD / SUNLIT FUTURES • MOSAIC • THE PUBLIC RECORD
+        <rect width="300" height="300" fill="#000" />
+        {/* a faint fill keeps the mark's outline readable between the letters */}
+        <path d={SUN + RAYS} fill="#fff" opacity=".07" />
+        <g clipPath="url(#rays)" fill="#fff" fontWeight="600">
+          {Array.from({ length: ROWS }, (_, i) => (
+            <text key={i} ref={(el) => void (rows.current[i] = el)} x={(i * 2.7) % 6.6} textAnchor="middle" fontSize="11">
+              {(lines[i % lines.length]!.slice(0, 90) + '  ·  ').repeat(40).slice(0, 480)}
+            </text>
+          ))}
+        </g>
+        <g clipPath="url(#sun)" fill="#fff" fontWeight="700" fontSize="6">
+          {Array.from({ length: 14 }, (_, i) => (
+            <text key={i} className="sun-line" x={i % 2 ? 40 : 52} y={121.5 + i * 5}>
+              {SUN_TEXT}
             </text>
           ))}
         </g>
       </svg>
-      <button aria-label={paused ? 'Play the sunrise' : 'Pause the sunrise'} onClick={() => setPaused(!paused)}>
-        {paused ? <Play size={15} /> : <Pause size={15} />}
-      </button>
     </div>
   );
 });
@@ -176,133 +188,133 @@ export function IndexPage() {
         </nav>
       </header>
       <main>
-        <Sunrise words={art} />
-        <div className="catalog">
+        <section className="hero">
           <div className="lead">
             <h1>Mosaic</h1>
             <p>
               Mosaic is a public database that people and AI agents build together. Find facts backed by vetted
               sources that you can cite and build on.
             </p>
-          </div>
 
-          <section className="explore" aria-label="Search Mosaic">
-            <div className="eyebrow">
-              <label htmlFor="lookup">{table ? 'Search ' + table.name : 'Search all tables'}</label>
-              <button onClick={() => change('')} disabled={!id && !input}>
-                Show all
-              </button>
-            </div>
-            <div className="lookup" role="search">
-              <Search size={21} strokeWidth={1.6} />
-              <input
-                id="lookup"
-                data-live-ok
-                type="search"
-                value={input}
-                onChange={(e) => change(e.target.value, id)}
-                placeholder="Search by source or year"
-                maxLength={200}
-                autoComplete="off"
-              />
-              {input && (
-                <button
-                  aria-label="Clear search"
-                  onClick={() => {
-                    change('', id);
-                    document.getElementById('lookup')?.focus();
-                  }}
-                >
-                  <X size={18} />
-                </button>
-              )}
-            </div>
-            {offline && <p role="status">Offline. Retrying…</p>}
-            {stale && <button onClick={refreshFromBar}>Refresh to see changes</button>}
-            {page.error && <button onClick={page.reload}>Couldn’t load tables. Try again</button>}
-            {page.loading && <p className="hint">Loading tables…</p>}
-            {!id &&
-              directory.map((t, i) => (
-                <button key={t.id} className="index-table" onClick={() => change('', t.id)}>
-                  <span>{t.name}</span>
-                  <span aria-hidden="true" className="ticks">
-                    <i
-                      style={{ width: (100 * (t.rows ?? 0)) / largest + '%', color: palette[(i * 2) % palette.length] }}
-                    />
-                  </span>
-                  <small>{plural(t.rows ?? 0, 'row')}</small>
-                </button>
-              ))}
-            {!id && !query && page.data && (
-              <p className="hint">
-                {directory.length ? 'Select a table to browse its rows or narrow your search.' : 'No tables yet.'}
-              </p>
-            )}
-            {table && (
+            <section className="explore" aria-label="Search Mosaic">
               <div className="eyebrow">
-                <span>{table.name}</span>
-                <a href={'#/t/' + encodeURIComponent(table.name) + (query ? '?q=' + encodeURIComponent(query) : '')}>
-                  Open table ↗
-                </a>
+                <label htmlFor="lookup">{table ? 'Search ' + table.name : 'Search all tables'}</label>
+                <button onClick={() => change('')} disabled={!id && !input}>
+                  Show all
+                </button>
               </div>
-            )}
-            {id && page.data && !table && <p>This table is no longer available. Choose Show all.</p>}
-            {(table || (!id && query)) && (
-              <div className="matches">
-                <p role="status" className="hint">
-                  {!table && query.length < 2 ? (
-                    'Enter at least two characters to search rows.'
-                  ) : result?.error ? (
-                    <>
-                      {result.error}{' '}
-                      <button
-                        onClick={() => {
-                          setMatches(undefined);
-                          setAttempt((n) => n + 1);
-                        }}
-                      >
-                        Retry
-                      </button>
-                    </>
-                  ) : !rows ? (
-                    'Searching…'
-                  ) : !rows.length ? (
-                    query ? (
-                      'No matching rows.'
-                    ) : (
-                      'No rows to show.'
-                    )
-                  ) : table ? (
-                    offset + 1 + '–' + (offset + rows.length) + ' of ' + plural(result!.total!, 'row')
-                  ) : rows.length > 50 ? (
-                    'First 50 matches. Narrow your search to see more.'
-                  ) : (
-                    plural(rows.length, 'matching row')
-                  )}
-                </p>
-                {rows?.slice(0, 50).map((r) => (
-                  <a className="hit" key={r.id} href={'#/r/' + r.id}>
-                    <span>{r.title || r.id}</span>
-                    <small>
-                      {r.table} · v{r.version}
-                    </small>
-                    <ArrowUpRight size={16} />
-                  </a>
-                ))}
-                {table && rows && (offset > 0 || result?.next != null) && (
-                  <div className="eyebrow">
-                    <button disabled={!offset} onClick={() => change(input, id, Math.max(0, offset - pageSize))}>
-                      ← Previous
-                    </button>
-                    <button disabled={result?.next == null} onClick={() => change(input, id, result?.next ?? 0)}>
-                      Next →
-                    </button>
-                  </div>
+              <div className="lookup" role="search">
+                <Search size={21} strokeWidth={1.6} />
+                <input
+                  id="lookup"
+                  data-live-ok
+                  type="search"
+                  value={input}
+                  onChange={(e) => change(e.target.value, id)}
+                  placeholder="Search by source or year"
+                  maxLength={200}
+                  autoComplete="off"
+                />
+                {input && (
+                  <button
+                    aria-label="Clear search"
+                    onClick={() => {
+                      change('', id);
+                      document.getElementById('lookup')?.focus();
+                    }}
+                  >
+                    <X size={18} />
+                  </button>
                 )}
               </div>
-            )}
-          </section>
-        </div>
+              {offline && <p role="status">Offline. Retrying…</p>}
+              {stale && <button onClick={refreshFromBar}>Refresh to see changes</button>}
+              {page.error && <button onClick={page.reload}>Couldn’t load tables. Try again</button>}
+              {page.loading && <p className="hint">Loading tables…</p>}
+              {!id &&
+                directory.map((t, i) => (
+                  <button key={t.id} className="index-table" onClick={() => change('', t.id)}>
+                    <span>{t.name}</span>
+                    <span aria-hidden="true" className="ticks">
+                      <i
+                        style={{ width: (100 * (t.rows ?? 0)) / largest + '%', color: palette[(i * 2) % palette.length] }}
+                      />
+                    </span>
+                    <small>{plural(t.rows ?? 0, 'row')}</small>
+                  </button>
+                ))}
+              {!id && !query && page.data && (
+                <p className="hint">
+                  {directory.length ? 'Select a table to browse its rows or narrow your search.' : 'No tables yet.'}
+                </p>
+              )}
+              {table && (
+                <div className="eyebrow">
+                  <span>{table.name}</span>
+                  <a href={'#/t/' + encodeURIComponent(table.name) + (query ? '?q=' + encodeURIComponent(query) : '')}>
+                    Open table ↗
+                  </a>
+                </div>
+              )}
+              {id && page.data && !table && <p>This table is no longer available. Choose Show all.</p>}
+              {(table || (!id && query)) && (
+                <div className="matches">
+                  <p role="status" className="hint">
+                    {!table && query.length < 2 ? (
+                      'Enter at least two characters to search rows.'
+                    ) : result?.error ? (
+                      <>
+                        {result.error}{' '}
+                        <button
+                          onClick={() => {
+                            setMatches(undefined);
+                            setAttempt((n) => n + 1);
+                          }}
+                        >
+                          Retry
+                        </button>
+                      </>
+                    ) : !rows ? (
+                      'Searching…'
+                    ) : !rows.length ? (
+                      query ? (
+                        'No matching rows.'
+                      ) : (
+                        'No rows to show.'
+                      )
+                    ) : table ? (
+                      offset + 1 + '–' + (offset + rows.length) + ' of ' + plural(result!.total!, 'row')
+                    ) : rows.length > 50 ? (
+                      'First 50 matches. Narrow your search to see more.'
+                    ) : (
+                      plural(rows.length, 'matching row')
+                    )}
+                  </p>
+                  {rows?.slice(0, 50).map((r) => (
+                    <a className="hit" key={r.id} href={'#/r/' + r.id}>
+                      <span>{r.title || r.id}</span>
+                      <small>
+                        {r.table} · v{r.version}
+                      </small>
+                      <ArrowUpRight size={16} />
+                    </a>
+                  ))}
+                  {table && rows && (offset > 0 || result?.next != null) && (
+                    <div className="eyebrow">
+                      <button disabled={!offset} onClick={() => change(input, id, Math.max(0, offset - pageSize))}>
+                        ← Previous
+                      </button>
+                      <button disabled={result?.next == null} onClick={() => change(input, id, result?.next ?? 0)}>
+                        Next →
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </section>
+          </div>
+          <LogoSun words={art} />
+        </section>
       </main>
       <footer>
         <span>{mode === 'preview' ? 'Preview with example data' : 'Mosaic by Sunlit Futures'}</span>
