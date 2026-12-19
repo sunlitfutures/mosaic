@@ -26,7 +26,6 @@ import { verifyChain } from './verify.ts';
 import * as stamps from './stamps.ts';
 import * as personStamps from './person-stamps.ts';
 import { exportAll } from './export.ts';
-import * as agentlog from './agentlog.ts';
 
 // The page is the React app in web/, built into web/dist (cd web && npm run build). Every file in it is served.
 const pub = new URL('../web/dist/', import.meta.url);
@@ -201,7 +200,7 @@ async function getApi(parts: string[], u: URLSearchParams, me: Me): Promise<unkn
     case 'titles': return titles(pool, (u.get('ids') ?? '').split(',').filter((x) => ROW_ID.test(x)).slice(0, 200));
     case 'proposals': return proposals.list(pool, { state: u.get('state') ?? undefined, person: u.get('person') ?? undefined, by: u.get('by') || undefined, touches: u.get('touches') ?? undefined, table: u.get('table') || undefined, limit: int(u.get('limit')) });
     case 'proposal': return proposals.get(pool, int(id ?? null), { rev: int(u.get('rev')) });
-    // Arbitration (docs/arbitration.md): its queue and every flag are the admin account's; anyone else sees their own
+    // Flags and redactions (docs/redaction.md): the queue and every flag are the admin account's; anyone else sees their own
     // flags (mine=1). Redactions, the feed and the chain's check are for anyone.
     case 'queue': {
       const a = actor(me);
@@ -226,13 +225,6 @@ async function getApi(parts: string[], u: URLSearchParams, me: Me): Promise<unkn
       throw new MosaicError(404, 'no such path');
     }
     case 'export': return exportAll(pool);
-    // Arbitration's log (src/agentlog.ts): anyone reads it; nothing here answers or steers the agent.
-    case 'arbitration': {
-      if (id === 'log') return agentlog.read(pool, { before: int(u.get('before')), after: int(u.get('after')), limit: int(u.get('limit')), item: u.get('item') || undefined, run: u.get('run') || undefined, day: u.get('day') || undefined, tz: u.get('tz') || undefined });
-      if (id === 'items') return agentlog.logItems(pool, int(u.get('limit')) ?? 100);
-      if (id === 'days') return agentlog.logDays(pool, { tz: u.get('tz') || undefined });
-      throw new MosaicError(404, 'no such path');
-    }
     default: throw new MosaicError(404, 'no such path');
   }
 }
@@ -380,11 +372,6 @@ async function postApi(parts: string[], b: Record<string, unknown>, me: Me, ip: 
       if (action === 'dismiss') return redact.dismiss(pool, a, id, b.reason);
       break;
     }
-    // Arbitration's log: its box appends each step, signed in as the Arbitration account (the admin account) only.
-    case 'arbitration': {
-      if (id === 'log' && !action) return agentlog.append(pool, actor(me), b);
-      break;
-    }
     // Redactions: the admin account only, to make one or undo one.
     case 'redactions': {
       const a = actor(me);
@@ -400,7 +387,7 @@ async function postApi(parts: string[], b: Record<string, unknown>, me: Me, ip: 
 // ---- the log of what happens (sql/04-events.sql) ------------------------------------------------------------
 
 // The page polls these to stay current; they say nothing about what anyone read or did.
-const QUIET = new Set(['stamps', 'export', 'head', 'me', 'titles', 'photo', 'account', 'cli', 'files', 'feed', 'queue', 'flags', 'verify', 'arbitration']);
+const QUIET = new Set(['stamps', 'export', 'head', 'me', 'titles', 'photo', 'account', 'cli', 'files', 'feed', 'queue', 'flags', 'verify']);
 const WRITES: Record<string, string> = { signup: 'signup', signin: 'signin', switch: 'switch', signout: 'signout', proposals: 'propose', account: 'account_update', vouch: 'vouch' };
 // Emailed codes: each one sent, and each try, right or wrong. Never the code, and never the email.
 const CODE_KINDS: Record<string, string> = { 'email/send': 'code_send', 'email/verify': 'email_verify', 'signin/code': 'code_send' };
@@ -429,8 +416,6 @@ function eventOf(req: IncomingMessage, parts: string[], q: URLSearchParams, me: 
     const ids = (what === 'rows' || what === 'search') && Array.isArray(o.rows) ? o.rows.map((r: { id: string }) => r.id).filter((x: unknown) => typeof x === 'string') : one;
     return { kind: `read_${what}`.slice(0, 40).replace(/[^a-z_]/g, '_'), reader, target: id ?? q.get('table') ?? null, ids, ...base };
   }
-  // Arbitration's log is its own record of each step; the event log keeps only refused writes to it.
-  if (what === 'arbitration' && !err) return null;
   // The command line's sign-in: polls that find it still waiting are not kept, and the key itself never is.
   if (what === 'cli') {
     if (id === 'poll' && o.state === 'pending') return null;

@@ -17,8 +17,6 @@ type App = {
   refresh: () => void;
   /** The Refresh button on the stale bar. */
   refreshFromBar: () => void;
-  /** Called on every poll while the arbitration page is open, in place of a redraw. */
-  onTick: (fn: () => void) => () => void;
   /** A page that holds something open (a panel, a form) keeps the page still while it does. */
   hold: (on: boolean) => void;
 };
@@ -33,7 +31,7 @@ export function parseHash(hash: string): Route {
 }
 
 // Pages that are forms: a live change never redraws them; the stale bar offers it instead.
-const FORM_ROUTES = /^(signin|signup|verify|account|propose)$|\/(edit|delete|new|suggest|update)$/;
+const FORM_ROUTES = /^(signin|signup|verify|account|edit-tables)$|\/(edit|delete|new)$/;
 const isField = (el: Element | null) => Boolean(el && el.matches?.('input, textarea, select') && !el.matches('[data-live-ok]'));
 
 export function AppProvider({ children }: { children: ReactNode }) {
@@ -50,7 +48,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const touched = useRef(false);
   const holds = useRef(0);
   const needReload = useRef(false);
-  const ticks = useRef(new Set<() => void>());
 
   const reloadMe = useCallback(async () => { setMe(await get('me')); }, []);
 
@@ -92,8 +89,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         setOffline(false);
         // New page code: reload, unless someone is mid-way through something; then the Refresh bar reloads.
         if (head.current && h.build !== head.current.build) { if (!heldStill()) return location.reload(); needReload.current = true; setStale(true); }
-        if (routeRef.current.parts[0] === 'arbitration') ticks.current.forEach((f) => f());
-        else if (head.current && (h.seq !== head.current.seq || h.activity !== head.current.activity)) {
+        if (head.current && (h.seq !== head.current.seq || h.activity !== head.current.activity)) {
           if (heldStill()) { forgetSpecs(); setStale(true); } else redraw();
         }
         head.current = h;
@@ -111,7 +107,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
       if (needReload.current) return location.reload();
       touched.current = false; setStale(false); redraw();
     },
-    onTick: (fn) => { ticks.current.add(fn); return () => { ticks.current.delete(fn); }; },
     hold: (on) => { holds.current = Math.max(0, holds.current + (on ? 1 : -1)); },
   };
   if (!ready) return null;

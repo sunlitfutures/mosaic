@@ -1,4 +1,4 @@
-// Proposing: the inputs for one value of each column kind, file fields with uploads, one column of a table as
+// Editing: the inputs for one value of each column kind, file fields with uploads, one column of a table as
 // form fields, and the checks that say sooner what the server would refuse.
 import { useRef, useState, type ReactNode } from 'react';
 import { Button } from '@/components/ui/button';
@@ -27,7 +27,7 @@ export function scrollToProblem(problems: Problem[]) {
   const k = problems.find((p) => p.key && document.querySelector(`[data-part-key="${CSS.escape(p.key)}"]`))?.key;
   const el = k ? document.querySelector(`[data-part-key="${CSS.escape(k)}"]`) : null;
   if (el) scrollUnderHeader(el);
-  else requestAnimationFrame(() => document.getElementById('propose-err')?.scrollIntoView({ behavior: 'smooth', block: 'center' }));
+  else requestAnimationFrame(() => document.getElementById('edit-err')?.scrollIntoView({ behavior: 'smooth', block: 'center' }));
 }
 /** The first problem said about each part, shown under it. */
 export function errorsByPart(problems: Problem[]) {

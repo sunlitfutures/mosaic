@@ -120,7 +120,7 @@ test('over the web API: start, approve on the site, poll, use the key, log out; 
   const me = await call(srv.base, { cookie: '', key: got.out.key }, 'me');
   assert.deepEqual([me.out.current.id, me.out.vouched], [cyId, false]);
   const p = await call(srv.base, { cookie: '', key: got.out.key }, 'proposals', { message: 'Try', changes: [{ op: 'type_add', name: 'things', description: 'Things, for this test', fields: [{ name: 'name', datatype: 'text', description: 'Its name' }] }] });
-  assert.equal(p.status, 403, 'an unvouched account still can’t propose');
+  assert.equal(p.status, 403, 'an unvouched account still can’t make an edit');
   assert.match(p.out.error, /verify your email .* then get a vouch/);
 
   const out = await call(srv.base, { cookie: '', key: got.out.key }, 'cli/logout', {});

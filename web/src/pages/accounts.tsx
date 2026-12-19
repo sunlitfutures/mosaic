@@ -8,7 +8,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { FieldGroup } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
 import {
-  A, Actions, ChecksBadge, DataTable, ErrorLine, FormField, H2, Muted, NeedSignIn, Notice, PageHeader, PersonAvatar, Redacted, StateBadge, Tag, WaitingBadge, ProposalTable, type ProposalRow } from '@/components/mosaic';
+  A, Actions, DataTable, ErrorLine, FormField, H2, Muted, NeedSignIn, Notice, PageHeader, PersonAvatar, EditTable, type EditRow } from '@/components/mosaic';
 import { goBack, go, useApp, canWrite, type Me } from '@/app/state';
 import { Loaded, usePage } from '@/app/load';
 import { api, get } from '@/lib/api';
@@ -173,7 +173,7 @@ function VerifyBox({ pr, onDone }: { pr: Profile; onDone: () => void }) {
   const [sent, setSent] = useState<string | null>(null);
   const to = pr.email_new ?? pr.email;
   const why = pr.email_new ? `Your email stays ${pr.email ?? 'empty'} until you do.`
-    : me.vouched ? 'Your vouch stands meanwhile.' : 'Until you do, nobody can vouch for you, so you can read but not propose.';
+    : me.vouched ? 'Your vouch stands meanwhile.' : 'Until you do, nobody can vouch for you, so you can read but not edit.';
   const verify = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     try { await api('email/verify', { code: formData(e).code }); await reloadMe(); onDone(); }
@@ -238,7 +238,7 @@ function SignupPage() {
     catch (x: any) { setErr(x.message); setBusy(false); }
   };
   return <>
-    <PageHeader title="Make an account" lede="Register with your real first and last name and a photo of yourself: they show with everything you propose. Your email is never shown to anyone else; we send it a code to check it is yours. To propose, you then need a vouch from someone already vouched." />
+    <PageHeader title="Make an account" lede="Register with your real first and last name and a photo of yourself: they show with every edit you make. Your email is never shown to anyone else; we send it a code to check it is yours. To edit, you then need a vouch from someone already vouched." />
     <form onSubmit={submit} className="max-w-xl">
       <FieldGroup>
         <div className="grid gap-4 sm:grid-cols-2">
@@ -332,11 +332,11 @@ type Person = { id: string; username: string; name: string; admin: boolean; phot
 
 
 export function PersonPage({ id }: { id: string }) {
-  const state = usePage(() => Promise.all([get<Person>(`person/${encodeURIComponent(id)}`), get<ProposalRow[]>(`proposals?person=${encodeURIComponent(id)}`)]), [id]);
+  const state = usePage(() => Promise.all([get<Person>(`person/${encodeURIComponent(id)}`), get<EditRow[]>(`proposals?person=${encodeURIComponent(id)}`)]), [id]);
   return <Loaded state={state}>{([p, props]) => <PersonView p={p} props={props} reload={state.reload} />}</Loaded>;
 }
 
-function PersonView({ p, props, reload }: { p: Person; props: ProposalRow[]; reload: () => void }) {
+function PersonView({ p, props, reload }: { p: Person; props: EditRow[]; reload: () => void }) {
   const { me } = useApp();
   const { confirm, dialog } = useConfirm();
   const [err, setErr] = useState<string | null>(null);
@@ -359,14 +359,14 @@ function PersonView({ p, props, reload }: { p: Person; props: ProposalRow[]; rel
     {p.email_verified === false ? <Muted className="mt-2 text-base">Hasn’t verified their email yet{p.vouched ? '' : ', so nobody can vouch for them until they do'}.</Muted> : null}
     {self && p.email_verified === false
       ? <Notice>Verify your email: enter the code we sent you on <A href="#/account">your account page</A>.{p.vouched ? '' : ' Then share this page with someone who knows you, for a vouch.'}</Notice>
-      : self && !p.vouched ? <Notice>To propose, suggest or comment you need a vouch from someone already vouched. Share this page with someone who knows you: <Code>{location.href}</Code></Notice> : null}
+      : self && !p.vouched ? <Notice>To edit you need a vouch from someone already vouched. Share this page with someone who knows you: <Code>{location.href}</Code></Notice> : null}
     {canVouch || canRevoke ? <Actions>
       {canVouch ? <Button onClick={vouch}>Vouch for {p.name}</Button> : null}
       {canRevoke ? <Button variant="destructive" onClick={revoke}>Take back vouches for {p.name}</Button> : null}
     </Actions> : null}
     <ErrorLine message={err} />
-    <H2>Proposals</H2>
-    <ProposalTable list={props} none={`${p.name} has no proposals yet.`} />
+    <H2>Edits</H2>
+    <EditTable list={props} none={`${p.name} has no edits yet.`} />
     {dialog}
   </>;
 }
@@ -404,7 +404,7 @@ function KeysView({ keys, reload }: { keys: Key[]; reload: () => void }) {
     catch (x: any) { setErr(x.message); }
   };
   return <>
-    <PageHeader title="Keys for agents" lede={`A key lets a program or an AI agent act as ${me.current!.name}: it can propose, suggest and comment if you are vouched, and everything it does shows under your name. It can't change your account, make keys or vouch. Revoke one and it stops working at once.`} />
+    <PageHeader title="Keys for agents" lede={`A key lets a program or an AI agent act as ${me.current!.name}: it can make edits if you are vouched, and everything it does shows under your name. It can't change your account, make keys or vouch. Revoke one and it stops working at once.`} />
     <Small>{installLine(location.origin)}</Small>
     <form onSubmit={make} className="mt-6 max-w-md">
       <FieldGroup>
@@ -464,7 +464,7 @@ export function CliPage({ code }: { code: string }) {
     return <>
       <PageHeader title={`Let a command line act as ${cur.name}?`} />
       <p>Code <b className="font-mono">{r.code}</b> from <b>{r.client}</b>.</p>
-      <Muted className="mt-3 text-base">Approve only if you just ran <Code>mosaic login</Code> and it shows this same code. It gets a key that acts as you: it can propose, suggest and comment{me.vouched ? '' : ' once you are vouched'}, and everything it does shows under your name. The key is listed under <A href="#/keys">Keys for agents</A>, where you can revoke it.{me.accounts.length > 1 ? ' To approve as another account, switch accounts at the top right.' : ''}</Muted>
+      <Muted className="mt-3 text-base">Approve only if you just ran <Code>mosaic login</Code> and it shows this same code. It gets a key that acts as you: it can make edits{me.vouched ? '' : ' once you are vouched'}, and everything it does shows under your name. The key is listed under <A href="#/keys">Keys for agents</A>, where you can revoke it.{me.accounts.length > 1 ? ' To approve as another account, switch accounts at the top right.' : ''}</Muted>
       <Actions><Button disabled={busy} onClick={() => decide('approve')}>Approve</Button><Button variant="outline" disabled={busy} onClick={() => decide('deny')}>Deny</Button></Actions>
       <ErrorLine message={err} />
     </>;

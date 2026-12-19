@@ -1,4 +1,4 @@
-// Person stamps (README.md, "Person stamps"; src/person-stamps.ts): people sign what they propose and merge with their
+// Person stamps (README.md, "Person stamps"; src/person-stamps.ts): people sign the edits they make with their
 // own keys, from the command line, and the server checks each stamp against exactly what it stores.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -20,11 +20,10 @@ let vee: Account, wes: Account, yul: Account;
 let adminKey = '', veeKey = '', wesKey = '', yulKey = '';
 let lawId = '';
 let veeNum = 0, commitSeq = 0;
-const adminAcct: Account = { id: admin.person, username: 'admin', name: 'Arbitration', admin: true };
+const adminAcct: Account = { id: admin.person, username: 'admin', name: 'Admin', admin: true };
 
 before(async () => {
   t = await startDb();
-  await t.admin.query("UPDATE acct.accounts SET name = 'Arbitration' WHERE id = $1", [admin.person]);
   srv = await startServer(t.url);
   home = mkdtempSync(join(tmpdir(), 'mosaic-pstamps-'));
   const w = await land(t.db, admin, 'Start laws', [
@@ -126,18 +125,18 @@ test('a proposal sent from a computer with a stamp key is stamped, and the revis
   assert.equal((await api(null, `proposal/${w.num}`)).out.revisions[0].stamp, null);
 });
 
-test('the admin account merges with its own stamp key: the commit is stamped by the author and the merger', async () => {
-  await json(['stamp', 'key', 'add', '--name', 'arbitration box'], adminKey);
-  const m = await json(['merge', String(veeNum)], adminKey);
-  commitSeq = m.commit.seq;
+test('a merged edit keeps its author\'s stamp on the commit', async () => {
+  const m = await api(adminKey, `proposal/${veeNum}/merge`, {});
+  assert.equal(m.status, 200, JSON.stringify(m.out));
+  commitSeq = m.out.commit.seq;
   const c = (await api(null, `commit/${commitSeq}`)).out;
   assert.deepEqual(c.stamped_by.map((x: { kind: string; person: string; name: string }) => [x.kind, x.person, x.name]),
-    [['revision', vee.id, 'Vee Example'], ['merge', admin.person, 'Arbitration']]);
+    [['revision', vee.id, 'Vee Example']]);
   const log = (await api(null, 'log')).out;
-  assert.equal(log.find((x: { seq: number }) => x.seq === commitSeq).stamped_by.length, 2);
+  assert.equal(log.find((x: { seq: number }) => x.seq === commitSeq).stamped_by.length, 1);
   const v = (await api(null, 'verify')).out;
   assert.equal(v.ok, true, JSON.stringify(v.problems));
-  assert.deepEqual(v.stamps.people, { checked: 2, problems: [] });
+  assert.deepEqual(v.stamps.people, { checked: 1, problems: [] });
 });
 
 test('a stamp whose signature or statement does not match is refused, and nothing is written', async () => {
@@ -200,28 +199,8 @@ test('a revoked key stamps nothing new, and what it stamped before still checks'
   assert.equal((await api(null, `proposal/${own}`)).out.latest_rev, 2);
   const v = (await api(null, 'verify')).out;
   assert.equal(v.ok, true, JSON.stringify(v.problems));
-  assert.equal(v.stamps.people.checked, 4);
+  assert.equal(v.stamps.people.checked, 3);
   assert.ok((await api(null, `stamps/keys?person=${wes.id}`)).out[0].revoked_at);
-});
-
-test('an accepted suggestion keeps its author\'s stamp on the proposal\'s new revision', async () => {
-  const p = await api(adminKey, 'proposals', { message: 'Add Utah\n\nSource: https://example.com/ut', changes: [{ op: 'put', type: 'laws', fields: { name: 'Utah AI Act' } }] });
-  const parent = p.out.num;
-  await json(['stamp', 'key', 'add'], yulKey);
-  writeFileSync(join(home, 's.json'), JSON.stringify([{ op: 'put', type: 'laws', fields: { name: 'Utah AI Policy Act', summary: 'Disclosure rules.' } }]));
-  const s = await json(['suggest', String(parent), '--file', join(home, 's.json'), '-m', 'Its real name\n\nSource: https://example.com/ut2'], yulKey);
-  const sStamp = (await api(null, `proposal/${s.num}`)).out.revisions[0].stamp;
-  assert.equal(sStamp.person, yul.id);
-  const a = await json(['accept', String(s.num)], adminKey);
-  const pr = (await api(null, `proposal/${parent}`)).out;
-  const latest = pr.revisions.find((x: { rev: number }) => x.rev === a.rev);
-  assert.deepEqual(latest.stamp, sStamp);
-  assert.equal(pr.revisions[0].stamp, null);
-  // Merged by the admin account, stamped: the commit shows both.
-  const m = await json(['merge', String(parent)], adminKey);
-  const c = (await api(null, `commit/${m.commit.seq}`)).out;
-  assert.deepEqual(c.stamped_by.map((x: { kind: string; person: string }) => [x.kind, x.person]), [['revision', yul.id], ['merge', admin.person]]);
-  assert.equal((await api(null, 'verify')).out.ok, true);
 });
 
 test('redacting a proposal leaves its stamps listed, and the record still verifies', async () => {
@@ -230,7 +209,7 @@ test('redacting a proposal leaves its stamps listed, and the record still verifi
   const p = (await api(null, `proposal/${veeNum}`)).out;
   assert.ok(p.redacted);
   assert.equal(p.revisions[0].stamp.person, vee.id);
-  assert.equal((await api(null, `commit/${commitSeq}`)).out.stamped_by.length, 2);
+  assert.equal((await api(null, `commit/${commitSeq}`)).out.stamped_by.length, 1);
   const v = (await api(null, 'verify')).out;
   assert.equal(v.ok, true, JSON.stringify(v.problems));
   assert.deepEqual(v.stamps.people.problems, []);
@@ -238,7 +217,7 @@ test('redacting a proposal leaves its stamps listed, and the record still verifi
 
 test('the export holds every person key and stamp, and each stamp checks with the public key alone', async () => {
   const x = (await api(null, 'export')).out;
-  assert.ok(x.person_keys.length >= 4);
+  assert.ok(x.person_keys.length >= 3);
   assert.equal(x.person_stamps.length, await count('SELECT count(*) AS n FROM ds.person_stamps'));
   const keys = new Map(x.person_keys.map((k: { id: string; public_key: string }) => [k.id, k.public_key]));
   for (const s of x.person_stamps) {
@@ -247,7 +226,6 @@ test('the export holds every person key and stamp, and each stamp checks with th
     assert.ok(verify(null, Buffer.from(s.statement), pub, Buffer.from(s.sig, 'base64')), `stamp on #${s.proposal}`);
     assert.equal(JSON.parse(s.statement).person, s.person);
   }
-  assert.ok(x.person_stamps.some((s: { kind: string }) => s.kind === 'merge'));
   // Revoking this computer's key from the command line forgets it here too.
   const mine = await json(['stamp'], veeKey);
   const rv = await json(['stamp', 'key', 'revoke', mine.key.id.slice(0, 12)], veeKey);

@@ -1,9 +1,9 @@
-// Flags and redactions (sql/12-arbitration.sql, docs/arbitration.md).
+// Flags and redactions (sql/12-arbitration.sql, docs/redaction.md).
 //
 // A vouched account flags a row version, a proposal, a comment or a file it thinks must not be shown, and says why.
-// The admin account (Arbitration) decides each flag: it redacts the thing, or dismisses the flag, with a reason. It
+// The admin account decides each flag: it redacts the thing, or dismisses the flag, with a reason. It
 // can also redact without a flag, and only it undoes a redaction. A redaction hides content where it is read, never
-// where it is kept: in its place every read shows "Redacted by Arbitration: <reason>", while the rows, commits and
+// where it is kept: in its place every read shows "Redacted by Admin: <reason>", while the rows, commits and
 // hashes stay as they were, so the chain still verifies (src/verify.ts).
 //
 // What each kind hides:
@@ -221,7 +221,7 @@ export function maskOps(ops: Record<string, unknown>[], h: Hidden, made: string[
 
 // ---- flags ---------------------------------------------------------------------------------------------------
 
-/** Flag something for Arbitration to decide. A vouched account (the caller checks that); a few an hour. */
+/** Flag something for an admin to decide. A vouched account (the caller checks that); a few an hour. */
 export async function flag(p: pg.Pool, who: Who, input: { thing?: unknown; kind?: unknown; target?: unknown; reason?: unknown }) {
   const reason = checkReason(input.reason, 'you flag it');
   const c = await p.connect();
@@ -232,7 +232,7 @@ export async function flag(p: pg.Pool, who: Who, input: { thing?: unknown; kind?
     if (done) throw new MosaicError(409, `that is already redacted: ${note(done)}`);
     const mine = await c.query(
       'SELECT 1 FROM arb.flags f WHERE person = $1 AND kind = $2 AND target = $3 AND NOT EXISTS (SELECT 1 FROM arb.flag_decisions d WHERE d.flag = f.id)', [who.person, t.kind, t.target]);
-    if (mine.rowCount) throw new MosaicError(409, 'you already flagged this, and Arbitration hasn’t decided yet');
+    if (mine.rowCount) throw new MosaicError(409, 'you already flagged this, and an admin hasn’t decided yet');
     if (!who.admin) {
       const n = Number((await c.query<{ n: string }>("SELECT count(*) AS n FROM arb.flags WHERE person = $1 AND at > now() - interval '1 hour'", [who.person])).rows[0]!.n);
       if (n >= MAX_FLAGS_AN_HOUR) throw new MosaicError(429, `${MAX_FLAGS_AN_HOUR} flags an hour is the most for now; try again later`);

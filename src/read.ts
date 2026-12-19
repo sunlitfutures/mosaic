@@ -3,7 +3,7 @@
 // by column name, as the table names them now, so a renamed column still reads under its new name.
 //
 // Redacted content (src/redact.ts) never comes back from here: a hidden value reads as a marker,
-// {redacted: true, note: "Redacted by Arbitration: <reason>", ...}, a redacted proposal's commit message reads as
+// {redacted: true, note: "Redacted by Admin: <reason>", ...}, a redacted proposal's commit message reads as
 // that note, and filters and searches never match a hidden value.
 import type pg from 'pg';
 import { bad, MosaicError } from './errors.ts';

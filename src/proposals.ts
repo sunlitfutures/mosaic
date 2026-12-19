@@ -224,7 +224,7 @@ async function mustNotBeRedacted(c: Q, num: number, what: string) {
 }
 
 /**
- * SQL: whether an admin account (Arbitration) has acted on proposal p's newest revision r: it wrote that revision
+ * SQL: whether an admin account has acted on proposal p's newest revision r: it wrote that revision
  * (an accepted suggestion of its own), commented while it was the newest, or stacked a suggestion on it.
  */
 const ACTED = `(EXISTS (SELECT 1 FROM acct.accounts a WHERE a.id = r.person AND a.admin)
@@ -305,14 +305,14 @@ export async function open(p: pg.Pool, a: Actor, input: { message?: unknown; cha
       const last = (await c.query<{ at: Date }>('SELECT max(at) AS at FROM ds.proposals WHERE person = $1', [a.person])).rows[0]?.at;
       if (last && Date.now() - last.getTime() < PROPOSAL_GAP_MS) {
         const s = Math.ceil((PROPOSAL_GAP_MS - (Date.now() - last.getTime())) / 1000);
-        throw new MosaicError(429, `one proposal a minute for now; try again in ${s} seconds`);
+        throw new MosaicError(429, `one edit a minute for now; try again in ${s} seconds`);
       }
     }
     let parent: PRow | null = null;
     let before: { ops: Op[]; credit: Record<string, string> } | undefined;
     let parentRev: number | null = null;
     if (input.parent !== undefined && input.parent !== null) {
-      if (DIRECT_MERGE) throw new MosaicError(409, 'suggestions are off for now: every proposal goes into Mosaic as soon as its checks pass, so propose your change on its own');
+      if (DIRECT_MERGE) throw new MosaicError(409, 'suggestions are off: every edit goes into Mosaic as soon as its checks pass, so make your change as its own edit');
       parent = await proposalRow(c, input.parent);
       mustBeOpen(parent, 'revised');
       await mustNotBeRedacted(c, parent.num, 'suggested on');
@@ -542,7 +542,7 @@ const title = (m: string) => {
  * Proposals, newest first, with their state, whether their checks pass and how many comments they have. Filters:
  * state, person (an account id) or by (a username), touches (a row id), and table (a table's id, name or old name:
  * proposals whose newest revision adds to it, edits it, or edits, deletes or restores one of its rows). An open one
- * says whether it is waiting for Arbitration (the admin account has not acted on its newest revision yet). A
+ * says whether it is waiting for an admin (the admin account has not acted on its newest revision yet). A
  * redacted one shows the redaction's note in place of its title.
  */
 export async function list(q: Q, opts: { state?: string; person?: string; by?: string; touches?: string; table?: string; limit?: number } = {}) {
@@ -589,7 +589,7 @@ export async function list(q: Q, opts: { state?: string; person?: string; by?: s
 }
 
 /**
- * Arbitration's work: open proposals and suggestions whose newest revision the admin account has not acted on yet,
+ * The admin's queue: open proposals and suggestions whose newest revision the admin account has not acted on yet,
  * oldest revision first. The admin account acts by commenting, stacking a suggestion, accepting a suggestion of its
  * own, merging, rejecting, accepting or declining; a new revision puts a proposal back in the queue.
  */
@@ -685,7 +685,7 @@ function shasIn(v: unknown, out = new Set<string>()): Set<string> {
 
 /**
  * One proposal whole: every revision, its checks, what happened to it, comments, its family of suggestions, the
- * files its changes name, and whether it is waiting for Arbitration. Whatever a redaction hides is left out, with the
+ * files its changes name, and whether it is waiting for an admin. Whatever a redaction hides is left out, with the
  * redaction's note in its place.
  */
 export async function get(q: Q, num: unknown, opts: { rev?: number } = {}) {
@@ -715,7 +715,7 @@ export async function get(q: Q, num: unknown, opts: { rev?: number } = {}) {
   const now = await head(q);
   const acted = pr.state === 'open' && (await q.query<{ acted: boolean }>(
     `SELECT ${ACTED} AS acted FROM ds.proposals p JOIN LATERAL (SELECT rev, person FROM ds.revisions WHERE proposal = p.num ORDER BY rev DESC LIMIT 1) r ON true WHERE p.num = $1`, [pr.num])).rows[0]!.acted;
-  // Which of the people here are admin accounts: what they say and decide shows as Arbitration's.
+  // Which of the people here are admin accounts: what they say and decide shows as an admin's.
   const people = [...new Set([pr.person, ...revs.map((r) => r.person), ...comments.map((c) => c.person), ...(outcome ? [outcome.person] : [])])];
   const admins = new Set((await q.query<{ id: string }>('SELECT id FROM acct.accounts WHERE admin AND id = ANY($1)', [people])).rows.map((x) => x.id));
 

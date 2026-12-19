@@ -1,4 +1,4 @@
-// Stamps (README.md, "Stamps"): a small mark that says a commit or a revision is signed, and on a tap, by whom,
+// Stamps (README.md, "Stamps"): a small mark that says a commit or an edit is signed, and on a tap, by whom,
 // with which key, and how anyone can check it. Nothing shows when there is no stamp.
 import { BadgeCheck } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
@@ -10,7 +10,7 @@ type Person = { name: string; person: string; kind?: 'revision' | 'merge'; key: 
 
 const short = (k: string) => k.slice(0, 16);
 
-/** The mark for a commit: Mosaic's stamp, and the people who stamped what it merged. */
+/** The mark for a commit: Mosaic's stamp, and the people who stamped it or the edit in it. */
 export function CommitStamp({ stamp, people = [] }: { stamp: Server; people?: Person[] }) {
   if (!stamp && !people.length) return null;
   const names = [...new Set(people.map((p) => p.name))];
@@ -20,13 +20,13 @@ export function CommitStamp({ stamp, people = [] }: { stamp: Server; people?: Pe
     </PopoverTrigger>
     <PopoverContent className="w-80 space-y-2 text-sm">
       {stamp ? <p><span className="font-medium">Signed by Mosaic</span> over this commit’s fingerprint{stamp.backfilled ? ', added after the commit was made (it came before stamps)' : ''}, {when(stamp.at)}. Key <span className="font-mono text-xs">{short(stamp.key)}</span>.</p> : null}
-      {people.map((p) => <p key={`${p.kind}-${p.key}`}><span className="font-medium">{p.name}</span> {p.kind === 'merge' ? 'signed the merge' : 'signed the changes it merged'} with their own key <span className="font-mono text-xs">{short(p.key)}</span>.</p>)}
+      {people.map((p) => <p key={`${p.kind}-${p.key}`}><span className="font-medium">{p.name}</span> {p.kind === 'merge' ? 'signed the commit' : 'signed the changes in it'} with their own key <span className="font-mono text-xs">{short(p.key)}</span>.</p>)}
       <p className="text-muted-foreground text-xs">Anyone can check every stamp offline: <span className="font-mono">mosaic verify</span>.</p>
     </PopoverContent>
   </Popover>;
 }
 
-/** The mark for a revision its author signed. */
+/** The mark for an edit its author signed. */
 export function RevisionStamp({ stamp }: { stamp: Person | null | undefined }) {
   if (!stamp) return null;
   return <Popover>

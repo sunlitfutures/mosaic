@@ -18,4 +18,6 @@ export const plainWords = (s: unknown) => String(s)
 
 export const bytesWords = (n: number) => n < 1024 ? plural(n, 'byte') : n < 1024 * 1024 ? `${(n / 1024).toFixed(n < 10240 ? 1 : 0)} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`;
 export const initials = (name: unknown) => String(name || '?').split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0]).join('').toUpperCase();
-export const STATES: Record<string, string> = { open: 'Open', merged: 'Merged', accepted: 'Accepted', rejected: 'Rejected', withdrawn: 'Withdrawn', declined: 'Declined', closed: 'Closed' };
+// An edit is kept when it went into Mosaic. Old numbers from before edits went in at once may not have: those were never kept.
+export const KEPT_STATES = ['merged', 'accepted'];
+export const wasKept = (state: string) => KEPT_STATES.includes(state);

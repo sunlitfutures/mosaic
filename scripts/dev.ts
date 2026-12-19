@@ -8,7 +8,7 @@ import { startDb } from '../test/db.ts';
 import { seedExample } from './seed-example.ts';
 
 const t = await startDb({ testAdmin: false });
-await signup(t.db, { username: 'admin', name: 'Arbitration', password: 'admin-dev-only' }, { admin: true });
+await signup(t.db, { username: 'admin', name: 'Admin', password: 'admin-dev-only' }, { admin: true });
 if (!process.env.MOSAIC_EMPTY) await seedExample(t.db);
 process.env.DATABASE_URL = t.url;
 process.env.INSECURE_COOKIES = '1';

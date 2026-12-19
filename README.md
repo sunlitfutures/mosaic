@@ -8,33 +8,33 @@ Mosaic is being built in stages. Each stage is one pull request, reviewed before
 |---|---|---|
 | 1 | The record: tables, rows, links and versions | Done |
 | — | A browse page: tables, rows, versions, what changed, what links here, the log | Done |
-| 2 | Edit proposals: every change is proposed, checked, discussed and merged whole or not at all; suggestions stack on proposals | Done (with preview accounts) |
+| 2 | Edits: every change is checked, then goes in whole at once or is refused with the reasons | Done (with preview accounts) |
 | 3 | A web API and a `mosaic` command line | Partly done: the command line, on the API the page uses (not yet documented or versioned on its own) |
 | 4 | Stamps: every change signed by Mosaic, and by its author when they choose | Done |
 | 5 | Accounts and levels | |
-| 6 | Pages to browse and review | |
+| 6 | Pages to browse and edit | |
 | 7 | Files: documents and sources attached to rows | Done |
 | 8 | Running it on its own server | |
 
-## Edit proposals
+## Edits
 
-Nothing reaches the canon (the merged data everyone reads) except as an **edit proposal**: a set of changes (table changes, new rows, edits, deletes) with a message that says what, why and where it comes from. Every proposal is kept, even one whose checks fail.
+Nothing reaches the canon (the data everyone reads) except as an **edit**: a set of changes (table changes, new rows, edits, deletes) with a message that says what, why and where it comes from. An edit whose checks pass goes in at once, as its author's own commit, and shows in history with its number (`#12`). An edit whose checks fail is refused with every reason, and nothing is stored. There is no review: every edit that passes its checks is allowed in. Mosaic runs this way with the setting `MOSAIC_DIRECT_MERGE=1`.
 
-- **Checks run on the end result.** Table changes apply first, then rows, so the order changes are listed in never matters and one change can make another valid. Checks list every problem at once, each pointing at the change it is about, and run again on every open proposal each time anything merges.
-- **Out of date is per column.** A change names the version of the row it was read at. If the row moved on since, the change carries forward when none of the columns it sets were changed, and is out of date otherwise. Table changes work the same way: an edit to a table names the table's version, and is out of date only if the same part of the table (a column's options, its name) changed since.
-- **Authors edit their own.** The author of an open proposal can edit it, which adds its next revision; every revision stays readable. Authors can also withdraw their own.
-- **Only an admin account merges**, never while checks fail, and the whole proposal lands as one commit or nothing does. It can also reject, with a reason.
-- **Suggestions stack.** Anyone can suggest a revision of an open proposal: a proposal of its own, built on that one, with its own checks and comments. The proposal's author or an admin account accepts it, and it becomes the proposal's next revision, or declines it with a reason. A suggestion left behind when its proposal gets a new revision can be brought up to date by its author. When a proposal closes, the suggestions still open on it close too, with the reason. Suggestions can stack on suggestions without limit. Each value keeps the person who wrote it.
-- **Comments** go on the whole proposal or on one column of one change.
-- **The database enforces the shape of it.** A commit must name the proposal it merges and who merged it, and is refused unless that merge is recorded in the same transaction, by an account marked admin, on a revision whose checks were recorded as passing against the canon exactly as it stood before the commit. Who may reject, withdraw, decline and close is checked there too. Proposals, revisions, outcomes, check runs and comments are append-only like the canon.
-- **What the database does not check.** It does not apply a proposal's changes again to prove the commit matches them; the app does that inside the same transaction. And the app's own database role can mark accounts admin and record check runs, so these rules catch mistakes in the code, not someone who controls the app. Signed changes (stage 4) are what close that gap.
-- **Limits.** One proposal holds at most 2,000 changes, its message at most 4,000 characters, and a request at most 2 MB, so a single mistake or abuse can't swamp the canon. A big change goes in several proposals. Stacks have no depth limit.
+- **Checks run on the end result.** Table changes apply first, then rows, so the order changes are listed in never matters and one change can make another valid. Checks list every problem at once, each pointing at the change it is about.
+- **Out of date is per column.** A change names the version of the row it was read at. If the row moved on since, the change carries forward when none of the columns it sets were changed, and is refused otherwise. Table changes work the same way: an edit to a table names the table's version, and is refused only if the same part of the table (a column's options, its name) changed since.
+- **All or nothing.** The whole edit lands as one commit or nothing does.
+- **Comments** go on the whole edit or on one column of one change.
+- **The database enforces the shape of it.** A commit must name the edit it comes from, and is refused unless that edit's checks were recorded as passing, in the same transaction, against the canon exactly as it stood before the commit. The database records each merge as done by an account marked admin, so Mosaic records it under the admin account; the commit stays the author's. Edits, revisions, check runs and comments are append-only like the canon.
+- **What the database does not check.** It does not apply an edit's changes again to prove the commit matches them; the app does that inside the same transaction. And the app's own database role can mark accounts admin and record check runs, so these rules catch mistakes in the code, not someone who controls the app. Signed changes (stage 4) are what close that gap.
+- **Limits.** One edit holds at most 2,000 changes, its message at most 4,000 characters, and a request at most 2 MB, so a single mistake or abuse can't swamp the canon. A big change goes in several edits.
 
-Every action is one transaction under the canon's lock, so two merges at once can't both land on the same rows.
+Every action is one transaction under the canon's lock, so two edits at once can't both land on the same rows.
+
+On the API, `POST /api/proposals` with `{"message", "changes"}` makes an edit. It answers `{"num", "checks", "merged": {"commit"}}` when it goes in, and status 400 with every problem under `checks.problems` when it is refused. `GET /api/proposal/<n>` reads one edit. The paths keep the old name, proposals, so older clients keep working. Edits from before direct merging, when changes were proposed and reviewed, stay readable under their numbers with their revisions, comments and outcomes.
 
 ## Accounts (preview)
 
-Anyone can read Mosaic without an account, and anyone can make one. An account is a username, a real name shown with everything it does, a profile photo, an email and a password stored only as a scrypt hash. A browser can be signed in to several accounts and switch between them. A new account may open one proposal a minute.
+Anyone can read Mosaic without an account, and anyone can make one. An account is a username, a real name shown with everything it does, a profile photo, an email and a password stored only as a scrypt hash. A browser can be signed in to several accounts and switch between them. A new account may make one edit a minute.
 
 People sign in with their username and password, or with a code sent to their email: enter the email, get a code, enter it (`POST /api/signin/code` with `{"email"}`, then `POST /api/signin` with `{"email", "code"}`). Asking for a code for an email no account has answers as if one did, and sends nothing.
 
@@ -54,21 +54,21 @@ A new account needs a username, a first and last name, a profile photo, a passwo
 
 ## Vouching
 
-To propose, suggest, comment, accept, withdraw or do anything else to proposals, an account needs a vouch from an account that is already vouched. The admin account is vouched from the start, so every vouch traces back to it. One vouch is enough. Only an account whose email is verified can be vouched for.
+To make an edit, comment or upload a file, an account needs a vouch from an account that is already vouched. The admin account is vouched from the start, so every vouch traces back to it. One vouch is enough. Only an account whose email is verified can be vouched for.
 
-- **Every account has a page** (`#/people/<id>` on the site, `GET /api/person/<id>` in the API) with its name, photo, who vouched for it and its proposals. A new account shares its page with someone who knows it.
+- **Every account has a page** (`#/people/<id>` on the site, `GET /api/person/<id>` in the API) with its name, photo, who vouched for it and its edits. A new account shares its page with someone who knows it.
 - **Only a vouched account vouches**, never for itself, and once for each person: `POST /api/vouch/<id>`. A key can't vouch.
 - **Vouches are kept like the canon.** Nothing changes or removes one. An admin account takes vouches back with `POST /api/vouch/<id>/revoke`, which adds a revoke beside each vouch for that account. Everyone vouched only through it loses their vouch too; anyone another vouched account vouched for keeps theirs.
-- **The database holds the same rules**: no vouching for yourself, only a vouched account vouches, only an admin account revokes. Who may write to proposals is checked by the app.
-- An unvouched account, signed in or with a key, is refused with: "to propose, suggest or comment you need a vouch from someone already vouched; share your page with someone who knows you", or, while its email isn't verified, told to verify it first. `GET /api/me` says whether the current account is vouched and whether its email is verified (`email_verified`, null when it has none).
+- **The database holds the same rules**: no vouching for yourself, only a vouched account vouches, only an admin account revokes. Who may make edits is checked by the app.
+- An unvouched account, signed in or with a key, is refused and told to share its page with someone who knows it, or, while its email isn't verified, told to verify it first. `GET /api/me` says whether the current account is vouched and whether its email is verified (`email_verified`, null when it has none).
 
 ## Keys for agents
 
-A key lets a program or an AI agent act as an account: send `Authorization: Bearer mk_...` with any request the page makes. Everything a key does shows under its account's name, and the event log notes which key. A key can propose, suggest, comment, merge if its account is an admin, and so on, if its account is vouched, but can't sign in, change the account, make keys or vouch. It is shown once, kept only as a hash, and stops working the moment it is revoked. Make and revoke them from Keys for agents in the account menu. Agents should use the `mosaic` command line rather than keys: it makes its own key when the person approves it, and keeps it safe.
+A key lets a program or an AI agent act as an account: send `Authorization: Bearer mk_...` with any request the page makes. Everything a key does shows under its account's name, and the event log notes which key. A key can make edits, comment and upload files if its account is vouched, but can't sign in, change the account, make keys or vouch. It is shown once, kept only as a hash, and stops working the moment it is revoked. Make and revoke them from Keys for agents in the account menu. Agents should use the `mosaic` command line rather than keys: it makes its own key when the person approves it, and keeps it safe.
 
 ## Command line
 
-`mosaic` reads Mosaic and proposes changes from a terminal, for people and for AI agents. It is one file (`cli/mosaic.mjs`) that needs Node 20 or newer and nothing else. Install it:
+`mosaic` reads and edits Mosaic from a terminal, for people and for AI agents. It is one file (`cli/mosaic.mjs`) that needs Node 20 or newer and nothing else. Install it:
 
 ```sh
 curl -fsSL https://mosaic.sunlitfutures.com/install | sh
@@ -80,7 +80,7 @@ That puts the program in `~/.local/share/mosaic` and a `mosaic` command in `~/.l
 
 **Signing in** works like `gh auth login`. `mosaic login` prints a link and a short code. Open the link, sign in to Mosaic, check that the code matches, and approve. The command line then gets a key for your account and keeps it in `config.json` in `$XDG_CONFIG_HOME/mosaic` (by default `.config/mosaic` in your home folder), readable only by you. The key shows under Keys for agents, where you can revoke it, and `mosaic logout` revokes it too. An agent that can't wait can run `mosaic login --no-wait`, hand the link to its person, and run `mosaic login` again to finish. A key made on the site still works: `mosaic login --with-key < key.txt`, or `MOSAIC_KEY=mk_...` for one command.
 
-Everything the command line does is what the page does, under your name, with the same rules: an account needs a vouch to propose, suggest or comment, and the command line says so in the server's words.
+Everything the command line does is what the page does, under your name, with the same rules: an account needs a vouch to make an edit or comment, and the command line says so in the server's words.
 
 ```
 $ mosaic login
@@ -105,57 +105,36 @@ Columns:
 
 $ mosaic search privacy
 laws  2t8nrcmcxv  California Consumer Privacy Act
-
-$ mosaic propose --example > changes.json     # a changes file that fits the tables as they are now
-$ $EDITOR changes.json
-$ mosaic propose --file changes.json --message "Add the Colorado AI Act
-
-Source: https://leg.colorado.gov/bills/sb24-205"
-Opened #12: https://mosaic.sunlitfutures.com/#/p/12
-checks pass
-
-$ mosaic comment 12 "Is this its official name?" --change 1 --column name
-Commented on #12.
 ```
 
 ### One-line edits
 
-Simple changes need no changes file. `set` edits one row as it is now, `add` adds one, and `delete` deletes one; each opens a proposal and prints its number, its checks and its link, like `propose`.
+Simple changes need no changes file. `set` edits one row as it is now, `add` adds one, and `delete` deletes one. If the edit's checks pass, it goes in at once and the command prints its number and link. If they fail, it prints every problem, stores nothing and exits 1.
 
 ```
 $ mosaic set 2t8nrcmcxv year=2023 summary="Gives people the right to know what is collected" -m "Fix the year
 
 Source: https://oag.ca.gov/privacy/ccpa"
-Opened #14: https://mosaic.sunlitfutures.com/#/p/14
-checks pass
 
 $ mosaic add laws name="Colorado AI Act" where=k3j9p2m7qx kind=statute year=2024 text=@sb24-205.pdf -m "Add the Colorado AI Act"
-Uploaded sb24-205.pdf: 3a7bd3e2360a3d29eea436fcfb7e44c735d117c42d1c1835420b6b9942dd4f1b
-Opened #15: https://mosaic.sunlitfutures.com/#/p/15
-checks pass
 
 $ mosaic delete 9qzv2m4kxp -m "A duplicate of 2t8nrcmcxv"
-Opened #16: https://mosaic.sunlitfutures.com/#/p/16
-checks pass
 ```
 
 Each value is read as its column's kind says: numbers, `true` or `false`, dates like `2026-12-07`, a row id for a link. A list, links or files column takes several, as `tags=a tags=b` or `tags='["a","b"]'`. `@path` uploads a file for a file or files column; a files column keeps the files the row has and adds the new ones, unless `--replace`. `field=` with nothing after clears a column. An unknown column, a value of the wrong kind, a missing required column or a missing `-m` is refused before anything is sent, with the columns there are or the values that would work.
 
-### Reading proposals
+### Reading edits
 
-`mosaic proposal 14` shows each change column by column: what a column was and what it becomes, and in text, the words that changed, red and green on a terminal and marked `[-removed-]{+added+}` when piped. New rows list their values, deletes say so, and files show their name and size. Comments show under the change and column they are on, then the revisions (`--rev n` shows an older one) and the suggestions stacked on it. `mosaic diff 14` prints only the changes.
+Reading an edit shows each change column by column: what a column was and what it becomes, and in text, the words that changed, red and green on a terminal and marked `[-removed-]{+added+}` when piped. New rows list their values, deletes say so, and files show their name and size. Comments show under the change and column they are on. `mosaic diff 14` prints only the changes.
 
 ```
 $ mosaic diff 14
 1. edit laws 2t8nrcmcxv "California Consumer Privacy Act", read at version 3
    year: [-2018-] -> {+2023+}
    summary: Gives [-consumers-]{+people+} the right to know what is collected
-
-$ mosaic proposals --state open --table laws
-#14  open  checks pass  Fix the year  Ada Example  2h ago  1 comment
 ```
 
-`mosaic proposals` takes `--state`, `--by <username>`, `--table <name>`, `--mine` and `--limit`.
+Listing edits takes filters by author, table and more; `mosaic --help` lists the commands for reading edits.
 
 ### Filtering rows
 
@@ -175,63 +154,17 @@ k7m2p9q4rv  Colorado AI Act                  2024
 
 `mosaic search <words> --table laws` searches one table.
 
-A changes file is a list of changes, or `{"message": "...", "changes": [...]}`, in the shape under "Changes, by example" below. `mosaic proposal 12 --changes` prints a proposal's own changes file, to edit and pass to `mosaic edit 12` (your own) or `mosaic suggest 12` (anyone's). A proposal is kept even when its checks fail; `propose` lists the problems and exits 0, and `mosaic edit` fixes it.
+For many changes at once, write a changes file: a list of changes, or `{"message": "...", "changes": [...]}`, in the shape under "Changes, by example" below, and send it with the command line's command for a changes file (`mosaic --help` names it). It goes in whole if its checks pass, and is refused whole otherwise.
 
 ### For agents
 
-Every command takes `--json` and then prints the API's own JSON; errors go to stderr as `{"error", "status", "hint"}`. Exit codes: 0 done, 1 refused or failed (the message says why), 2 the command was typed wrong. `mosaic --help`:
+Every command takes `--json` and then prints the API's own JSON; errors go to stderr as `{"error", "status", "hint"}`. Exit codes: 0 done, 1 refused or failed (the message says why), 2 the command was typed wrong. `mosaic --help` lists every command by group (sign in, read, edit, files, flags and redactions, update), and `mosaic <command> --help` explains one.
+
+Read `mosaic table <name>` before editing: every column says what it means. Changes are numbered from 1, as checks show them.
+
+To put a document in, `column=@path` in `set` or `add` uploads it and sets that file column in the same edit. With a changes file, `--attach column=path` does the same (`n:column=path` names change n when the file has several). A `files` column keeps what the row already holds and adds the new file.
 
 ```
-Sign in
-  login                          Sign in through the site; keeps a key for this computer
-  logout                         Forget this computer's key and revoke it
-  whoami                         Who you are signed in as, and whether vouched and email verified
-  stamp [key add|list|revoke]    Sign what you propose and merge with your own key
-
-Read
-  tables                         Every table and what it means
-  table <name>                   A table's columns and what each means
-  rows <table>                   Rows of a table, filtered and sorted (--where, --sort, --fields, --all)
-  show <row id>                  One row as it is now, or at an older version
-  history <row id>               Every version of a row: who, when, why, what changed
-  links <row id>                 Rows that link to a row or mention it
-  search <words>                 Rows in any table with these words in any value
-  log                            The newest commits to the record
-
-Propose
-  proposals                      Proposals, newest first (--state, --by, --table, --mine)
-  proposal <num>                 One proposal whole: message, checks, changes, comments, revisions
-  diff <num>                     Only a proposal's changes, column by column, for reading or piping
-  set <row id> <field=value>...  Propose an edit of one row, field=value for each column
-  add <table> <field=value>...   Propose a new row, field=value for each column
-  delete <row id>                Propose deleting one row
-  propose                        Open a proposal from a changes file
-  edit <num>                     Save a new revision of your own proposal
-  suggest <num>                  Suggest a revision of someone's proposal
-  comment <num> <text>           Comment on a proposal, or on one column of one change
-  withdraw <num>                 Withdraw your own open proposal
-
-Files
-  upload <path>...               Upload files; prints the name, size and sha256 of each
-  download <sha256>              Download a file by its sha256
-
-Update
-  update                         Replace this program with the newest version from Mosaic
-
-Every command takes --json (machine output), --url (another Mosaic) and --help.
-Settings: /home/ada/.config/mosaic/config.json. MOSAIC_URL and MOSAIC_KEY override them.
-```
-
-Read `mosaic table <name>` before proposing: every column says what it means. Changes are numbered from 1, as checks and `mosaic proposal` show them.
-
-To put a document in, `--attach column=path` uploads it and sets that file column in the same proposal (`n:column=path` names change n when the file has several). A `files` column keeps what the row already holds and adds the new file. `edit` and `suggest` take `--attach` too.
-
-```
-$ mosaic propose --file changes.json --message "Add the Colorado AI Act, with its text" --attach text=sb24-205.pdf
-Uploaded sb24-205.pdf: 3a7bd3e2360a3d29eea436fcfb7e44c735d117c42d1c1835420b6b9942dd4f1b
-Opened #13: https://mosaic.sunlitfutures.com/#/p/13
-checks pass
-
 $ mosaic download 3a7bd3e2360a3d29eea436fcfb7e44c735d117c42d1c1835420b6b9942dd4f1b
 Saved sb24-205.pdf (PDF, 413 KB)
 ```
@@ -246,7 +179,7 @@ Saved sb24-205.pdf (PDF, 413 KB)
 
 `GET /api/search?q=words` finds live rows in every table with those words in any value (`&table=laws` for one table); the command line's `search` uses it.
 
-`GET /api/rows?table=laws` lists a table's live rows. It takes `where` (repeat it; written like `year>=2020`, as above), `sort` (a column, or `-column`), `q` (words in any value), `limit` (at most 1000) and `offset`, and answers `{table, total, offset, rows, next}`, where `next` is the offset of the next page or null. Filters are checked against the table's columns and run as parameterized SQL over each row's current values. `GET /api/proposals` takes `state`, `by` (a username), `person`, `table`, `touches` (a row id) and `limit`, and each proposal says how many comments it has. `GET /api/cli/version` says which version of the command line the server has.
+`GET /api/rows?table=laws` lists a table's live rows. It takes `where` (repeat it; written like `year>=2020`, as above), `sort` (a column, or `-column`), `q` (words in any value), `limit` (at most 1000) and `offset`, and answers `{table, total, offset, rows, next}`, where `next` is the offset of the next page or null. Filters are checked against the table's columns and run as parameterized SQL over each row's current values. `GET /api/proposals` lists edits. It takes `by` (a username), `person`, `table`, `touches` (a row id) and `limit`, and each edit says how many comments it has. `GET /api/cli/version` says which version of the command line the server has.
 
 ## Files
 
@@ -254,38 +187,37 @@ A row can carry the documents it comes from: a law's official text, a court's ru
 
 - **Uploading** is `POST /api/files?name=report.pdf` with the file itself as the body (`content-type: application/octet-stream`). It needs a vouched account, signed in or with a key, and answers `{sha256, name, type, size, by, at, existed}`. A file is at most 25 MB, and one account may upload 100 files or 500 MB an hour. The first upload's name stands; `existed` says the bytes were there already.
 - **Only a few kinds are taken**, told by the bytes, never by the name or type sent: PDF, PNG, JPEG, GIF, WebP, plain text (`.txt`, `.md`), CSV, JSON, and Word, Excel and PowerPoint files (docx, xlsx, pptx; not ones with macros). HTML, SVG, scripts and other zips are refused.
-- **Uploading changes no row.** A table gets a `file` column (one file) or a `files` column (several), and a proposal sets it to the sha256. Its checks refuse a sha256 nobody uploaded. Diffs, history and proposals show each file by its name, kind and size.
+- **Uploading changes no row.** A table gets a `file` column (one file) or a `files` column (several), and an edit sets it to the sha256. Its checks refuse a sha256 nobody uploaded. Diffs, history and edits show each file by its name, kind and size.
 - **Reading needs no account.** `GET /api/files/<sha256>` sends the bytes with the type Mosaic found, `X-Content-Type-Options: nosniff`, and a cache of an hour (a redaction can stop a file being sent). Images and PDFs open in the browser; anything else downloads. Nothing a file holds can run on Mosaic's own pages. `GET /api/files?ids=<sha256>,...` says what each file is.
 - **What is known about each file** is in `ds.files` (sql/11-files.sql), append-only like the canon, and every upload goes in the event log.
 - **Where the bytes go** is a setting (src/store.ts). With `MOSAIC_S3_BUCKET` they go in that S3 bucket under `files/<sha256>`, signed with the instance's role or `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, in `AWS_REGION`; the app needs `s3:PutObject` and `s3:GetObject` on `files/*`. Without it they go in the folder `MOSAIC_FILES_DIR` (by default `data/files`), as `<sha256>`. Moving them is a copy and a change of setting, since the database only holds sha256s.
 
 ## Stamps
 
-Every commit is signed. Mosaic signs each one with its own key, and a person can sign what they propose and merge with theirs. Anyone can check every signature with nothing but the public keys, offline.
+Every commit is signed. Mosaic signs each one with its own key, and a person can sign their edits with theirs. Anyone can check every signature with nothing but the public keys, offline.
 
-- **Mosaic's stamp.** When a proposal merges, the server signs the commit in the same transaction: an Ed25519 signature over the canonical JSON `{"hash":"<commit hash>","seq":<seq>,"what":"mosaic.commit"}`. The commit's hash already covers its header and the hash of the commit before it, so one stamp vouches for the whole history up to it. Commits made before stamps existed were stamped once when the server first started with its key, and are marked `backfilled`.
+- **Mosaic's stamp.** When an edit goes in, the server signs the commit in the same transaction: an Ed25519 signature over the canonical JSON `{"hash":"<commit hash>","seq":<seq>,"what":"mosaic.commit"}`. The commit's hash already covers its header and the hash of the commit before it, so one stamp vouches for the whole history up to it. Commits made before stamps existed were stamped once when the server first started with its key, and are marked `backfilled`.
 - **The public key.** `GET /api/stamps/key` lists every key Mosaic has stamped with, oldest first, with the one in use as `current`. A stamp names its key by id, the sha256 of the raw 32-byte public key. A new key is added when the server starts with one it hasn't used; stamps made with an older key stay valid. Mosaic's key since December 17, 2026:
   - id `a14a3b4965027d88c695a3794a5da5836edf8f68cc8b0c0de53123a8ffbc2999`
   - public key (base64, raw 32 bytes) `3Bnue1jGlFtasxwHulJtpUWmnnPs9+0tOYmq7g9Lqy0=`
 - **Where they show.** `GET /api/commit/<seq>` and each log entry have `stamp` (key, sig, at, backfilled), and the page shows a Stamped mark on the commit; tap it for who signed and with which key. Keys and stamps are only ever added (`ds.stamp_keys`, `ds.commit_stamps`, sql/14-stamps.sql).
 - **Check it yourself.** `mosaic verify` downloads `GET /api/export` (every commit with its header, every row and table version, every value, every stamp and key) and checks it on your computer: each commit follows the one before, each hash is the sha256 of its header, every version and value matches the hash its commit names, Mosaic's stamp on each commit holds, and every person's stamp holds. It says plainly what passed, lists any problem and exits 1 if there is one. `mosaic verify -o export.json` keeps the export; `mosaic verify --file export.json` checks a saved one. `GET /api/verify` runs the same checks on the server, against the database itself.
-- **Redactions.** An export leaves out what is redacted: a hidden value's text, and the header of a redacted proposal's commit (its note in its place). Their hashes stay, so the chain still links and every stamp still checks; `mosaic verify` says how many hashes it took as given.
+- **Redactions.** An export leaves out what is redacted: a hidden value's text, and the header of a redacted edit's commit (its note in its place). Their hashes stay, so the chain still links and every stamp still checks; `mosaic verify` says how many hashes it took as given.
 - **Running it.** The server reads its key from `MOSAIC_STAMP_KEY`, the 32-byte Ed25519 seed in base64; in production it comes from Parameter Store (`/sunlit/prod/mosaic-stamp-key`). Without one, a dev or test server uses a throwaway key, and production stamps nothing until the key is set, then stamps what it missed at the next start.
 
 ### Person stamps
 
-A person can sign what they write and merge with their own key, so anyone can check who wrote a revision and who merged it without trusting Mosaic.
+A person can sign what they write with their own key, so anyone can check who wrote an edit without trusting Mosaic.
 
-- **One command sets it up.** `mosaic stamp key add` makes an Ed25519 key on this computer. The private key stays in the config folder as `stamp-<account id>.pem`, readable only by you. The public key goes to Mosaic with a proof that you hold it. From then on every proposal, edit, suggestion and merge the command line sends for that account is stamped. `mosaic stamp` shows the state; `mosaic stamp key list` and `mosaic stamp key revoke <id>` manage keys. Without a key, everything works as before, unstamped.
-- **A stamp signs hashes, not content.** It signs a canonical JSON statement (src/canon.ts). A revision's says `{"at","changes":sha256(canonical changes),"message":sha256(message),"on":<the proposal it is on, or null>,"person","what":"mosaic.revision"}`; a merge's says `{"at","changes":sha256(the revision's changes),"person","proposal","rev","what":"mosaic.merge"}`. A redaction never needs to hide one.
-- **The server checks it before keeping it.** A request carries `"stamp": {"key","statement","sig"}` on `POST /api/proposals`, `proposal/<n>/revise` or `proposal/<n>/merge`. The key must be the acting account's and not revoked, the signature must hold, every field must match what is stored, a merge must name the newest revision, and `at` must be within 10 minutes. Anything else is refused with 400 and nothing is written.
-- **Accepted suggestions keep their stamp.** When a suggestion becomes a proposal's next revision, its author's stamp comes with it; it named that proposal as the one it is on.
-- **Where they show.** Each revision in `GET /api/proposal/<n>` has `stamp` (name, person, key, at) and `changes_hash`. `GET /api/commit/<seq>` and the log have `stamped_by`: the merged revision's author and the merger. `GET /api/stamps/keys?person=<id>` lists anyone's keys, revoked ones too. `GET /api/verify` checks every stamp (`stamps.people`), and `GET /api/export` has `person_keys` and `person_stamps`, each checkable with the public key alone.
+- **One command sets it up.** `mosaic stamp key add` makes an Ed25519 key on this computer. The private key stays in the config folder as `stamp-<account id>.pem`, readable only by you. The public key goes to Mosaic with a proof that you hold it. From then on every edit the command line sends for that account is stamped. `mosaic stamp` shows the state; `mosaic stamp key list` and `mosaic stamp key revoke <id>` manage keys. Without a key, everything works as before, unstamped.
+- **A stamp signs hashes, not content.** It signs a canonical JSON statement (src/canon.ts). An edit's says `{"at","changes":sha256(canonical changes),"message":sha256(message),"on":null,"person","what":"mosaic.revision"}` (`on` named the proposal an old suggestion was for). Merges made by hand before direct merging could carry the merger's stamp: `{"at","changes":sha256(the revision's changes),"person","proposal","rev","what":"mosaic.merge"}`. A redaction never needs to hide one.
+- **The server checks it before keeping it.** A request that makes an edit (`POST /api/proposals`) carries `"stamp": {"key","statement","sig"}`. The key must be the acting account's and not revoked, the signature must hold, every field must match what is stored, and `at` must be within 10 minutes. Anything else is refused with 400 and nothing is written.
+- **Where they show.** Each revision of an edit in `GET /api/proposal/<n>` has `stamp` (name, person, key, at) and `changes_hash`. `GET /api/commit/<seq>` and the log have `stamped_by`: the edit's author (and the merger, for an old merge by hand). `GET /api/stamps/keys?person=<id>` lists anyone's keys, revoked ones too. `GET /api/verify` checks every stamp (`stamps.people`), and `GET /api/export` has `person_keys` and `person_stamps`, each checkable with the public key alone.
 - **Keys are revoked, never removed.** A revoked key stamps nothing new; what it stamped before still checks. Keys and stamps live in `acct.stamp_keys` and `ds.person_stamps` (sql/15-person-stamps.sql), and the database refuses any other change.
 
-## Arbitration
+## Redaction and flags
 
-The admin account is named Arbitration, and an AI agent acts as it: it reviews every edit proposal and each new revision, and decides flags. Any vouched account can flag a row version, a proposal, a comment or a file; Arbitration redacts it or dismisses the flag, with a reason. A redaction hides content on every read path, with "Redacted by Arbitration: <reason>" in its place, while the chain still verifies; only the admin account undoes one. Open proposals it hasn't acted on yet say "Waiting for Arbitration". Everything its agent does shows, read only, at `#/arbitration`. [docs/arbitration.md](docs/arbitration.md) has the commands, the API, the live feed and how its server signs in.
+An admin account can redact a row version, an edit, a comment or a file. It is hidden on every read path, with "Redacted by Admin: <reason>" in its place, while the data and the hash chain stay as they are, so the chain still verifies. Only an admin account undoes one. Any vouched account can flag one of those things to ask an admin to look; the admin redacts it or dismisses the flag, with a reason. [docs/redaction.md](docs/redaction.md) has the details and the API.
 
 ## Preview or real
 
@@ -293,21 +225,21 @@ The setting `mode` in `acct.settings` says whether the database holds the previe
 
 ## Who wrote a row
 
-Each row's page lists everyone whose words or values are still in it, most first, by what of theirs survives. Tapping a name highlights exactly what they wrote and lists their changes to the row. Text is credited by the characters each person added; other values go to whoever set them. A suggestion accepted into a proposal keeps its own author.
+Each row's page lists everyone whose words or values are still in it, most first, by what of theirs survives. Tapping a name highlights exactly what they wrote and lists their changes to the row. Text is credited by the characters each person added; other values go to whoever set them. A suggestion accepted before direct merging keeps its own author.
 
 ## Reading a commit
 
-`GET /api/commit/<seq>` returns one commit whole: its message, the proposal and revision it merged, who merged it, everyone credited, and every row and table it changed. The log lists every author of each commit, not only who opened the proposal.
+`GET /api/commit/<seq>` returns one commit whole: its message, the edit it came from, everyone credited, and every row and table it changed. The log lists every author of each commit, not only who made the edit.
 
 ## The event log
 
-Everything that happens is kept in `ev.events`, append-only like the canon, so later features (profiles, credit, how often data is used) can be built from real history. A write (signing up or in, proposing, merging, accepting, rejecting, withdrawing, commenting, vouching and taking a vouch back, each emailed code sent and each try at one) names the account that made it, its target, the rows it touched, and the reason if it was refused. A read never names an account: it carries only a reader id, a hash with a salt that changes every day, so readers can be counted without a record of what any one person looked at. Asking for a sign-in code names no account. No IP address, full user agent, password or code is stored. An app can name itself in an `x-mosaic-client` header.
+Everything that happens is kept in `ev.events`, append-only like the canon, so later features (profiles, credit, how often data is used) can be built from real history. A write (signing up or in, making an edit, commenting, flagging, redacting, vouching and taking a vouch back, each emailed code sent and each try at one) names the account that made it, its target, the rows it touched, and the reason if it was refused. A read never names an account: it carries only a reader id, a hash with a salt that changes every day, so readers can be counted without a record of what any one person looked at. Asking for a sign-in code names no account. No IP address, full user agent, password or code is stored. An app can name itself in an `x-mosaic-client` header.
 
 ## Try the browse page
 
 The page is a React app in `web/` (Vite, TypeScript, Tailwind and [shadcn/ui](https://ui.shadcn.com) with its stock theme, light or dark as the device is set). The server serves what it builds, `web/dist`, as plain files.
 
-`npm install`, `npm run web` (builds the page), then `node scripts/dev.ts`. It starts a throwaway database with a little example data and serves the page at http://localhost:8080. The admin account's password there is `admin-dev-only`. `MOSAIC_EMPTY=1` starts it with no tables or proposals. The page checks for new commits every few seconds and redraws, and reloads itself when the page's own code changes.
+`npm install`, `npm run web` (builds the page), then `node scripts/dev.ts`. It starts a throwaway database with a little example data and serves the page at http://localhost:8080. The admin account's password there is `admin-dev-only`. `MOSAIC_EMPTY=1` starts it with no tables or edits. `MOSAIC_DIRECT_MERGE=1` runs it the way Mosaic runs, with edits going in as soon as their checks pass. The page checks for new commits every few seconds and redraws, and reloads itself when the page's own code changes.
 
 To work on the page, run `node scripts/dev.ts` and, in `web/`, `npm run dev`: Vite serves the page at http://localhost:5173 with changes showing as you save, and passes the API through to the server on 8080 (`API_PORT` to change it). `npm run check` in `web/` type-checks it.
 

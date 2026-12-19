@@ -11,6 +11,10 @@ import { admin, land } from './land.ts';
 import { keyAccount, NEED_VOUCH, newKey, signup, vouch, type Account } from '../src/accounts.ts';
 import { decideLogin } from '../src/cli-login.ts';
 
+// The server runs as Mosaic runs: an edit whose checks pass goes in at once, as its author's commit, and one whose
+// checks fail is not saved (src/proposals.ts). The server copies this process's environment when it starts.
+process.env.MOSAIC_DIRECT_MERGE = '1';
+
 let t: TestDb;
 let srv: { base: string; stop: () => Promise<void> };
 let home = '';
@@ -93,13 +97,13 @@ test('login: the person approves the code on the site, and the key is saved for 
   assert.match((await mosaic(['whoami'])).stdout, /Email: verified\./);
   assert.equal(JSON.parse((await mosaic(['whoami', '--json'])).stdout).email_verified, true);
 
-  // Unvouched, a proposal is refused with what to do about it.
+  // Unvouched, an edit is refused with what to do about it.
   writeFileSync(join(home, 'c.json'), JSON.stringify([{ op: 'put', type: 'places', fields: { name: 'Indonesia' } }]));
-  const p = await mosaic(['propose', '--file', join(home, 'c.json'), '--message', 'Add Indonesia']);
+  const p = await mosaic(['edit', '--file', join(home, 'c.json'), '--message', 'Add Indonesia']);
   assert.equal(p.code, 1);
   assert.ok(p.stderr.startsWith(`mosaic: ${NEED_VOUCH}`), p.stderr);
   assert.match(p.stderr, new RegExp(`Your page: .*/#/people/${uno.id}`));
-  const pj = await mosaic(['propose', '--file', join(home, 'c.json'), '--message', 'Add Indonesia', '--json']);
+  const pj = await mosaic(['edit', '--file', join(home, 'c.json'), '--message', 'Add Indonesia', '--json']);
   assert.deepEqual(JSON.parse(pj.stderr), { error: NEED_VOUCH, status: 403, hint: `Your page: ${srv.base}/#/people/${uno.id}` });
 
   // Logging in again resumes a request it already started, and revokes the key it replaces.
@@ -159,8 +163,8 @@ test('reading: tables, a table, rows, a row, its history and links, search, the 
   assert.equal((await mosaic(['frobnicate'])).code, 2);
 });
 
-test('proposing: an example that passes, propose, comment, suggest, edit, withdraw', async () => {
-  const ex = await mosaic(['propose', '--example']);
+test('editing: an edit whose checks pass goes in at once; one whose checks fail is not saved and says why', async () => {
+  const ex = await mosaic(['edit', '--example']);
   assert.equal(ex.code, 0, ex.stderr);
   const file = JSON.parse(ex.stdout);
   assert.equal(file.changes[0].op, 'put');
@@ -168,59 +172,89 @@ test('proposing: an example that passes, propose, comment, suggest, edit, withdr
   assert.deepEqual(file.changes[1], { op: 'put', record: lawId, base: 1, fields: { name: 'AI Act (corrected)' } });
   writeFileSync(join(home, 'ex.json'), ex.stdout);
 
-  const p = await mosaic(['propose', '--file', join(home, 'ex.json')], { key: veeKey });
+  const p = await mosaic(['edit', '--file', join(home, 'ex.json')], { key: veeKey });
   assert.equal(p.code, 0, p.stderr);
-  const n = Number(/Opened #(\d+)/.exec(p.stdout)![1]);
-  assert.match(p.stdout, /checks pass/);
+  const saved = /^Saved as edit #(\d+) \(commit (\d+)\)\.\n$/.exec(p.stdout);
+  assert.ok(saved, p.stdout);
+  const n = Number(saved[1]);
+  assert.equal(saved[2], '2', 'the commit after the first');
+  // It is in Mosaic now, as Vee's own commit, and the row's history names the edit.
+  const row = await mosaic(['show', lawId]);
+  assert.match(row.stdout, /^ +name +AI Act \(corrected\)$/m);
+  assert.match(row.stdout, /^Version 2 by Vee Example, .*, commit 2: Add a row to laws and correct another$/m);
+  assert.match((await mosaic(['history', lawId])).stdout, new RegExp(`^v2 .* Vee Example {2}#${n} {2}changed name: Add a row to laws and correct another$`, 'm'));
 
+  // An edit reads whole with mosaic show <num>: when it went in, its changes, and the comments on it.
   const c = await mosaic(['comment', String(n), 'Where', 'is', 'this', 'from?', '--change', '2', '--column', 'name'], { key: veeKey });
   assert.equal(c.code, 0, c.stderr);
-  const shown = await mosaic(['proposal', String(n)]);
-  assert.match(shown.stdout, new RegExp(`^#${n} Add a row to laws and correct another`, 'm'));
-  assert.match(shown.stdout, /^open\. By Vee Example\. Revision 1 of 1\.$/m);
+  assert.equal(c.stdout, `Commented on edit #${n}.\n`);
+  const shown = await mosaic(['show', String(n)]);
+  assert.equal(shown.code, 0, shown.stderr);
+  assert.match(shown.stdout, new RegExp(`^#${n} Add a row to laws and correct another\\nSaved as commit 2 on \\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2} UTC\\. By Vee Example\\.\\n`));
   assert.match(shown.stdout, new RegExp(`2\\. edit laws ${lawId} "AI Act", read at version 1\n +name: AI Act\\{\\+ \\(corrected\\)\\+\\}\n +> Vee Example, .*: Where is this from\\?`));
-  const list = JSON.parse((await mosaic(['proposals', '--state', 'open', '--json'])).stdout);
-  assert.deepEqual(list.map((x: { num: number }) => x.num), [n]);
-  assert.match((await mosaic(['proposals', '--mine'], { key: veeKey })).stdout, new RegExp(`^#${n} +open, waiting for Arbitration +checks pass +Add a row to laws and correct another +Vee Example +just now +1 comment$`, 'm'));
+  assert.equal((await mosaic(['proposal', String(n)])).stdout, shown.stdout, 'the old name still works');
+  assert.deepEqual(JSON.parse((await mosaic(['show', `#${n}`, '--changes'])).stdout), { message: file.message, changes: file.changes });
+  assert.deepEqual(JSON.parse((await mosaic(['edits', '--by', 'vee', '--json'])).stdout).map((x: { num: number }) => x.num), [n]);
+  assert.match((await mosaic(['edits', '--mine'], { key: veeKey })).stdout, new RegExp(`^#${n} +saved +Add a row to laws and correct another +Vee Example +just now +1 comment$`, 'm'));
+  assert.deepEqual(JSON.parse((await mosaic(['edits', '--state', 'not-kept', '--json'])).stdout), []);
+  assert.deepEqual(JSON.parse((await mosaic(['proposals', '--state', 'merged', '--json'])).stdout).map((x: { num: number }) => x.num), [n, 1], 'the old name still works');
 
-  // A suggestion and an edit, as the admin account, from the proposal's own changes file.
-  const changes = await mosaic(['proposal', String(n), '--changes']);
-  const cf = JSON.parse(changes.stdout);
-  cf.changes[1].fields.name = 'AI Act (EU)';
-  writeFileSync(join(home, 's.json'), JSON.stringify(cf));
-  const s = await mosaic(['suggest', String(n), '--file', join(home, 's.json'), '--message', 'Name it as the EU does'], { key: adminKey });
-  assert.equal(s.code, 0, s.stderr);
-  assert.match(s.stdout, new RegExp(`Suggested #${n + 1} on #${n}`));
-  const e = await mosaic(['edit', String(n), '--file', join(home, 's.json')], { key: veeKey });
-  assert.equal(e.code, 0, e.stderr);
-  assert.match(e.stdout, new RegExp(`#${n} is at revision 2\\.`));
-  const ej = JSON.parse((await mosaic(['proposal', String(n), '--json'])).stdout);
-  assert.deepEqual([ej.rev, ej.message], [2, file.message], 'edit keeps the message unless given one');
+  // Review is gone: its commands say so and change nothing, and a saved edit is never changed.
+  for (const gone of ['suggest', 'accept', 'decline', 'reject', 'withdraw', 'merge', 'queue']) {
+    const r = await mosaic([gone, String(n)], { key: adminKey });
+    assert.equal(r.code, 2, gone);
+    assert.equal(r.stderr, `mosaic: ${gone} is gone: every edit goes into Mosaic as soon as its checks pass. To change something, make a new edit.\n`);
+  }
+  const again = await mosaic(['edit', String(n), '--file', join(home, 'ex.json')], { key: veeKey });
+  assert.equal(again.code, 2);
+  assert.match(again.stderr, new RegExp(`an edit can't be changed once it is saved; make a new one \\(mosaic show ${n} --changes`));
 
-  const notMine = await mosaic(['withdraw', String(n)], { key: adminKey });
-  assert.deepEqual([notMine.code, /only #\d+'s author/.test(notMine.stderr)], [1, true]);
-  const w = await mosaic(['withdraw', `#${n}`], { key: veeKey });
-  assert.equal(w.code, 0, w.stderr);
-  assert.equal(JSON.parse((await mosaic(['proposal', String(n), '--json'])).stdout).state, 'withdrawn');
+  // An edit whose checks fail is not saved: the reasons come back, it exits 1, and nothing is kept.
+  const before = JSON.parse((await mosaic(['edits', '--json'])).stdout).length;
+  writeFileSync(join(home, 'bad.json'), JSON.stringify([{ op: 'delete', record: placeId, base: 1 }]));
+  const bad = await mosaic(['edit', '--file', join(home, 'bad.json'), '-m', 'Take the EU out'], { key: adminKey });
+  assert.equal(bad.code, 1);
+  assert.equal(bad.stdout, '');
+  assert.match(bad.stderr, /^mosaic: not saved, its checks fail:\n {2}.*can't be deleted/);
+  const bj = await mosaic(['edit', '--file', join(home, 'bad.json'), '-m', 'Take the EU out', '--json'], { key: adminKey });
+  assert.equal(bj.code, 1);
+  const e = JSON.parse(bj.stderr);
+  assert.equal(e.status, 400);
+  assert.match(e.error, /^not saved: .*can't be deleted/);
+  assert.equal(e.detail.checks.ok, false);
+  assert.ok(e.detail.checks.problems.length >= 1);
+  assert.equal(JSON.parse((await mosaic(['edits', '--json'])).stdout).length, before, 'nothing was kept');
+  assert.equal(JSON.parse((await mosaic(['show', placeId, '--json'])).stdout).deleted, false);
 
   // No file, no message, a broken file: each says what to do.
-  assert.match((await mosaic(['propose'], { key: veeKey })).stderr, /--file/);
-  assert.match((await mosaic(['propose', '--file', join(home, 'c.json')], { key: veeKey })).stderr, /--message/);
+  assert.match((await mosaic(['edit'], { key: veeKey })).stderr, /--file/);
+  assert.match((await mosaic(['edit', '--file', join(home, 'c.json')], { key: veeKey })).stderr, /--message/);
   writeFileSync(join(home, 'broken.json'), '{');
-  assert.match((await mosaic(['propose', '--file', join(home, 'broken.json'), '-m', 'x'], { key: veeKey })).stderr, /is not JSON/);
-  // Changes from stdin work too.
+  assert.match((await mosaic(['edit', '--file', join(home, 'broken.json'), '-m', 'x'], { key: veeKey })).stderr, /is not JSON/);
+  // Changes from stdin work too, under the old name as well.
   const fromStdin = await mosaic(['propose', '--file', '-', '-m', 'Add Indonesia', '--json'], { key: adminKey, input: JSON.stringify([{ op: 'put', type: 'places', fields: { name: 'Indonesia' } }]) });
-  assert.equal(JSON.parse(fromStdin.stdout).checks.ok, true);
+  const sj = JSON.parse(fromStdin.stdout);
+  assert.equal(sj.checks.ok, true);
+  assert.ok(sj.merged.commit > 2);
 });
 
-test('help for every command', async () => {
+test('help for every command, in words about edits, with nothing of review left', async () => {
+  // The words help prints, without the settings folder's random name.
+  const words = (s: string) => s.split(home).join('');
+  const old = /arbitrat|propos|suggest|withdraw|merg|review|queue|accept|declin|reject|revis/i;
   const h = await mosaic(['--help']);
-  for (const c of ['login', 'logout', 'whoami', 'tables', 'table', 'rows', 'show', 'history', 'links', 'search', 'log', 'proposals', 'proposal', 'propose', 'edit', 'suggest', 'comment', 'withdraw']) {
-    assert.match(h.stdout, new RegExp(`^  ${c}\\b`, 'm'));
+  assert.doesNotMatch(words(h.stdout), old);
+  for (const c of ['login', 'logout', 'whoami', 'stamp', 'verify', 'tables', 'table', 'rows', 'show', 'history', 'links', 'search', 'log', 'watch',
+    'set', 'add', 'delete', 'schema', 'edit', 'edits', 'diff', 'comment', 'upload', 'download', 'file', 'flag', 'flags', 'redactions', 'dismiss-flag', 'redact', 'unredact', 'update']) {
+    assert.match(h.stdout, new RegExp(`^  ${c}\\b`, 'm'), c);
     const one = await mosaic([c, '--help']);
     assert.equal(one.code, 0);
     assert.match(one.stdout, new RegExp(`^mosaic ${c}`));
+    assert.doesNotMatch(words(one.stdout), old, c);
   }
+  // The old names work for scripts, but help leaves them out; the agent's log is gone.
+  for (const c of ['proposals', 'proposal', 'propose', 'agent-log']) assert.doesNotMatch(h.stdout, new RegExp(`^  ${c}\\b`, 'm'), c);
+  assert.equal((await mosaic(['agent-log'])).stderr, 'mosaic: no command "agent-log"; mosaic --help lists them\n');
   assert.match((await mosaic(['--version'])).stdout, /^\d+\.\d+\.\d+\n$/);
   assert.equal((await mosaic(['rows', 'laws', '--mine'])).code, 2, 'an option another command takes is refused');
 });
@@ -240,13 +274,13 @@ test('the install script puts a working mosaic command in ~/.local/bin', async (
   assert.equal(execFileSync(join(bin, 'mosaic'), ['--version'], { env, encoding: 'utf8' }).trim(), readFileSync('cli/mosaic.mjs', 'utf8').match(/VERSION = '([^']+)'/)![1]);
 });
 
-test('schema: one command per table and column change, each a proposal', async () => {
+test('schema: one command per table and column change, each an edit', async () => {
   const r = await mosaic(['schema', 'remove-column', 'laws', 'kind', '-m', 'Kinds belong in their own table'], { key: adminKey });
   assert.equal(r.code, 0, r.stderr);
-  assert.match(r.stdout, /Opened #\d+/);
-  assert.match(r.stdout, /checks pass/);
+  assert.match(r.stdout, /^Saved as edit #\d+ \(commit \d+\)\.\n$/);
   const num = Number(/#(\d+)/.exec(r.stdout)![1]);
-  const p = JSON.parse((await mosaic(['proposal', String(num), '--json'])).stdout);
+  const p = JSON.parse((await mosaic(['show', String(num), '--json'])).stdout);
+  assert.equal(p.state, 'merged');
   assert.equal(p.raw[0].op, 'field_remove');
   assert.equal(p.raw[0].field, 'kind');
   assert.equal(typeof p.raw[0].base, 'number');

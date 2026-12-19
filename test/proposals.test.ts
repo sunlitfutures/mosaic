@@ -142,7 +142,7 @@ test('reject needs the admin account and a reason; withdraw is the author\'s; a 
 test('one proposal a minute for an account, for now', async () => {
   const dee: Actor = { person: 'u_dee0000000', name: 'Dee Example' };
   await open(t.db, dee, { message: 'One', changes: [{ op: 'put', type: 'places', fields: { name: 'Chile' } }] });
-  await refused(open(t.db, dee, { message: 'Two', changes: [{ op: 'put', type: 'places', fields: { name: 'Peru' } }] }), 429, /one proposal a minute/);
+  await refused(open(t.db, dee, { message: 'Two', changes: [{ op: 'put', type: 'places', fields: { name: 'Peru' } }] }), 429, /one edit a minute/);
 });
 
 test('nothing reaches the canon any other way: a commit with no merge is refused by the database', async () => {

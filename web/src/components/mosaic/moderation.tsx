@@ -1,6 +1,5 @@
-// Flags and redactions (docs/arbitration.md). A vouched account flags a row version, a proposal, a comment or a file
-// for Arbitration, the admin account, which redacts it or dismisses the flag. Signed in as the admin account, the same
-// place offers Redact… and Undo redaction….
+// Flags and redactions. A vouched account flags a row version, an edit, a comment or a file for an admin to look at;
+// an admin redacts it or dismisses the flag. Signed in as an admin, the same place offers Redact… and Undo redaction….
 import { useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -11,13 +10,13 @@ import { cn } from '@/lib/utils';
 import { ErrorLine } from './notice';
 
 const WORDS = {
-  flag: { h: 'Flag this for Arbitration', p: 'Say what in it must not be shown, and why. Arbitration decides: it hides it, with its reason shown in its place, or leaves it as it is.', go: 'Flag it', done: 'Flagged. Arbitration will decide; if it hides this, its reason shows here.' },
-  redact: { h: 'Redact this', p: 'It will be hidden everywhere it is read, with “Redacted by Arbitration” and your reason in its place. Nothing is deleted, and it can be undone. Open flags on it are decided with it.', go: 'Redact it' },
+  flag: { h: 'Flag this for an admin', p: 'Say what in it must not be shown, and why. An admin decides: they hide it, with the reason shown in its place, or leave it as it is.', go: 'Flag it', done: 'Flagged. An admin will look at it; if they hide this, the reason shows here.' },
+  redact: { h: 'Redact this', p: 'It will be hidden everywhere it is read, with a note that an admin redacted it, and your reason, in its place. Nothing is deleted, and it can be undone. Open flags on it are decided with it.', go: 'Redact it' },
   unredact: { h: 'Undo this redaction', p: 'It shows again everywhere. Say why; the undo is kept with the redaction for good.', go: 'Show it again' },
 } as const;
 type Kind = keyof typeof WORDS;
 
-/** The Flag, Redact… or Undo redaction… button for one thing (as the server names it: "<row id>@<version>", a proposal, a comment or a file), and its panel. */
+/** The Flag, Redact… or Undo redaction… button for one thing (as the server names it: "<row id>@<version>", "#<edit number>", a comment or a file), and its panel. */
 export function ModControls({ thing, redacted, className }: { thing: string; redacted?: boolean; className?: string }) {
   const { me, refresh } = useApp();
   const [open, setOpen] = useState(false);
@@ -31,7 +30,7 @@ export function ModControls({ thing, redacted, className }: { thing: string; red
   </>;
   const label = kind === 'unredact' ? 'Undo redaction…' : kind === 'redact' ? 'Redact…' : 'Flag';
   return <>
-    <Button variant="link" size="sm" className={cn('h-auto px-1 py-0 text-xs', className)} title={kind === 'flag' ? 'Ask Arbitration to look at this' : undefined} onClick={() => setOpen(true)}>{label}</Button>
+    <Button variant="link" size="sm" className={cn('h-auto px-1 py-0 text-xs', className)} title={kind === 'flag' ? 'Ask an admin to look at this' : undefined} onClick={() => setOpen(true)}>{label}</Button>
     {open ? <ModPanel kind={kind} thing={thing} onClose={() => setOpen(false)} onFlagged={() => setFlagged(true)} onDone={refresh} /> : null}
   </>;
 }

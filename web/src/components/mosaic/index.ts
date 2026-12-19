@@ -13,7 +13,6 @@ export * from './person';
 export * from './page';
 export * from './moderation';
 export * from './need-sign-in';
-export * from './proposal-card';
-export * from './log-entry';
+export * from './change-card';
 export * from './stamp';
 export * from './column-head';

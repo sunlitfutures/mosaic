@@ -7,8 +7,8 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/component
 import { Input } from '@/components/ui/input';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import {
-  A, Actions, ChecksBadge, Counts, DataTable, Diff, EmptyState, FileLink, H2, H3, Linkified, MentionText, ModControls, Mono, Muted,
-  Notice, PageHeader, QuietA, Redacted, RowLink, StateBadge, Tag, Value, WaitingBadge, Badge, ProposalTable, CommitStamp, ColumnHead, kindOf } from '@/components/mosaic';
+  A, Actions, Counts, DataTable, Diff, EmptyState, FileLink, H2, H3, Linkified, MentionText, ModControls, Mono, Muted,
+  Notice, PageHeader, QuietA, Redacted, RowLink, Tag, Value, Badge, CommitStamp, ColumnHead, kindOf } from '@/components/mosaic';
 import { Loaded, usePage } from '@/app/load';
 import { get } from '@/lib/api';
 import { fileMeta, fileRefs, isRedacted, loadFiles, pointers, specOf, specs, titleOf, titlesFor, type Column, type Spec, type TableInfo, type Titles } from '@/lib/data';
@@ -23,57 +23,38 @@ const enc = encodeURIComponent;
 // ---- home ---------------------------------------------------------------------------------------------------
 
 export function Home() {
-  const st = usePage(() => Promise.all([specs(true), get<any[]>('log?limit=6'), get<any[]>('proposals?state=open'),
-    get<ArbLog>('arbitration/log?limit=200').catch(() => null)]), []);
-  return <Loaded state={st}>{([all, commits, props, arb]) => {
+  const st = usePage(() => Promise.all([specs(true), get<any[]>('log?limit=6')]), []);
+  return <Loaded state={st}>{([all, commits]) => {
     const rows = all.reduce((n, t) => n + (t.rows ?? 0), 0);
     const cols = all.reduce((n, t) => n + t.spec.fields.length, 0);
     return <>
-      <p className="text-muted-foreground mb-5 max-w-3xl">Mosaic is an open set of facts, kept in tables. Anyone can propose a change, nothing changes until it is merged, and nothing is ever erased.</p>
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+      <p className="text-muted-foreground mb-5 max-w-3xl">Mosaic is an open set of facts, kept in tables. Anyone vouched can edit it. An edit goes in as soon as its checks pass, and nothing is ever erased.</p>
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
         <Stat label="Tables" value={all.length} sub={plural(cols, 'column')} href="#/" />
         <Stat label="Rows" value={rows} sub="across all tables" href={all[0] ? `#/t/${enc(all[0].name)}` : '#/'} />
         <Stat label="Commits" value={commits[0]?.seq ?? 0} sub={commits[0] ? `last ${when(commits[0].at)}` : 'none yet'} href="#/log" />
-        <Stat label="Open proposals" value={props.length} sub={props.some((p) => p.waiting) ? 'some wait for Arbitration' : 'waiting for review'} href="#/proposals?state=open" />
       </div>
 
       <div className="mt-8 mb-3 flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
         <h2 className="text-lg font-semibold tracking-tight">Tables</h2>
-        <QuietA href="#/propose" className="text-muted-foreground text-sm">Propose table changes</QuietA>
+        <QuietA href="#/edit-tables" className="text-muted-foreground text-sm">Change tables</QuietA>
       </div>
       {all.length
         ? <div className="grid gap-4">{all.map((t) => <TableOverview key={t.id} t={t} all={all} />)}</div>
-        : <EmptyState>No tables yet. <A href="#/propose">Propose the first one</A>.</EmptyState>}
+        : <EmptyState>No tables yet. <A href="#/edit-tables">Make the first one</A>.</EmptyState>}
 
-      <div className="mt-8 grid items-start gap-4 lg:grid-cols-2 [&>*]:min-w-0">
-        <Card className="gap-0 py-0">
-          <CardHeader className="border-b px-4 py-3 [.border-b]:pb-3"><CardTitle>Latest commits</CardTitle><CardAction className="self-center"><QuietA href="#/log" className="text-muted-foreground text-sm">The whole log</QuietA></CardAction></CardHeader>
-          <CardContent className="px-0">
-            {commits.length ? <ul className="divide-y">{commits.map((c) => <li key={c.seq}><a href={`#/commit/${c.seq}`} className="hover:bg-muted/50 block px-4 py-2.5">
-              <div className="flex gap-2"><Mono className="text-muted-foreground shrink-0 pt-px">#{c.seq}</Mono><span className="line-clamp-2 min-w-0 text-sm [overflow-wrap:anywhere]">{c.why.split('\n')[0]}</span></div>
-              <div className="text-muted-foreground mt-1 flex flex-wrap items-center gap-x-1.5 pl-7 text-xs">
-                <span>{(c.authors ?? [c.by]).map((a: any) => a.name).join(', ')}</span><span>·</span><span>{when(c.at)}</span><span>·</span>
-                <span>{c.kind === 'schema' ? plural(c.tables || 1, 'table') + ' changed' : plural(c.rows ?? 0, 'row')}</span>
-              </div>
-            </a></li>)}</ul> : <Muted className="px-4 py-3">No commits yet. Each proposal that merges lands here as one commit.</Muted>}
-          </CardContent>
-        </Card>
-        <div className="grid min-w-0 gap-4 [&>*]:min-w-0">
-          <Card className="gap-0 py-0">
-            <CardHeader className="border-b px-4 py-3 [.border-b]:pb-3"><CardTitle>Open proposals</CardTitle><CardAction className="self-center"><QuietA href="#/proposals" className="text-muted-foreground text-sm">All proposals</QuietA></CardAction></CardHeader>
-            <CardContent className="px-0">
-              {props.length ? <ul className="divide-y">{props.slice(0, 6).map((p) => <li key={p.num}><a href={`#/p/${p.num}`} className="hover:bg-muted/50 block px-4 py-2.5">
-                <div className="flex gap-2"><Mono className="text-muted-foreground shrink-0 pt-px">#{p.num}</Mono><span className="line-clamp-2 min-w-0 text-sm [overflow-wrap:anywhere]">{p.redacted ? 'Redacted' : p.title}</span></div>
-                <div className="text-muted-foreground mt-1 flex flex-wrap items-center gap-1.5 pl-7 text-xs">
-                  <span>{p.by.name}</span><span>·</span><span>{when(p.at)}</span><span>·</span><span>{plural(p.changes, 'change')}</span>
-                  <ChecksBadge c={p.checks} /><WaitingBadge p={p} />
-                </div>
-              </a></li>)}</ul> : <Muted className="px-4 py-3">None open right now. <A href="#/propose">Propose a change</A></Muted>}
-            </CardContent>
-          </Card>
-          {arb ? <Rulings log={arb} /> : null}
-        </div>
-      </div>
+      <Card className="mt-8 gap-0 py-0">
+        <CardHeader className="border-b px-4 py-3 [.border-b]:pb-3"><CardTitle>Latest commits</CardTitle><CardAction className="self-center"><QuietA href="#/log" className="text-muted-foreground text-sm">The whole log</QuietA></CardAction></CardHeader>
+        <CardContent className="px-0">
+          {commits.length ? <ul className="divide-y">{commits.map((c) => <li key={c.seq}><a href={`#/commit/${c.seq}`} className="hover:bg-muted/50 block px-4 py-2.5">
+            <div className="flex gap-2"><Mono className="text-muted-foreground shrink-0 pt-px">#{c.seq}</Mono><span className="line-clamp-2 min-w-0 text-sm [overflow-wrap:anywhere]">{c.why.split('\n')[0]}</span></div>
+            <div className="text-muted-foreground mt-1 flex flex-wrap items-center gap-x-1.5 pl-7 text-xs">
+              <span>{(c.authors ?? [c.by]).map((a: any) => a.name).join(', ')}</span><span>·</span><span>{when(c.at)}</span><span>·</span>
+              <span>{c.kind === 'schema' ? plural(c.tables || 1, 'table') + ' changed' : plural(c.rows ?? 0, 'row')}</span>
+            </div>
+          </a></li>)}</ul> : <Muted className="px-4 py-3">No commits yet. Each edit lands here as one commit.</Muted>}
+        </CardContent>
+      </Card>
     </>;
   }}</Loaded>;
 }
@@ -116,40 +97,10 @@ function TableOverview({ t, all }: { t: TableInfo; all: TableInfo[] }) {
   </Card>;
 }
 
-// Arbitration's latest rulings: its newest decisions from its log, each with the proposal it was on.
-type ArbLog = { entries: { id: number; time: string; kind: string; text?: string | null; item?: string | null; redacted?: { note: string } }[]; items: Record<string, any> };
-const RULING: Record<string, [string, 'default' | 'secondary' | 'destructive' | 'outline']> = {
-  merge: ['Merged', 'default'], reject: ['Rejected', 'destructive'], comment: ['Commented', 'outline'], suggest: ['Suggested', 'outline'], redact: ['Redacted', 'secondary'], dismiss: ['Dismissed', 'secondary'],
-};
-function ruling(text: string) {
-  const verb = /^([a-z_-]+):/.exec(text)?.[1] ?? '';
-  const said = /(?:-m|--reason|comment \d+)\s+"((?:[^"\\]|\\.)*)"/.exec(text)?.[1]?.replace(/\\"/g, '"');
-  return { verb, said: said ?? text.replace(/^[a-z_-]+:\s*/, '') };
-}
-function Rulings({ log }: { log: ArbLog }) {
-  const list = log.entries.filter((e) => e.kind === 'decision').reverse().slice(0, 5);
-  return <Card className="gap-0 py-0">
-    <CardHeader className="border-b px-4 py-3 [.border-b]:pb-3"><CardTitle>Arbitration’s latest rulings</CardTitle><CardAction className="self-center"><QuietA href="#/arbitration" className="text-muted-foreground text-sm">Its log</QuietA></CardAction></CardHeader>
-    <CardContent className="px-0">
-      {list.length ? <ul className="divide-y">{list.map((e) => {
-        const r = ruling(e.text ?? '');
-        const [word, variant] = RULING[r.verb] ?? [r.verb || 'Decided', 'outline'];
-        const it = e.item ? log.items[e.item] : null;
-        return <li key={e.id} className="px-4 py-2.5">
-          <div className="flex items-center gap-2"><Badge variant={variant}>{word}</Badge><span className="text-muted-foreground text-xs">{when(e.time)}</span></div>
-          {it?.kind === 'proposal' ? <a href={`#/p/${it.num}`} className="mt-1 line-clamp-1 text-sm font-medium [overflow-wrap:anywhere] hover:underline"><Mono className="text-muted-foreground font-normal">#{it.num}</Mono> {it.redacted ? 'Redacted' : it.title}</a>
-            : e.item ? <div className="mt-1 text-sm font-medium">{e.item}</div> : null}
-          {e.redacted ? <div className="mt-1"><Redacted note={e.redacted.note} /></div> : <p className="text-muted-foreground mt-0.5 line-clamp-2 text-sm [overflow-wrap:anywhere]">{r.said}</p>}
-        </li>;
-      })}</ul> : <Muted className="px-4 py-3">No rulings yet.</Muted>}
-    </CardContent>
-  </Card>;
-}
-
 // ---- the log and one commit ------------------------------------------------------------------------------------
 
 function CommitTable({ commits, byDay = false }: { commits: any[]; byDay?: boolean }) {
-  if (!commits.length) return <Muted>No commits yet. Each proposal that merges lands here as one commit.</Muted>;
+  if (!commits.length) return <Muted>No commits yet. Each edit lands here as one commit.</Muted>;
   return <DataTable rows={commits} href={(c) => `#/commit/${c.seq}`} columns={[
     { head: '#', num: true, className: 'w-12', cell: (c) => <Mono><A href={`#/commit/${c.seq}`}>{c.seq}</A></Mono> },
     { head: 'Why', cell: (c) => <><QuietA href={`#/commit/${c.seq}`}>{c.why.split('\n')[0]}</QuietA>
@@ -183,14 +134,14 @@ function days(commits: any[]): [string, any[]][] {
 export function LogPage() {
   const st = usePage(() => get<any[]>('log?limit=200'), []);
   return <Loaded state={st}>{(commits) => <>
-    <PageHeader title="Log" lede={<span className="text-sm">Every commit, newest first. Each is the merge of one edit proposal, and records the fingerprint of the commit before it, so the history can't be quietly changed. Open one to see every row it changed.</span>} />
+    <PageHeader title="Log" lede={<span className="text-sm">Every commit, newest first. Each is one edit, and records the fingerprint of the commit before it, so the history can't be quietly changed. Open one to see every row it changed.</span>} />
     {commits.length ? days(commits).map(([day, cs]) => <section key={day} className="mt-6 first:mt-0">
       <H3 className="mb-2 flex items-baseline gap-2 text-base">{day} <span className="text-muted-foreground text-sm font-normal">{plural(cs.length, 'commit')}</span></H3>
       <CommitTable commits={cs} byDay />
     </section>) : <CommitTable commits={commits} />}
     {commits.length
       ? <Folded label="Fingerprints"><ul className="space-y-1 font-mono text-xs break-all">{commits.map((c) => <li key={c.seq}>#{c.seq} {c.hash}</li>)}</ul></Folded>
-      : <p className="mt-3 text-sm"><A href="#/proposals?state=open">See open proposals</A></p>}
+      : null}
   </>}</Loaded>;
 }
 
@@ -205,7 +156,7 @@ export function CommitPage({ seq }: { seq: number }) {
     const body = rest.join('\n').trim();
     return <>
       <PageHeader crumbs={[{ href: '#/log', label: 'Log' }]} title={<>{title} <span className="text-muted-foreground font-normal">commit #{c.seq}</span></>}
-        lede={<span className="text-sm">{when(c.at)}{c.merged_by ? ` · merged by ${c.merged_by.name}` : ''}{c.proposal ? <> · from <A href={`#/p/${c.proposal.num}?rev=${c.proposal.rev}`}>proposal #{c.proposal.num}</A>, revision {c.proposal.rev}</> : null}{c.stamp || c.stamped_by?.length ? <> <CommitStamp stamp={c.stamp} people={c.stamped_by} /></> : null}</span>} />
+        lede={<span className="text-sm">{when(c.at)}{c.proposal ? <> · <A href={`#/edits/${c.proposal.num}`}>Edit #{c.proposal.num}</A></> : null}{c.stamp || c.stamped_by?.length ? <> <CommitStamp stamp={c.stamp} people={c.stamped_by} /></> : null}</span>} />
       {body ? <Card className="py-4"><CardContent className="px-4 whitespace-pre-wrap [overflow-wrap:anywhere]"><Linkified text={body} /></CardContent></Card> : null}
       <H2>Written by</H2>
       <p>{c.authors.map((a: any) => a.name).join(', ')}</p>
@@ -271,7 +222,7 @@ export function TablePage({ name, q }: { name: string; q: string | null }) {
     <div className="my-4 flex flex-col gap-2 sm:flex-row sm:items-center">
       <Input type="search" className="sm:max-w-sm" placeholder={`Search ${spec.name}`} value={box} onChange={(e) => onInput(e.target.value)}
         autoFocus={Boolean(q)} onFocus={(e) => { const n = e.target.value.length; e.target.setSelectionRange(n, n); }} />
-      <Button asChild variant="outline" className="sm:ml-auto"><a href={`#/t/${enc(spec.name)}/new`}>Propose a new row</a></Button>
+      <Button asChild variant="outline" className="sm:ml-auto"><a href={`#/t/${enc(spec.name)}/new`}>New row</a></Button>
     </div>
     <RowsTable spec={spec} all={all} rows={rows} t={t} none={view.q ? 'Nothing matches.' : 'No rows yet.'} />
     <p className="text-muted-foreground mt-2 text-xs">{shownWords}. Tap a column’s name to see what it means; tap a row to see every version of it.</p>
@@ -337,7 +288,7 @@ async function rowAuthors(id: string, spec: Spec, all: TableInfo[], hist: any[],
   const names: Record<string, string> = {};
   for (const h of hist) for (const a of h.authors ?? [h.by]) names[a.person] = a.name;
   for (const p of Object.values(props)) if (p) for (const x of [p.by, ...p.revisions.map((r: any) => r.by), ...p.family.map((f: any) => f.by)]) names[x.person] ??= x.name;
-  // Which change in the proposal made this row, then who wrote this column of it.
+  // Which change in the edit made this row, then who wrote this column of it.
   const colAuthor = (h: any, col: string, values: Record<string, any>): string => {
     const p = h.proposal && props[h.proposal];
     if (p) {
@@ -401,7 +352,7 @@ async function rowAuthors(id: string, spec: Spec, all: TableInfo[], hist: any[],
 }
 
 async function loadRow(id: string, v?: number) {
-  const [r, hist, links, all0, pending] = await Promise.all([get<any>(`row/${id}${v ? `?version=${v}` : ''}`), get<any[]>(`history/${id}`), get<any[]>(`links/${id}`), specs(), get<any[]>(`proposals?state=open&touches=${id}`)]);
+  const [r, hist, links, all0] = await Promise.all([get<any>(`row/${id}${v ? `?version=${v}` : ''}`), get<any[]>(`history/${id}`), get<any[]>(`links/${id}`), specs()]);
   const perVersion = await Promise.all(hist.slice(0, 30).map((h) => h.op === 'put' ? get<any>(`diff/${id}?to=${h.version}`).catch(() => null) : null));
   let all = all0;
   let spec = specOf(all, r.table);
@@ -414,7 +365,7 @@ async function loadRow(id: string, v?: number) {
   const [t] = await Promise.all([titlesFor([...pointers(sp, r.fields), ...links.map((l) => l.record), ...changedIds(d), ...perVersion.flatMap(changedIds)]),
     loadFiles([...fileRefs(sp, r.fields), ...changedFiles(d), ...perVersion.flatMap(changedFiles)])]);
   const blame = await rowAuthors(id, sp, all, hist, perVersion, r.version);
-  return { r, hist, links, pending, perVersion, spec: sp, changed, t, blame };
+  return { r, hist, links, perVersion, spec: sp, changed, t, blame };
 }
 
 // One thing with its Flag / Redact… button; the button's panel opens under it, full width.
@@ -438,16 +389,16 @@ function Fields({ spec, fields, changed, t, who, blame }: { spec: Spec; fields: 
   })}</dl>;
 }
 
-export function RowPage({ id, v }: { id: string; v?: number }) {
+export function RowPage({ id, v, saved }: { id: string; v?: number; saved?: number }) {
   const st = usePage(() => loadRow(id, v), [id, v]);
   const noVersion = /has no version/.test(st.error?.message ?? '');
   return <Loaded state={st} next={noVersion ? <A href={`#/r/${id}`}>See the row as it is now</A> : undefined}
     notFoundWords={(m) => (/has no version/.test(m) ? `that row has no version ${v}` : m)}>
-    {(data) => <Row id={id} {...data} />}
+    {(data) => <Row id={id} saved={saved} {...data} />}
   </Loaded>;
 }
 
-function Row({ id, r, hist, links, pending, perVersion, spec, changed, t, blame }: Awaited<ReturnType<typeof loadRow>> & { id: string }) {
+function Row({ id, saved, r, hist, links, perVersion, spec, changed, t, blame }: Awaited<ReturnType<typeof loadRow>> & { id: string; saved?: number }) {
   const [who, setWho] = useState<string | null>(null);
   const fieldsRef = useRef<HTMLDivElement>(null);
   const old = r.version !== r.latest;
@@ -479,17 +430,12 @@ function Row({ id, r, hist, links, pending, perVersion, spec, changed, t, blame 
       <span className="text-muted-foreground text-center text-sm">{old ? `As it was ${when(hist.find((h) => h.version === r.version)?.at ?? r.at)}` : 'As it is now'}</span>
       {old ? <Button asChild variant="outline" size="sm"><a href={`#/r/${id}${r.version + 1 === r.latest ? '' : `?v=${r.version + 1}`}`}>Version {r.version + 1} ›</a></Button> : <span />}
     </div> : null}
+    {saved !== undefined && !old ? <Notice tone="good" title="Saved">Your edit is in Mosaic: <A href={`#/edits/${saved}`}>Edit #{saved}</A>.</Notice> : null}
     {old ? <Notice>You're reading an older version. <A href={`#/r/${id}`}>See it as it is now</A>.</Notice> : null}
     {!old && !r.deleted ? <Actions>
-      <Button asChild variant="outline"><a href={`#/r/${id}/edit`}>Propose an edit</a></Button>
-      <Button asChild variant="destructive"><a href={`#/r/${id}/delete`}>Propose deleting it</a></Button>
+      <Button asChild variant="outline"><a href={`#/r/${id}/edit`}>Edit</a></Button>
+      <Button asChild variant="destructive"><a href={`#/r/${id}/delete`}>Delete…</a></Button>
     </Actions> : null}
-    {pending.length ? <Card className="my-4 gap-3 py-4">
-      <CardHeader className="px-4"><CardTitle className="text-base">{pending.length === 1 ? 'An open proposal would change this row' : `${pending.length} open proposals would change this row`}</CardTitle></CardHeader>
-      <CardContent className="px-4"><ul className="space-y-1">{pending.map((x) => <li key={x.num} className="flex flex-wrap items-center gap-x-2 gap-y-1">
-        <A href={`#/p/${x.num}`}>#{x.num} {x.title}</A> <ChecksBadge c={x.checks} /> <span className="text-muted-foreground text-sm">{x.by.name}</span>
-      </li>)}</ul></CardContent>
-    </Card> : null}
     <div ref={fieldsRef} className="mt-4 scroll-mt-20"><Fields spec={spec} fields={r.fields} changed={changed} t={t} who={who} blame={blame} /></div>
 
     <H2>Every version</H2>
@@ -506,7 +452,7 @@ function Row({ id, r, hist, links, pending, perVersion, spec, changed, t, blame 
             {redactedV.has(h.version) ? <Badge variant="destructive">Redacted</Badge> : null}
             {h.op === 'put' ? <ModControls thing={`${id}@${h.version}`} redacted={redactedV.has(h.version)} /> : null}
           </ModHost>
-          <div className="mt-1 text-sm">{h.proposal ? <><A href={`#/p/${h.proposal}`}>#{h.proposal}</A> </> : null}{h.why.split('\n')[0]}</div>
+          <div className="mt-1 text-sm">{h.proposal ? <><A href={`#/edits/${h.proposal}`}>Edit #{h.proposal}</A> </> : null}{h.why.split('\n')[0]}</div>
           {h.op === 'delete' ? <div className="text-destructive mt-1 text-sm font-medium">Deleted</div> : null}
         </div>
         {h.op !== 'delete' && dd && dd.changes.length ? <div className="border-t">
@@ -541,7 +487,7 @@ function Row({ id, r, hist, links, pending, perVersion, spec, changed, t, blame 
       <CardContent className="px-4">
         <Muted>Highlighted above. Their changes to this row:</Muted>
         <ul className="mt-2 space-y-1">{author.versions.map((x, i) => <li key={i}>
-          <A href={`#/r/${id}?v=${x.version}`}>Version {x.version}</A>{x.proposal ? <> · <A href={`#/p/${x.proposal}`}>#{x.proposal}</A></> : null} · {x.column} {x.text ? <Counts added={x.added} removed={x.removed} /> : null}
+          <A href={`#/r/${id}?v=${x.version}`}>Version {x.version}</A>{x.proposal ? <> · <A href={`#/edits/${x.proposal}`}>Edit #{x.proposal}</A></> : null} · {x.column} {x.text ? <Counts added={x.added} removed={x.removed} /> : null}
         </li>)}</ul>
       </CardContent>
     </Card> : null}

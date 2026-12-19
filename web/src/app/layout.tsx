@@ -10,8 +10,8 @@ import { api } from '@/lib/api';
 import { cn } from '@/lib/utils';
 import { useApp } from './state';
 
-const NAV = [['tables', '#/', 'Tables'], ['proposals', '#/proposals', 'Proposals'], ['log', '#/log', 'Log'], ['arbitration', '#/arbitration', 'Arbitration']] as const;
-const navOf = (p0?: string) => ({ p: 'proposals', proposals: 'proposals', propose: 'proposals', log: 'log', commit: 'log', arbitration: 'arbitration' } as Record<string, string>)[p0 ?? ''] ?? (p0 === undefined || p0 === 't' || p0 === 'r' ? 'tables' : '');
+const NAV = [['tables', '#/', 'Tables'], ['edits', '#/edits', 'Edits'], ['log', '#/log', 'Log']] as const;
+const navOf = (p0?: string) => ({ edits: 'edits', 'edit-tables': 'tables', log: 'log', commit: 'log' } as Record<string, string>)[p0 ?? ''] ?? (p0 === undefined || p0 === 't' || p0 === 'r' ? 'tables' : '');
 
 export function Layout({ children }: { children: ReactNode }) {
   const { route, mode, offline, stale, refreshFromBar } = useApp();
@@ -71,7 +71,7 @@ function AccountMenu({ onError }: { onError: (msg: string | null) => void }) {
       <DropdownMenuSeparator />
       <DropdownMenuItem asChild><a href="#/signin">Add another account</a></DropdownMenuItem>
       <DropdownMenuItem asChild><a href={`#/people/${cur.id}`}>Your page</a></DropdownMenuItem>
-      <DropdownMenuItem asChild><a href={`#/proposals?person=${cur.id}`}>My proposals</a></DropdownMenuItem>
+      <DropdownMenuItem asChild><a href={`#/edits?person=${cur.id}`}>My edits</a></DropdownMenuItem>
       <DropdownMenuItem asChild><a href="#/account">Your account</a></DropdownMenuItem>
       <DropdownMenuItem asChild><a href="#/keys">Keys for agents</a></DropdownMenuItem>
       <DropdownMenuSeparator />

@@ -62,7 +62,7 @@ export async function uploadFile(file: File): Promise<FileMeta> {
   return out;
 }
 
-// Names of rows a proposal makes, by their key ($br), so a link to one reads "Brazil (new)".
+// Names of rows an edit makes, by their key ($br), so a link to one reads "Brazil (new)".
 export const newRowNames: Record<string, string> = {};
 
 export const titleOf = (spec: Spec, fields: Record<string, any>, id: string) => {

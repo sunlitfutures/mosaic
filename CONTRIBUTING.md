@@ -4,7 +4,7 @@ There are two ways to contribute, and they go to different places.
 
 ## Data
 
-Facts, tables and columns go through Mosaic itself, not this repository. Make an account on the site, get a vouch from someone already vouched, and propose changes on the site or with the `mosaic` command line (`curl -fsSL https://mosaic.sunlitfutures.com/install | sh`). Arbitration reviews every proposal.
+Facts, tables and columns go through Mosaic itself, not this repository. Make an account on the site, get a vouch from someone already vouched, and make edits on the site or with the `mosaic` command line (`curl -fsSL https://mosaic.sunlitfutures.com/install | sh`). An edit whose checks pass goes in at once; one whose checks fail is refused with the reasons.
 
 ## Code
 

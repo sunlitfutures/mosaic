@@ -1,4 +1,4 @@
-// The command line's one-line edits (set, add, delete), uploads, reading proposals, filtering rows, keeping itself
+// The command line's one-line edits (set, add, delete), uploads, reading edits, filtering rows, keeping itself
 // current (update), and the installer's PATH line, run as people and agents run them against the real server.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -11,12 +11,16 @@ import { startDb, type TestDb } from './db.ts';
 import { startServer } from './server.ts';
 import { admin, land } from './land.ts';
 import { NEED_VOUCH, newKey, signup, vouch } from '../src/accounts.ts';
-import { merge } from '../src/proposals.ts';
+import { open } from '../src/proposals.ts';
+
+// The server runs as Mosaic runs: an edit whose checks pass goes in at once, as its author's commit, and one whose
+// checks fail is not saved (src/proposals.ts). The server copies this process's environment when it starts.
+process.env.MOSAIC_DIRECT_MERGE = '1';
 
 let t: TestDb;
 let srv: { base: string; stop: () => Promise<void> };
 let home = '';
-let veeKey = '', unoKey = '', wesKey = '', adminKey = '';
+let veeKey = '', unoKey = '', adminKey = '';
 let lawId = '', euId = '', usId = '';
 const CLI = join(process.cwd(), 'cli/mosaic.mjs');
 const VERSION = readFileSync(CLI, 'utf8').match(/^const VERSION = '([^']+)';$/m)![1]!;
@@ -51,10 +55,7 @@ before(async () => {
   const vee = await signup(t.db, { username: 'vee', name: 'Vee Example', password: 'correct horse' });
   const uno = await signup(t.db, { username: 'uno', name: 'Uno Example', password: 'correct horse' });
   await vouch(t.db, { id: admin.person, username: 'admin', name: 'Admin', admin: true }, vee.id);
-  const wes = await signup(t.db, { username: 'wes', name: 'Wes Example', password: 'correct horse' });
-  await vouch(t.db, { id: admin.person, username: 'admin', name: 'Admin', admin: true }, wes.id);
   veeKey = (await newKey(t.db, vee.id, 'test')).key;
-  wesKey = (await newKey(t.db, wes.id, 'test')).key;
   unoKey = (await newKey(t.db, uno.id, 'test')).key;
   adminKey = (await newKey(t.db, admin.person, 'test')).key;
   writeFileSync(join(home, 'ai-act.pdf'), PDF);
@@ -80,21 +81,25 @@ function mosaic(args: string[], opts: { key?: string; cli?: string; home?: strin
     p.on('close', (code) => ok({ code: code ?? -1, stdout, stderr }));
   });
 }
-const opened = (r: Run) => Number(/Opened #(\d+)/.exec(r.stdout)?.[1] ?? NaN);
-const raw = async (n: number) => JSON.parse((await mosaic(['proposal', String(n), '--changes'])).stdout).changes;
+const saved = (r: Run) => Number(/^Saved as edit #(\d+) \(commit \d+\)\.$/m.exec(r.stdout)?.[1] ?? NaN);
+const raw = async (n: number) => JSON.parse((await mosaic(['show', String(n), '--changes'])).stdout).changes;
+const version = async (id: string) => JSON.parse((await mosaic(['show', id, '--json'])).stdout).version as number;
 const filesKept = async () => (await t.admin.query('SELECT count(*)::int AS n FROM ds.files')).rows[0].n as number;
 
-test('set: typed values, a proposal on the row as it is now, with checks and a link', async () => {
+test('set: typed values, an edit of the row as it is now, in Mosaic at once', async () => {
   const r = await mosaic(['set', lawId, 'year=2025', 'binding=yes', 'signed=2024-06-13', 'summary=Rules for AI systems sold in the Union.', 'tags=AI', 'tags=risk', '-m', 'Fix the year\n\nSource: https://example.com'], { key: veeKey });
   assert.equal(r.code, 0, r.stderr);
-  assert.match(r.stdout, new RegExp(`^Opened #\\d+: ${srv.base}/#/p/\\d+\\nchecks pass\\n$`));
-  assert.deepEqual(await raw(opened(r)), [{ op: 'put', record: lawId, base: 1, fields: { year: 2025, binding: true, signed: '2024-06-13', summary: 'Rules for AI systems sold in the Union.', tags: ['AI', 'risk'] } }]);
+  assert.match(r.stdout, /^Saved as edit #\d+ \(commit \d+\)\.\n$/);
+  assert.deepEqual(await raw(saved(r)), [{ op: 'put', record: lawId, base: 1, fields: { year: 2025, binding: true, signed: '2024-06-13', summary: 'Rules for AI systems sold in the Union.', tags: ['AI', 'risk'] } }]);
+  assert.equal(await version(lawId), 2);
   // A JSON list works too, and field= clears a column that isn't required.
   const j = await mosaic(['set', lawId, 'tags=["a","b"]', 'summary=', '-m', 'Tidy', '--json'], { key: adminKey });
   assert.equal(j.code, 0, j.stderr);
   const out = JSON.parse(j.stdout);
   assert.equal(out.checks.ok, true);
+  assert.equal(typeof out.merged.commit, 'number');
   assert.deepEqual((await raw(out.num))[0].fields, { tags: ['a', 'b'], summary: null });
+  assert.equal(await version(lawId), 3);
 });
 
 test('set: mistakes are refused before anything is sent, and say what would work', async () => {
@@ -131,10 +136,9 @@ test('set and add with @path: uploads the file, and a files column keeps what th
 
   const r = await mosaic(['set', lawId, 'text=@ai-act.pdf', 'sources=@notes.md', '-m', 'Add its text and a source'], { key: adminKey });
   assert.equal(r.code, 0, r.stderr);
-  assert.match(r.stdout, /^Uploaded ai-act\.pdf: [0-9a-f]{64}\nUploaded notes\.md: [0-9a-f]{64}\nOpened #\d+/);
+  assert.match(r.stdout, /^Uploaded ai-act\.pdf: [0-9a-f]{64}\nUploaded notes\.md: [0-9a-f]{64}\nSaved as edit #\d+ \(commit \d+\)\.\n$/);
   const notes = sha(readFileSync(join(home, 'notes.md')));
-  assert.deepEqual((await raw(opened(r)))[0].fields, { text: sha(PDF), sources: [notes] });
-  await merge(t.db, admin, opened(r));
+  assert.deepEqual((await raw(saved(r)))[0].fields, { text: sha(PDF), sources: [notes] });
   // Two more files in one go, added to the one the row has.
   writeFileSync(join(home, 'a.csv'), 'a,b\n1,2\n');
   const two = await mosaic(['set', lawId, 'sources=@ai-act.pdf', 'sources=@a.csv', '-m', 'Two more sources', '--json'], { key: adminKey });
@@ -148,8 +152,9 @@ test('set and add with @path: uploads the file, and a files column keeps what th
   // add: a new row, with a file, typed values, and every required column.
   const add = await mosaic(['add', 'laws', 'name=Colorado AI Act', `where=${usId}`, 'kind=statute', 'year=2024', 'text=@ai-act.pdf', '-m', 'Add the Colorado AI Act'], { key: adminKey });
   assert.equal(add.code, 0, add.stderr);
-  assert.match(add.stdout, /checks pass/);
-  assert.deepEqual(await raw(opened(add)), [{ op: 'put', type: 'laws', fields: { name: 'Colorado AI Act', where: usId, kind: 'statute', year: 2024, text: sha(PDF) } }]);
+  assert.match(add.stdout, /Saved as edit #\d+ \(commit \d+\)\.\n$/);
+  assert.deepEqual(await raw(saved(add)), [{ op: 'put', type: 'laws', fields: { name: 'Colorado AI Act', where: usId, kind: 'statute', year: 2024, text: sha(PDF) } }]);
+  assert.equal(JSON.parse((await mosaic(['rows', 'laws', '--q', 'Colorado', '--json'])).stdout).rows.length, 1, 'the new row is in Mosaic');
   const missing = await mosaic(['add', 'laws', 'name=X', '-m', 'x'], { key: adminKey });
   assert.deepEqual([missing.code, missing.stderr], [2, 'mosaic: laws needs where, kind too\n']);
   assert.match((await mosaic(['add', 'nope', 'name=X', '-m', 'x'], { key: adminKey })).stderr, /no table "nope"; mosaic tables lists them/);
@@ -157,17 +162,25 @@ test('set and add with @path: uploads the file, and a files column keeps what th
   assert.match((await mosaic(['add', 'places', 'name=X'], { key: adminKey })).stderr, /say why with -m/);
 });
 
-test('delete: a proposal to delete a row at the version it is now', async () => {
-  const d = await mosaic(['delete', usId, '-m', 'Not a place that makes these laws'], { key: adminKey });
+test('delete: an edit that deletes a row at the version it is now; a row others link to is not saved, with why', async () => {
+  const colorado = JSON.parse((await mosaic(['rows', 'laws', '--q', 'Colorado', '--json'])).stdout).rows[0];
+  const d = await mosaic(['delete', colorado.id, '-m', 'Not one this table follows'], { key: adminKey });
   assert.equal(d.code, 0, d.stderr);
-  assert.match(d.stdout, /^Opened #\d+: .*\nchecks pass\n$/);
-  assert.deepEqual(await raw(opened(d)), [{ op: 'delete', record: usId, base: 1 }]);
-  const linked = await mosaic(['delete', euId, '-m', 'x', '--json'], { key: adminKey });
-  assert.equal(linked.code, 0, 'a proposal is kept even when its checks fail');
-  assert.equal(JSON.parse(linked.stdout).checks.ok, false);
+  assert.match(d.stdout, /^Saved as edit #\d+ \(commit \d+\)\.\n$/);
+  assert.deepEqual(await raw(saved(d)), [{ op: 'delete', record: colorado.id, base: colorado.version }]);
+  assert.equal(JSON.parse((await mosaic(['show', colorado.id, '--json'])).stdout).deleted, true);
+  // The AI Act links to the European Union, so deleting it fails its checks: nothing is saved, and the reasons say why.
+  const linked = await mosaic(['delete', euId, '-m', 'x'], { key: adminKey });
+  assert.equal(linked.code, 1);
+  assert.match(linked.stderr, /^mosaic: not saved, its checks fail:\n {2}.*can't be deleted/);
+  const lj = await mosaic(['delete', euId, '-m', 'x', '--json'], { key: adminKey });
+  assert.equal(lj.code, 1);
+  const e = JSON.parse(lj.stderr);
+  assert.deepEqual([e.status, e.detail.checks.ok, /^not saved: /.test(e.error)], [400, false, true]);
+  assert.equal(JSON.parse((await mosaic(['show', euId, '--json'])).stdout).deleted, false);
   assert.match((await mosaic(['delete', usId], { key: adminKey })).stderr, /say why with -m/);
   assert.match((await mosaic(['delete', '0000000000', '-m', 'x'], { key: adminKey })).stderr, /no row 0000000000/);
-  assert.match((await mosaic(['delete', '--help'])).stdout, /^mosaic delete <row id>: Propose deleting one row/);
+  assert.match((await mosaic(['delete', '--help'])).stdout, /^mosaic delete <row id>: Delete one row/);
 });
 
 test('upload: several files, a line each, checked here first; big ones say so on stderr', async () => {
@@ -194,41 +207,47 @@ test('upload: several files, a line each, checked here first; big ones say so on
   assert.match((await mosaic(['upload', 'a.pdf', 'b.pdf', '--name', 'x'], { key: veeKey })).stderr, /--name goes with one file/);
 });
 
-test('reading proposals: changes column by column, comments in place, revisions, suggestions, filters', async () => {
+test('reading edits: changes column by column, comments in place, old edits that were not kept, filters', async () => {
+  // The summary back as it was, so the next edit reads as a change of a few words.
+  const back = await mosaic(['set', lawId, 'summary=Rules for AI systems in the Union.', '-m', 'Put the summary back'], { key: adminKey });
+  assert.equal(back.code, 0, back.stderr);
+  const base = await version(lawId);
   const p = await mosaic(['set', lawId, 'summary=Rules for AI models placed on the market in the Union.', 'year=2026', '-m', 'Say where it applies'], { key: adminKey });
-  const n = opened(p);
+  const n = saved(p);
+  assert.ok(n > 0, p.stdout + p.stderr);
   await mosaic(['comment', String(n), 'Which', 'article?', '--change', '1', '--column', 'summary'], { key: veeKey });
   await mosaic(['comment', String(n), 'Looks right'], { key: veeKey });
   const d = await mosaic(['diff', String(n)]);
   assert.equal(d.code, 0, d.stderr);
-  assert.equal(d.stdout, `1. edit laws ${lawId} "AI Act", read at version 2\n   year: [-2024-] -> {+2026+}\n   summary: Rules for AI [-systems-]{+models+} {+placed on the market +}in the Union.\n`);
+  assert.equal(d.stdout, `1. edit laws ${lawId} "AI Act", read at version ${base}\n   year: [-2025-] -> {+2026+}\n   summary: Rules for AI [-systems-]{+models+} {+placed on the market +}in the Union.\n`);
   assert.equal(JSON.parse((await mosaic(['diff', String(n), '--json'])).stdout)[0].op, 'put');
 
-  const cf = JSON.parse((await mosaic(['proposal', String(n), '--changes'])).stdout);
-  cf.changes[0].fields.year = 2027;
-  writeFileSync(join(home, 'rev.json'), JSON.stringify(cf));
-  await mosaic(['edit', String(n), '--file', 'rev.json'], { key: adminKey });
-  const s = await mosaic(['suggest', String(n), '--file', 'rev.json', '-m', 'Same, from Wes'], { key: wesKey });
-  assert.equal(s.code, 0, s.stderr);
-  const shown = await mosaic(['proposal', String(n)]);
-  assert.match(shown.stdout, /\n {5}summary: Rules for AI \[-systems-\]\{\+models\+\} \{\+placed on the market \+\}in the Union\.\n {7}> Vee Example, [^\n]* \(on revision 1\): Which article\?\n/);
-  assert.match(shown.stdout, /year: \[-2024-\] -> \{\+2027\+\}/);
-  assert.match(shown.stdout, /\nComments:\n {2}Vee Example, [^\n]*: Looks right\n/);
-  assert.match(shown.stdout, /\nRevisions:\n {2}\* 2 {2}[^\n]*Admin {2}1 change: Say where it applies\n {4}1 {2}/);
-  assert.match(shown.stdout, new RegExp(`\\nSuggestions:\\n {2}#${n + 1} open, checks pass, Wes Example: Same, from Wes\\n`));
-  assert.match((await mosaic(['proposal', String(n), '--rev', '1'])).stdout, /Revision 1 of 2\.[\s\S]*year: \[-2024-\] -> \{\+2026\+\}[\s\S]*> Vee Example, [^\n]*: Which article\?/);
+  const shown = await mosaic(['show', String(n)]);
+  assert.equal(shown.code, 0, shown.stderr);
+  assert.match(shown.stdout, new RegExp(`^#${n} Say where it applies\nSaved as commit \\d+ on [^\n]+\\. By Admin\\.\n\nMessage:\n {2}Say where it applies\n\nChanges:\n`));
+  assert.match(shown.stdout, /\n {5}summary: Rules for AI \[-systems-\]\{\+models\+\} \{\+placed on the market \+\}in the Union\.\n {7}> Vee Example, [^\n]*: Which article\?\n/);
+  assert.match(shown.stdout, /year: \[-2025-\] -> \{\+2026\+\}/);
+  assert.match(shown.stdout, /\nComments:\n {2}Vee Example, [^\n]*: Looks right\n$/);
+  assert.doesNotMatch(shown.stdout, /Revisions:|Suggestions:|checks/);
+
+  // An edit from before every edit went straight in, that never did, says it was not kept.
+  const old = await open(t.db, admin, { message: 'Add Atlantis', changes: [{ op: 'put', type: 'places', fields: { name: 'Atlantis' } }] }, { noWait: true });
+  const was = await mosaic(['show', String(old.num)]);
+  assert.match(was.stdout, new RegExp(`^#${old.num} Add Atlantis\nNot kept\\. By Admin\\.\n`));
+  assert.match((await mosaic(['edits', '--by', 'admin', '--limit', '2'])).stdout, new RegExp(`^#${old.num} +not kept +Add Atlantis +Admin +just now +0 comments\n#${n} +saved +Say where it applies +Admin +just now +2 comments\n$`));
+  assert.deepEqual(JSON.parse((await mosaic(['edits', '--state', 'not-kept', '--json'])).stdout).map((x: any) => x.num), [old.num]);
+  assert.ok(!JSON.parse((await mosaic(['edits', '--state', 'saved', '--json'])).stdout).some((x: any) => x.num === old.num));
+  assert.match((await mosaic(['edits', '--state', 'pending'])).stderr, /--state is saved or not-kept/);
 
   // The list: one line each with what matters, and filters on the server.
-  const l = await mosaic(['proposals', '--by', 'wes']);
+  const l = await mosaic(['edits', '--by', 'vee']);
   assert.equal(l.code, 0, l.stderr);
-  assert.match(l.stdout, new RegExp(`^#${n + 1} +open, waiting for Arbitration +checks pass +\\(suggests changes to #${n}\\) Same, from Wes +Wes Example +just now +0 comments$`, 'm'));
-  assert.equal(l.stdout.includes('Admin'), false);
-  assert.match((await mosaic(['proposals', '--by', 'admin', '--limit', '1'])).stdout, new RegExp(`^#${n} +open +checks pass +Say where it applies +Admin +just now +2 comments\\n$`));
-  const places = await mosaic(['proposals', '--table', 'places', '--json']);
+  assert.match(l.stdout, /^#\d+ +saved +Fix the year +Vee Example +\S[^\n]* +0 comments\n$/);
+  const places = await mosaic(['edits', '--table', 'places', '--json']);
   const nums = JSON.parse(places.stdout).map((x: any) => x.num);
-  assert.ok(nums.length >= 2 && !nums.includes(n), 'only proposals that touch places or its rows');
-  assert.match((await mosaic(['proposals', '--by', 'nobody'])).stderr, /no account @nobody/);
-  assert.match((await mosaic(['proposals', '--table', 'nope'])).stderr, /no table "nope"/);
+  assert.ok(nums.length >= 2 && nums.includes(old.num) && !nums.includes(n), 'only edits that touch places or its rows');
+  assert.match((await mosaic(['edits', '--by', 'nobody'])).stderr, /no account @nobody/);
+  assert.match((await mosaic(['edits', '--table', 'nope'])).stderr, /no table "nope"/);
 });
 
 test('rows: filters, sort, fields and formats; search in one table', async () => {

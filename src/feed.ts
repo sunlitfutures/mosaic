@@ -1,4 +1,4 @@
-// The feed of what happens to proposals, flags and redactions (docs/arbitration.md, "Learning of new work"). It is
+// The feed of what happens to proposals, flags and redactions (docs/redaction.md). It is
 // read from the event log (sql/04-events.sql), which keeps every write in order, so a reader that drops off picks up
 // where it left off by the last id it saw. GET /api/feed?after=<id> answers a page of it as JSON; GET /api/watch
 // streams it as server-sent events, one per write; `mosaic watch --json` prints one line per event.

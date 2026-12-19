@@ -1,4 +1,4 @@
-// Arbitration (docs/arbitration.md): flags, redactions and their undoing, the queue and the feed, through the real
+// Flags and redactions (docs/redaction.md): flags, redactions and their undoing, the queue and the feed, through the real
 // server, as the page and the command line use them. A redaction must hide what it hides on every read path, leave the
 // chain verifying, and keep everything it hides in the record.
 import { test, before, after } from 'node:test';
@@ -17,8 +17,8 @@ let vee: Account, wes: Account, uno: Account;
 let A: Client, V: Client, W: Client, U: Client;
 let lawId = '', placeId = '', pdf = '';
 const SECRET = 'Ada Lovelace lives at 12 Hidden Lane';
-const NOTE = 'Redacted by Arbitration: A private person’s home address';
-const adminAcct: Account = { id: admin.person, username: 'admin', name: 'Arbitration', admin: true };
+const NOTE = 'Redacted by Admin: A private person’s home address';
+const adminAcct: Account = { id: admin.person, username: 'admin', name: 'Admin', admin: true };
 const PDF = Buffer.from('%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n%%EOF\n');
 const sha = (b: Buffer) => createHash('sha256').update(b).digest('hex');
 const fast = { noWait: true };
@@ -26,8 +26,6 @@ const vActor = () => ({ person: vee.id, name: vee.name });
 
 before(async () => {
   t = await startDb();
-  // The admin account is Arbitration (sql/12-arbitration.sql renames it on a real database).
-  await t.admin.query("UPDATE acct.accounts SET name = 'Arbitration' WHERE id = $1", [admin.person]);
   srv = await startServer(t.url);
   const w = await land(t.db, admin, 'Start places and laws', [
     { op: 'type_add', name: 'places', description: 'A country, state or other place that makes its own laws', fields: [
@@ -106,7 +104,7 @@ test('dismissing a flag: the admin account only, with a reason, once', async () 
   const d = await api(A, `flags/${f.id}/dismiss`, { reason: 'It is the published text of a public law' });
   assert.equal(d.status, 200, JSON.stringify(d.out));
   assert.equal(d.out.state, 'dismissed');
-  assert.deepEqual([d.out.decision.kind, d.out.decision.by, d.out.decision.reason], ['dismissed', 'Arbitration', 'It is the published text of a public law']);
+  assert.deepEqual([d.out.decision.kind, d.out.decision.by, d.out.decision.reason], ['dismissed', 'Admin', 'It is the published text of a public law']);
   assert.equal((await api(A, `flags/${f.id}/dismiss`, { reason: 'Again' })).status, 409);
   assert.equal((await api(A, 'flags/9999/dismiss', { reason: 'Nothing' })).status, 404);
   // The flagger sees what was decided.
@@ -118,7 +116,7 @@ test('dismissing a flag: the admin account only, with a reason, once', async () 
   await assert.rejects(t.admin.query('UPDATE arb.flag_decisions SET reason = $1', ['rewritten']), /append-only/);
 });
 
-test('the queue: open proposals Arbitration has not acted on, until a new revision, and open flags', async () => {
+test('the queue: open proposals Admin has not acted on, until a new revision, and open flags', async () => {
   const q0 = await api(A, 'queue');
   assert.equal(q0.status, 200);
   assert.deepEqual(Object.keys(q0.out).sort(), ['at', 'flags', 'proposals']);
@@ -131,7 +129,7 @@ test('the queue: open proposals Arbitration has not acted on, until a new revisi
   assert.deepEqual([item.rev, item.title, item.checks.ok, item.parent], [1, 'Name the place', true, null]);
   assert.equal((await api(null, `proposal/${num}`)).out.waiting, true);
   assert.equal((await api(null, 'proposals?state=open')).out.find((p: { num: number }) => p.num === num).waiting, true);
-  // Arbitration comments: no longer waiting. Someone else's comment changes nothing.
+  // Admin comments: no longer waiting. Someone else's comment changes nothing.
   await api(V, `proposal/${num}/comment`, { body: 'Is that its official name?' });
   assert.ok(await inQueue());
   assert.equal((await api(A, `proposal/${num}/comment`, { body: 'Its official name is the European Union; please keep it.' })).status, 200);
@@ -140,22 +138,22 @@ test('the queue: open proposals Arbitration has not acted on, until a new revisi
   // A new revision puts it back.
   assert.equal((await api(W, `proposal/${num}/revise`, { message: 'Name the place, officially', changes: [{ op: 'put', record: placeId, base: 1, fields: { name: 'European Union (EU)' } }] })).status, 200);
   assert.equal((await inQueue()).rev, 2);
-  // Arbitration stacks a suggestion on it: acted on.
+  // Admin stacks a suggestion on it: acted on.
   const s = await api(A, 'proposals', { message: 'Keep its name as it is', changes: [{ op: 'put', record: placeId, base: 1, fields: { name: 'European Union' } }], parent: num });
   assert.equal(s.status, 200, JSON.stringify(s.out));
   assert.equal(await inQueue(), undefined);
-  // Arbitration's own suggestion is never waiting; it accepts it, and the revision it makes is Arbitration's.
+  // Admin's own suggestion is never waiting; it accepts it, and the revision it makes is Admin's.
   assert.equal((await api(A, 'queue')).out.proposals.some((p: { num: number }) => p.num === s.out.num), false);
   const acc = await api(A, `proposal/${s.out.num}/accept`, {});
   assert.equal(acc.status, 200);
   const p = (await api(null, `proposal/${num}`)).out;
-  assert.deepEqual([p.latest_rev, p.revisions.at(-1).by.name, p.revisions.at(-1).admin, p.waiting], [3, 'Arbitration', true, false]);
+  assert.deepEqual([p.latest_rev, p.revisions.at(-1).by.name, p.revisions.at(-1).admin, p.waiting], [3, 'Admin', true, false]);
   // Merge with a note: kept as the merge's reason, shown with it. The commit keeps the proposal's own message.
   const m = await api(A, `proposal/${num}/merge`, { message: 'Checked against the EU’s own site' });
   assert.equal(m.status, 200, JSON.stringify(m.out));
   assert.equal(m.out.message, 'Checked against the EU’s own site');
   const after = (await api(null, `proposal/${num}`)).out;
-  assert.deepEqual([after.outcome.kind, after.outcome.by.name, after.outcome.admin, after.outcome.reason], ['merged', 'Arbitration', true, 'Checked against the EU’s own site']);
+  assert.deepEqual([after.outcome.kind, after.outcome.by.name, after.outcome.admin, after.outcome.reason], ['merged', 'Admin', true, 'Checked against the EU’s own site']);
   assert.equal((await api(null, `commit/${m.out.commit.seq}`)).out.message, 'Keep its name as it is');
   // Open flags are in the queue, oldest first, until decided.
   const flagsNow = (await api(A, 'queue')).out.flags;
@@ -221,7 +219,7 @@ test('redacting a row version hides its values on every read path, keeps the cha
     assert.match(all, new RegExp(NOTE));
   }
   const row = (await api(null, `row/${lawId}`)).out;
-  assert.deepEqual(row.fields.summary, { redacted: true, redaction: r.out.id, note: NOTE, reason: 'A private person’s home address', by: 'Arbitration' });
+  assert.deepEqual(row.fields.summary, { redacted: true, redaction: r.out.id, note: NOTE, reason: 'A private person’s home address', by: 'Admin' });
   assert.equal(row.fields.name, 'Artificial Intelligence Act', 'what it did not hide still shows');
   assert.deepEqual(row.redactions.map((x: { thing: string; note: string }) => [x.thing, x.note]), [[`${lawId}@2`, NOTE]]);
   assert.equal((await api(null, `rows?table=laws&q=${encodeURIComponent('Hidden Lane')}`)).out.total, 0);
@@ -315,9 +313,9 @@ test('redacting a comment and a file', async () => {
   assert.equal(r.status, 200, JSON.stringify(r.out));
   const got = await fetch(`${srv.base}/api/files/${pdf}`);
   assert.equal(got.status, 451);
-  assert.deepEqual((await got.json()).error, 'Redacted by Arbitration: Not the law it claims to be');
+  assert.deepEqual((await got.json()).error, 'Redacted by Admin: Not the law it claims to be');
   const info = (await api(null, `files?ids=${pdf}`)).out[pdf];
-  assert.equal(info.name, 'Redacted by Arbitration: Not the law it claims to be');
+  assert.equal(info.name, 'Redacted by Admin: Not the law it claims to be');
   assert.equal(info.redacted.reason, 'Not the law it claims to be');
   assert.equal((await api(A, 'redactions/undo', { thing: `file:${pdf}`, reason: 'It is the law after all' })).status, 200);
   assert.equal((await fetch(`${srv.base}/api/files/${pdf}`)).status, 200);
@@ -344,7 +342,7 @@ test('the feed: what happened, in order, resumable by id, never with content; fl
   assert.deepEqual([p.proposal, p.rev, p.parent, p.by.name], [num, 1, null, 'Fay Example']);
   assert.deepEqual([c.proposal, c.rev, typeof c.comment], [num, 1, 'number']);
   assert.deepEqual([f.thing, typeof f.flag], [`#${num}`, 'number']);
-  assert.deepEqual([r.thing, typeof r.redaction, r.by.name], [`#${num}`, 'number', 'Arbitration']);
+  assert.deepEqual([r.thing, typeof r.redaction, r.by.name], [`#${num}`, 'number', 'Admin']);
   assert.doesNotMatch(JSON.stringify(adm), /Hidden Lane|private person/);
   assert.ok(adm.last >= r.id);
   // Resuming after an event gives only what came after it.
