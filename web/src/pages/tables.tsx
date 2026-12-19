@@ -23,92 +23,90 @@ const enc = encodeURIComponent;
 // ---- home ---------------------------------------------------------------------------------------------------
 
 export function Home() {
-  const st = usePage(() => Promise.all([specs(true), get<any[]>('log?limit=6')]), []);
+  const st = usePage(() => Promise.all([specs(true), get<any[]>('log?limit=8')]), []);
   return <Loaded state={st}>{([all, commits]) => {
     const rows = all.reduce((n, t) => n + (t.rows ?? 0), 0);
-    const cols = all.reduce((n, t) => n + t.spec.fields.length, 0);
+    const facts = [plural(all.length, 'table'), plural(rows, 'row'), plural(commits[0]?.seq ?? 0, 'commit'), commits[0] ? `last edit ${when(commits[0].at)}` : ''].filter(Boolean);
     return <>
-      <p className="text-muted-foreground mb-5 max-w-3xl">Mosaic is an open set of facts, kept in tables. Anyone vouched can edit it. An edit goes in as soon as its checks pass, and nothing is ever erased.</p>
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-        <Stat label="Tables" value={all.length} sub={plural(cols, 'column')} href="#/" />
-        <Stat label="Rows" value={rows} sub="across all tables" href={all[0] ? `#/t/${enc(all[0].name)}` : '#/'} />
-        <Stat label="Commits" value={commits[0]?.seq ?? 0} sub={commits[0] ? `last ${when(commits[0].at)}` : 'none yet'} href="#/log" />
-      </div>
+      <section className="border-b pb-6">
+        <h1 className="text-[32px] leading-[1.15] sm:text-[40px]">An open record of facts</h1>
+        <p className="text-muted-foreground mt-3 max-w-2xl text-[16px] leading-relaxed">Mosaic keeps facts in tables anyone vouched can edit. Every change says who made it and why, every version is kept, and nothing is ever erased.</p>
+        <p className="text-muted-foreground mt-4 text-[13px] tabular-nums">{facts.join(' · ')}</p>
+      </section>
 
-      <div className="mt-8 mb-3 flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
-        <h2 className="text-lg font-semibold tracking-tight">Tables</h2>
-        <QuietA href="#/edit-tables" className="text-muted-foreground text-sm">Change tables</QuietA>
-      </div>
-      {all.length
-        ? <div className="grid gap-4">{all.map((t) => <TableOverview key={t.id} t={t} all={all} />)}</div>
-        : <EmptyState>No tables yet. <A href="#/edit-tables">Make the first one</A>.</EmptyState>}
+      <ul className="grid gap-x-8 gap-y-4 border-b py-5 text-sm sm:grid-cols-3">
+        <Principle title="Signed">Each edit names its author and gives a reason, in their own words.</Principle>
+        <Principle title="Kept">Old versions stay readable. A row's page shows every version of it.</Principle>
+        <Principle title="Checked">An edit goes in only when its checks pass. Each commit carries the fingerprint of the one before.</Principle>
+      </ul>
 
-      <Card className="mt-8 gap-0 py-0">
-        <CardHeader className="border-b px-4 py-3 [.border-b]:pb-3"><CardTitle>Latest commits</CardTitle><CardAction className="self-center"><QuietA href="#/log" className="text-muted-foreground text-sm">The whole log</QuietA></CardAction></CardHeader>
-        <CardContent className="px-0">
-          {commits.length ? <ul className="divide-y">{commits.map((c) => <li key={c.seq}><a href={`#/commit/${c.seq}`} className="hover:bg-muted/50 block px-4 py-2.5">
-            <div className="flex gap-2"><Mono className="text-muted-foreground shrink-0 pt-px">#{c.seq}</Mono><span className="line-clamp-2 min-w-0 text-sm [overflow-wrap:anywhere]">{c.why.split('\n')[0]}</span></div>
-            <div className="text-muted-foreground mt-1 flex flex-wrap items-center gap-x-1.5 pl-7 text-xs">
-              <span>{(c.authors ?? [c.by]).map((a: any) => a.name).join(', ')}</span><span>·</span><span>{when(c.at)}</span><span>·</span>
-              <span>{c.kind === 'schema' ? plural(c.tables || 1, 'table') + ' changed' : plural(c.rows ?? 0, 'row')}</span>
+      <div className="mt-8 grid items-start gap-x-10 gap-y-10 lg:grid-cols-[minmax(0,1fr)_320px]">
+        <section className="min-w-0">
+          <div className="mb-3 flex items-baseline justify-between gap-4 border-b pb-1.5">
+            <h2 className="text-[22px] leading-tight">Tables</h2>
+            <QuietA href="#/edit-tables" className="text-muted-foreground text-sm">Change tables</QuietA>
+          </div>
+          {all.length
+            ? <ul className="divide-y">{all.map((t) => <TableItem key={t.id} t={t} />)}</ul>
+            : <EmptyState>No tables yet. <A href="#/edit-tables">Make the first one</A>.</EmptyState>}
+        </section>
+
+        <aside className="min-w-0">
+          <div className="mb-3 flex items-baseline justify-between gap-4 border-b pb-1.5">
+            <h2 className="text-[22px] leading-tight">Recent changes</h2>
+            <QuietA href="#/log" className="text-muted-foreground text-sm">Full log</QuietA>
+          </div>
+          {commits.length ? <ol className="space-y-4">{commits.map((c) => <li key={c.seq} className="text-sm">
+            <a href={`#/commit/${c.seq}`} className="hover:underline line-clamp-2 [overflow-wrap:anywhere]">{c.why.split('\n')[0]}</a>
+            <div className="text-muted-foreground mt-0.5 flex flex-wrap gap-x-1.5 text-xs">
+              <span>{(c.authors ?? [c.by]).map((x: any) => x.name).join(', ')}</span><span>·</span><span>{when(c.at)}</span><span>·</span><Mono className="text-xs">#{c.seq}</Mono>
             </div>
-          </a></li>)}</ul> : <Muted className="px-4 py-3">No commits yet. Each edit lands here as one commit.</Muted>}
-        </CardContent>
-      </Card>
+          </li>)}</ol> : <Muted>No changes yet. Each edit lands here as one commit.</Muted>}
+        </aside>
+      </div>
     </>;
   }}</Loaded>;
 }
 
-function Stat({ label, value, sub, href }: { label: string; value: number; sub: ReactNode; href: string }) {
-  return <a href={href} className="bg-card text-card-foreground hover:bg-muted/50 rounded-xl border px-4 py-3 shadow-sm">
-    <div className="text-muted-foreground text-xs font-medium">{label}</div>
-    <div className="mt-0.5 text-2xl font-semibold tabular-nums tracking-tight">{value.toLocaleString()}</div>
-    <div className="text-muted-foreground truncate text-xs">{sub}</div>
-  </a>;
+function Principle({ title, children }: { title: string; children: ReactNode }) {
+  return <li><div className="font-semibold">{title}</div><div className="text-muted-foreground mt-0.5">{children}</div></li>;
 }
 
-// One table at a glance: what it holds, how many rows, and every column with its kind and meaning.
-function TableOverview({ t, all }: { t: TableInfo; all: TableInfo[] }) {
+// One table in the home list: its name, what it holds, its columns by name, and how many rows.
+function TableItem({ t }: { t: TableInfo }) {
   const href = `#/t/${enc(t.name)}`;
-  const MAX = 8;
   const fields = t.spec.fields;
-  return <Card className="gap-0 py-0">
-    <CardHeader className="border-b px-4 py-3 [.border-b]:pb-3">
-      <CardTitle className="text-base"><A href={href}>{t.name}</A></CardTitle>
-      {t.description ? <CardDescription>{t.description}</CardDescription> : null}
-      <CardAction className="text-muted-foreground text-right text-sm tabular-nums"><span className="text-foreground font-medium">{(t.rows ?? 0).toLocaleString()}</span> {t.rows === 1 ? 'row' : 'rows'}<div className="text-xs">version {t.version}</div></CardAction>
-    </CardHeader>
-    <CardContent className="px-0">
-      <Table>
-        <TableHeader><TableRow className="hover:bg-transparent">
-          <TableHead className="text-muted-foreground h-8 pl-4 text-xs sm:w-48">Column</TableHead>
-          <TableHead className="text-muted-foreground h-8 text-xs sm:w-40">Kind</TableHead>
-          <TableHead className="text-muted-foreground hidden h-8 pr-4 text-xs sm:table-cell">What it means</TableHead>
-        </TableRow></TableHeader>
-        <TableBody>{fields.slice(0, MAX).map((f) => <TableRow key={f.name} className="hover:bg-transparent">
-          <TableCell className="py-1.5 pl-4 align-top font-medium whitespace-normal">{f.name}{f.required ? <span className="text-muted-foreground" title="required"> *</span> : null}
-            {f.description ? <div className="text-muted-foreground text-xs font-normal sm:hidden">{f.description}</div> : null}</TableCell>
-          <TableCell className="text-muted-foreground py-1.5 align-top text-xs whitespace-normal">{kindOf(f, all)}{f.options?.length ? <div>{f.options.join(' · ')}</div> : null}</TableCell>
-          <TableCell className="text-muted-foreground hidden py-1.5 pr-4 align-top whitespace-normal sm:table-cell">{f.description}</TableCell>
-        </TableRow>)}</TableBody>
-      </Table>
-      {fields.length > MAX ? <div className="border-t px-4 py-2 text-sm"><A href={href}>{plural(fields.length - MAX, 'more column')}</A></div> : null}
-    </CardContent>
-  </Card>;
+  const MAX = 6;
+  return <li className="py-4 first:pt-1">
+    <div className="flex items-baseline justify-between gap-4">
+      <A href={href} className="text-[17px] font-semibold">{t.name}</A>
+      <span className="text-muted-foreground shrink-0 text-[13px] tabular-nums">{plural(t.rows ?? 0, 'row')}</span>
+    </div>
+    {t.description ? <p className="text-muted-foreground mt-1 line-clamp-2">{t.description}</p> : null}
+    <div className="mt-2 flex flex-wrap gap-1.5">
+      {fields.slice(0, MAX).map((f) => <Mono key={f.name} className="bg-muted rounded border px-1.5 py-px text-[12px]">{f.name}</Mono>)}
+      {fields.length > MAX ? <span className="text-muted-foreground text-[12px] leading-5">+{fields.length - MAX} more</span> : null}
+    </div>
+  </li>;
 }
 
 // ---- the log and one commit ------------------------------------------------------------------------------------
 
 function CommitTable({ commits, byDay = false }: { commits: any[]; byDay?: boolean }) {
   if (!commits.length) return <Muted>No commits yet. Each edit lands here as one commit.</Muted>;
-  return <DataTable rows={commits} href={(c) => `#/commit/${c.seq}`} columns={[
-    { head: '#', num: true, className: 'w-12', cell: (c) => <Mono><A href={`#/commit/${c.seq}`}>{c.seq}</A></Mono> },
-    { head: 'Why', cell: (c) => <><QuietA href={`#/commit/${c.seq}`}>{c.why.split('\n')[0]}</QuietA>
-      <div className="text-muted-foreground mt-0.5 text-[13px]">{[c.tables ? plural(c.tables, 'table') : '', c.rows ? plural(c.rows, 'row') : ''].filter(Boolean).join(' · ')}
-        <span className="sm:hidden">{c.tables || c.rows ? ' · ' : ''}{(c.authors ?? [c.by]).map((a: any) => a.name).join(', ')} · {byDay ? clock(c.at) : when(c.at)}</span></div></> },
-    { head: 'Who', hideNarrow: true, cell: (c) => (c.authors ?? [c.by]).map((a: any) => a.name).join(', ') },
-    { head: 'When', hideNarrow: true, className: 'text-muted-foreground whitespace-nowrap', cell: (c) => byDay ? clock(c.at) : when(c.at) },
-  ]} />;
+  return <ul className="divide-y overflow-hidden rounded-md border">{commits.map((c) => {
+    const what = [c.tables ? plural(c.tables, 'table') : '', c.rows ? plural(c.rows, 'row') : ''].filter(Boolean).join(' · ');
+    return <li key={c.seq} className="hover:bg-muted/60 flex items-start gap-4 px-4 py-3">
+      <div className="min-w-0 flex-1">
+        <a href={`#/commit/${c.seq}`} className="font-medium [overflow-wrap:anywhere] hover:text-link hover:underline">{c.why.split('\n')[0]}</a>
+        <div className="text-muted-foreground mt-1 flex flex-wrap gap-x-1.5 text-[13px]">
+          <span className="text-foreground">{(c.authors ?? [c.by]).map((a: any) => a.name).join(', ')}</span>
+          <span>committed {byDay ? clock(c.at) : when(c.at)}</span>{what ? <><span>·</span><span>{what}</span></> : null}
+        </div>
+      </div>
+      <a href={`#/commit/${c.seq}`} className="text-muted-foreground hover:text-link shrink-0 rounded border px-2 py-0.5 font-mono text-[12px]">#{c.seq}</a>
+    </li>;
+  })}</ul>;
 }
 
 function Folded({ label, children }: { label: ReactNode; children: ReactNode }) {
@@ -134,9 +132,9 @@ function days(commits: any[]): [string, any[]][] {
 export function LogPage() {
   const st = usePage(() => get<any[]>('log?limit=200'), []);
   return <Loaded state={st}>{(commits) => <>
-    <PageHeader title="Log" lede={<span className="text-sm">Every commit, newest first. Each is one edit, and records the fingerprint of the commit before it, so the history can't be quietly changed. Open one to see every row it changed.</span>} />
-    {commits.length ? days(commits).map(([day, cs]) => <section key={day} className="mt-6 first:mt-0">
-      <H3 className="mb-2 flex items-baseline gap-2 text-base">{day} <span className="text-muted-foreground text-sm font-normal">{plural(cs.length, 'commit')}</span></H3>
+    <PageHeader title="Log" lede={<span>Every commit, newest first. Each is one edit, and records the fingerprint of the commit before it, so the history can't be quietly changed. Open one to see every row it changed.</span>} />
+    {commits.length ? days(commits).map(([day, cs]) => <section key={day} className="mt-8 first:mt-0">
+      <h3 className="text-muted-foreground mb-2 flex items-baseline gap-2 text-sm font-semibold">{day} <span className="font-normal">· {plural(cs.length, 'commit')}</span></h3>
       <CommitTable commits={cs} byDay />
     </section>) : <CommitTable commits={commits} />}
     {commits.length
@@ -250,7 +248,7 @@ function RowsTable({ spec, all, rows, t, none }: { spec: Spec; all: TableInfo[];
             onClick={(e) => { if (!(e.target as Element).closest('a, button, input, textarea, select, summary')) location.hash = `#/r/${r.id}`; }}>
             {spec.fields.map((f, i) => <TableCell key={f.name} className={cn('max-w-[22rem] min-w-[6rem] align-top whitespace-normal [overflow-wrap:anywhere]', isNum(f) && 'text-right', f.datatype === 'url' && 'max-w-[16rem] truncate whitespace-nowrap', i === 0 && first)}>
               {i === 0 && f.datatype !== 'file' && f.datatype !== 'files'
-                ? <a className="font-medium text-primary underline underline-offset-4" href={`#/r/${r.id}`}><Value f={f} v={r.fields[f.name]} t={t} /></a>
+                ? <a className="text-link underline-offset-2 hover:underline" href={`#/r/${r.id}`}><Value f={f} v={r.fields[f.name]} t={t} /></a>
                 : <Value f={f} v={r.fields[f.name]} t={t} />}
             </TableCell>)}
             <TableCell className="text-muted-foreground w-16 text-right align-top"><Mono>v{r.version}</Mono></TableCell>
