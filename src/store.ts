@@ -6,7 +6,7 @@
 //     The app needs s3:PutObject and s3:GetObject on <bucket>/files/*.
 //   A folder otherwise: MOSAIC_FILES_DIR, by default ./data/files, for trying it locally and for tests.
 import { createHash, createHmac } from 'node:crypto';
-import { createReadStream, existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
+import { createReadStream, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { Readable } from 'node:stream';
 import { MosaicError } from './errors.ts';
@@ -91,6 +91,13 @@ export function s3Store(bucket: string, env: NodeJS.ProcessEnv = process.env): S
   async function credentials(): Promise<Creds> {
     if (env.AWS_ACCESS_KEY_ID && env.AWS_SECRET_ACCESS_KEY) return { id: env.AWS_ACCESS_KEY_ID, secret: env.AWS_SECRET_ACCESS_KEY, token: env.AWS_SESSION_TOKEN || undefined, until: Infinity };
     if (creds && creds.until - Date.now() > 5 * 60_000) return creds;
+    // On the server: keys for the container's own role, which root renews every 15 minutes (hub repo,
+    // ops/mosaic/creds.sh). The container can't reach the instance's role.
+    if (env.MOSAIC_AWS_CREDS_FILE) {
+      const c = JSON.parse(readFileSync(env.MOSAIC_AWS_CREDS_FILE, 'utf8')) as { AccessKeyId: string; SecretAccessKey: string; SessionToken: string; Expiration: string };
+      creds = { id: c.AccessKeyId, secret: c.SecretAccessKey, token: c.SessionToken, until: Date.parse(c.Expiration) };
+      return creds;
+    }
     const role = (await imds('/latest/meta-data/iam/security-credentials/')).split('\n')[0]!.trim();
     const c = JSON.parse(await imds(`/latest/meta-data/iam/security-credentials/${role}`)) as { AccessKeyId: string; SecretAccessKey: string; Token: string; Expiration: string };
     creds = { id: c.AccessKeyId, secret: c.SecretAccessKey, token: c.Token, until: Date.parse(c.Expiration) };
