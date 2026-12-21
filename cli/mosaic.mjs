@@ -13,7 +13,7 @@ import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
-const VERSION = '0.7.0';
+const VERSION = '0.7.1';
 const DEFAULT_URL = 'https://mosaic.sunlitfutures.com';
 // An edit went into Mosaic (the API calls it merged), or it never did: its older states all read as not kept.
 const STATES = ['open', 'merged', 'accepted', 'rejected', 'withdrawn', 'declined', 'closed'];
@@ -275,6 +275,14 @@ const stampFile = (account) => join(dirname(configFile()), `stamp-${account}.pem
 // ---- verify: the whole record checked offline (README.md, "Stamps") -------------------------------------------
 
 const SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
+/**
+ * Mosaic's stamp keys (GET /api/stamps/key) that may sign a new command line. An update installs only when it comes
+ * from DEFAULT_URL over https and one of these signed its exact bytes. A new stamp key goes here, in a release signed
+ * by the old one, before the server starts using it.
+ */
+const UPDATE_KEYS = process.env.MOSAIC_TEST_UPDATE_KEY ? [process.env.MOSAIC_TEST_UPDATE_KEY] : ['3Bnue1jGlFtasxwHulJtpUWmnnPs9+0tOYmq7g9Lqy0='];
+// The tests point updates at their own server and its throwaway key; nothing else sets these.
+const UPDATE_URL = process.env.MOSAIC_TEST_UPDATE_URL || DEFAULT_URL;
 /** Whether sig (base64) is the Ed25519 signature of text by the raw public key (base64). */
 function sigOk(publicKey, text, sig) {
   try {
@@ -1607,7 +1615,7 @@ function updateCheck(ctx) {
       if (!(typeof v === 'string' && /^\d+\.\d+\.\d+$/.test(v) && newer(v, VERSION))) return null;
       const hint = `mosaic ${v} is out (you have ${VERSION}): run mosaic update`;
       // Update itself, unless told not to or run from a copy of the repository. A failed update only says so.
-      if (process.env.MOSAIC_NO_UPDATE === '1' || fromRepo()) return hint;
+      if (process.env.MOSAIC_NO_UPDATE === '1' || fromRepo() || ctx.url !== UPDATE_URL) return hint;
       return { pending: install(ctx).then((r) => (r.updated ? `Updated mosaic to ${r.to}` : null), () => hint) };
     } catch {
       note(null);
@@ -1637,13 +1645,21 @@ async function update(ctx) {
 /** Put the newest command line in place of this file, in one step, once it parses and runs. Throws Fail and changes nothing when it can't. */
 async function install(ctx) {
   const file = selfFile();
-  let r;
-  try { r = await fetch(`${ctx.url}/cli/mosaic.mjs`, { headers: { 'x-mosaic-client': `mosaic-cli/${VERSION}`, 'user-agent': `mosaic-cli/${VERSION}` } }); }
-  catch (e) { throw new Fail(`can't reach ${ctx.url}: ${e.cause?.code || e.cause?.message || e.message}`); }
+  // Updates come only from Mosaic itself, over https, and only signed: never from --url or MOSAIC_URL.
+  if (ctx.url !== UPDATE_URL) throw new Fail(`updates come only from ${UPDATE_URL}; this mosaic talks to ${ctx.url}, so nothing was changed`);
+  const headers = { 'x-mosaic-client': `mosaic-cli/${VERSION}`, 'user-agent': `mosaic-cli/${VERSION}` };
+  let r, sr;
+  try { [r, sr] = await Promise.all([fetch(`${UPDATE_URL}/cli/mosaic.mjs`, { headers }), fetch(`${UPDATE_URL}/cli/mosaic.mjs.sig`, { headers })]); }
+  catch (e) { throw new Fail(`can't reach ${UPDATE_URL}: ${e.cause?.code || e.cause?.message || e.message}`); }
   const text = r.ok ? await r.text() : '';
   const latest = /^const VERSION = '(\d+\.\d+\.\d+)';$/m.exec(text)?.[1];
-  if (!r.ok || !text.startsWith('#!/usr/bin/env node') || !latest) throw new Fail(`${ctx.url}/cli/mosaic.mjs is not the mosaic command line (${r.status}); nothing was changed`);
+  if (!r.ok || !text.startsWith('#!/usr/bin/env node') || !latest) throw new Fail(`${UPDATE_URL}/cli/mosaic.mjs is not the mosaic command line (${r.status}); nothing was changed`);
   if (!newer(latest, VERSION)) return { updated: false, latest };
+  let sig = null;
+  try { sig = sr.ok ? await sr.json() : null; } catch { /* not JSON */ }
+  const statement = canon({ sha256: sha256(text), version: latest, what: 'mosaic.cli' });
+  if (!(sig && UPDATE_KEYS.includes(sig.public_key) && sig.statement === statement && sigOk(sig.public_key, statement, sig.sig)))
+    throw new Fail(`mosaic ${latest} is not signed by a key this mosaic trusts; nothing was changed`);
   // The new file goes beside the old one, is checked, and then takes its place in one step.
   const tmp = join(dirname(file), `.mosaic-${process.pid}.mjs`);
   try {

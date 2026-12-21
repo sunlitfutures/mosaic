@@ -640,6 +640,13 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
   }
   if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, 'text/plain', 'GET only');
   if (url.pathname === '/cli/mosaic.mjs') return send(res, 200, 'text/javascript; charset=utf-8', cliFile);
+  // The command line's signature, by Mosaic's stamp key (src/stamps.ts): the CLI installs an update only when it checks.
+  if (url.pathname === '/cli/mosaic.mjs.sig') {
+    const s = stamps.currentSigner();
+    if (!s) return send(res, 503, 'application/json', JSON.stringify({ error: 'no stamp key, so the command line is not signed' }));
+    const statement = stamps.cliStatement(createHash('sha256').update(cliFile).digest('hex'), CLI_VERSION);
+    return send(res, 200, 'application/json', JSON.stringify({ key: s.id, public_key: s.publicKey, statement, sig: stamps.signText(s, statement) }));
+  }
   if (url.pathname === '/install') return send(res, 200, 'text/plain; charset=utf-8', installSh.replaceAll('__ORIGIN__', originOf(req)));
   const f = files.get(url.pathname === '/' ? '/index.html' : url.pathname) ?? (url.pathname.includes('.') ? undefined : files.get('/index.html'));
   if (!f) return files.size || url.pathname.includes('.') ? send(res, 404, 'text/plain', 'not found') : send(res, 503, 'text/plain', 'The page is not built: run npm run web');

@@ -20,6 +20,7 @@ process.env.MOSAIC_DIRECT_MERGE = '1';
 let t: TestDb;
 let srv: { base: string; stop: () => Promise<void> };
 let home = '';
+let updateKey = ''; // the test server's throwaway stamp key, which signs its command line
 let veeKey = '', unoKey = '', adminKey = '';
 let lawId = '', euId = '', usId = '';
 const CLI = join(process.cwd(), 'cli/mosaic.mjs');
@@ -30,6 +31,7 @@ const sha = (b: Buffer | string) => createHash('sha256').update(b).digest('hex')
 before(async () => {
   t = await startDb();
   srv = await startServer(t.url);
+  updateKey = ((await (await fetch(`${srv.base}/api/stamps/key`)).json()) as { current: { public_key: string } }).current.public_key;
   home = mkdtempSync(join(tmpdir(), 'mosaic-cliux-'));
   const w = await land(t.db, admin, 'Start places and laws', [
     { op: 'type_add', name: 'places', description: 'A country, state or other place that makes its own laws', fields: [
@@ -70,7 +72,7 @@ type Run = { code: number; stdout: string; stderr: string };
 function mosaic(args: string[], opts: { key?: string; cli?: string; home?: string; env?: Record<string, string> } = {}): Promise<Run> {
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) if (v !== undefined && !k.startsWith('MOSAIC_') && k !== 'XDG_CONFIG_HOME' && k !== 'NO_COLOR') env[k] = v;
-  Object.assign(env, { HOME: opts.home ?? home, MOSAIC_URL: srv.base, MOSAIC_NO_UPDATE_CHECK: '1' }, opts.key ? { MOSAIC_KEY: opts.key } : {}, opts.env ?? {});
+  Object.assign(env, { HOME: opts.home ?? home, MOSAIC_URL: srv.base, MOSAIC_NO_UPDATE_CHECK: '1', MOSAIC_TEST_UPDATE_URL: srv.base, MOSAIC_TEST_UPDATE_KEY: updateKey }, opts.key ? { MOSAIC_KEY: opts.key } : {}, opts.env ?? {});
   for (const [k, v] of Object.entries(env)) if (v === '') delete env[k];
   return new Promise((ok) => {
     const p = spawn(process.execPath, [opts.cli ?? CLI, ...args], { env, cwd: home });
@@ -292,6 +294,13 @@ test('update: replaces the installed file with the current one, and says old -> 
   assert.equal(again.stdout, `mosaic ${VERSION} is the newest; nothing to do.\n`);
   const fromRepo = await mosaic(['update']);
   assert.match(fromRepo.stderr, /runs from a copy of the repository .*; update it with git pull/);
+  // Only signed, and only from where updates come.
+  writeFileSync(old, readFileSync(CLI, 'utf8').replace(`const VERSION = '${VERSION}';`, "const VERSION = '0.0.1';"), { mode: 0o755 });
+  const unsigned = await mosaic(['update'], { cli: old, env: { MOSAIC_TEST_UPDATE_KEY: '3Bnue1jGlFtasxwHulJtpUWmnnPs9+0tOYmq7g9Lqy0=' } });
+  assert.match(unsigned.stderr, /is not signed by a key this mosaic trusts; nothing was changed/);
+  const elsewhere = await mosaic(['update'], { cli: old, env: { MOSAIC_URL: 'http://127.0.0.1:9' } });
+  assert.match(elsewhere.stderr, /updates come only from .*; this mosaic talks to http:\/\/127\.0\.0\.1:9, so nothing was changed/);
+  assert.equal(execFileSync(process.execPath, [old, '--version'], { encoding: 'utf8' }).trim(), '0.0.1');
 });
 
 test('a newer version is noticed once a day and installed by itself, on stderr, never with --json', async () => {

@@ -53,6 +53,12 @@ export function verifyText(publicKey: string, text: string, sig: string): boolea
 
 let signer: Signer | null = null;
 
+/** The key this server signs with now, or null. */
+export const currentSigner = () => signer;
+
+/** What a signature on the command line covers: its exact bytes, by hash, and its version. */
+export const cliStatement = (sha256: string, version: string) => canon({ sha256, version, what: 'mosaic.cli' });
+
 /** Use this key from now on, and publish it if it is new. */
 export async function useKey(q: Q, s: Signer | null) {
   signer = s;
