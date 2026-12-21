@@ -57,6 +57,8 @@ export async function signup(p: pg.Pool, input: SignupIn, opts: { admin?: boolea
   }
   checkNew(input.username, name, input.password);
   const username = String(input.username).trim().toLowerCase();
+  // An email someone has proven is theirs; one nobody has proven yet claims nothing (sql/17-verified-email-claims.sql).
+  if (email && (await p.query('SELECT 1 FROM acct.accounts WHERE lower(email) = lower($1) AND email_verified_at IS NOT NULL', [email])).rowCount) throw new MosaicError(409, EMAIL_TAKEN);
   const c = await p.connect();
   try {
     await c.query('BEGIN');
@@ -69,7 +71,7 @@ export async function signup(p: pg.Pool, input: SignupIn, opts: { admin?: boolea
     return a;
   } catch (e) {
     await c.query('ROLLBACK').catch(() => {});
-    if ((e as { code?: string }).code === '23505') throw new MosaicError(409, (e as { constraint?: string }).constraint === 'accounts_email' ? EMAIL_TAKEN : `the username "${username}" is taken`);
+    if ((e as { code?: string }).code === '23505') throw new MosaicError(409, (e as { constraint?: string }).constraint === 'accounts_email_verified' ? EMAIL_TAKEN : `the username "${username}" is taken`);
     throw e;
   } finally {
     c.release();
@@ -141,7 +143,7 @@ export async function updateProfile(p: pg.Pool, account: string, input: SignupIn
   if (input.email !== undefined && !asked) throw bad(EMAIL_NEEDED);
   const email_new = asked === undefined ? now.email_new : asked === now.email ? null : asked;
   if (email_new && email_new !== now.email_new) {
-    const taken = await p.query('SELECT 1 FROM acct.accounts WHERE lower(email) = lower($1) AND id <> $2', [email_new, account]);
+    const taken = await p.query('SELECT 1 FROM acct.accounts WHERE lower(email) = lower($1) AND id <> $2 AND email_verified_at IS NOT NULL', [email_new, account]);
     if (taken.rowCount) throw new MosaicError(409, EMAIL_TAKEN);
   }
   const photo = input.photo !== undefined ? parsePhoto(input.photo) : null;

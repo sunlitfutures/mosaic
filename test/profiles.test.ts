@@ -30,6 +30,8 @@ test('sign-up needs a first and last name, a photo and an email, and no phone nu
 });
 
 test('an email belongs to one account, whatever its case, and can change but not go', async () => {
+  // Only a proven email is taken (sql/17-verified-email-claims.sql).
+  await t.admin.query("UPDATE acct.accounts SET email_verified_at = now() WHERE username = 'ada'");
   await assert.rejects(signup(t.db, { ...base, username: 'ada2', email: 'ADA@example.COM' }, { profile: true }), (e: unknown) => e instanceof MosaicError && e.status === 409 && /already used/.test(e.message));
   const b = await signup(t.db, { ...base, username: 'ben', first_name: 'Ben', email: 'ben@example.com' }, { profile: true });
   // A new email waits for its code (test/email.test.ts); the old one stays until then.

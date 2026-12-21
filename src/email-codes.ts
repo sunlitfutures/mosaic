@@ -115,6 +115,11 @@ export async function checkCode(p: pg.Pool, account: string, purpose: Purpose, i
     }
     await c.query('UPDATE acct.email_codes SET used_at = now() WHERE id = $1', [x.id]);
     // Either way the code proves the address it was sent to. A sign-in code leaves a new email that is waiting alone.
+    // Proven here, so no other account may still name it: an unproven claim on the same address ends now.
+    if (purpose === 'verify' || !a.email_verified_at) {
+      await c.query('UPDATE acct.accounts SET email = NULL WHERE lower(email) = lower($1) AND id <> $2 AND email_verified_at IS NULL', [x.email, account]);
+      await c.query('UPDATE acct.accounts SET email_new = NULL WHERE lower(email_new) = lower($1) AND id <> $2', [x.email, account]);
+    }
     if (purpose === 'verify') await c.query('UPDATE acct.accounts SET email = $2, email_new = NULL, email_verified_at = now() WHERE id = $1', [account, x.email]);
     else if (!a.email_verified_at) await c.query('UPDATE acct.accounts SET email_verified_at = now() WHERE id = $1', [account]);
     await c.query('COMMIT');
@@ -126,8 +131,8 @@ export async function checkCode(p: pg.Pool, account: string, purpose: Purpose, i
   } finally { c.release(); }
 }
 
-/** The account with this email, if any. */
+/** The account that has proven this email, if any. An address nobody has proven signs in to nothing. */
 export async function accountByEmail(p: pg.Pool, email: string): Promise<string | null> {
-  const r = await p.query<{ id: string }>('SELECT id FROM acct.accounts WHERE lower(email) = lower($1)', [email]);
+  const r = await p.query<{ id: string }>('SELECT id FROM acct.accounts WHERE lower(email) = lower($1) AND email_verified_at IS NOT NULL', [email]);
   return r.rows[0]?.id ?? null;
 }

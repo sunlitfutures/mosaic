@@ -133,7 +133,8 @@ test('a new email waits for its code, and the old one stays until then', async (
   const box = inbox();
   await sendCode(t.db, box.mail, eve.id, 'verify');
   await checkCode(t.db, eve.id, 'verify', box.code());
-  await person1('fay');
+  const fay = await person1('fay');
+  await t.admin.query('UPDATE acct.accounts SET email_verified_at = now() WHERE id = $1', [fay.id]);
   await refused(updateProfile(t.db, eve.id, { email: 'FAY@example.com' }), 409, /already used/);
 
   let pr = await updateProfile(t.db, eve.id, { email: 'Eve.New@Example.com' });
@@ -240,6 +241,7 @@ test('over the API: sign up, get the code, verify, then a vouch; refused before'
 
 test('over the API: sign in with an emailed code; an unknown email answers the same; limits per address', async () => {
   const jo = await person1('jo');
+  await t.admin.query('UPDATE acct.accounts SET email_verified_at = now() WHERE id = $1', [jo.id]);
   const b: Client = { cookie: '', ip: '203.0.113.10' };
   const asked = await call(srv.base, b, 'signin/code', { email: 'JO@example.com' });
   assert.deepEqual([asked.status, asked.out], [200, { to: 'jo@example.com', expires_in: 900 }]);
@@ -269,4 +271,19 @@ test('over the API: sign in with an emailed code; an unknown email answers the s
   assert.deepEqual(rows.map((r) => r.detail.by), ['code', 'password']);
   const sends = (await t.db.query<{ account: string | null; detail: any }>("SELECT account, detail FROM ev.events WHERE kind = 'code_send' AND path = '/api/signin/code' AND status = 200")).rows;
   assert.deepEqual(sends.map((r) => [r.account, r.detail.purpose]), [[null, 'signin'], [null, 'signin']], 'asking names no account');
+});
+
+test('an email nobody has proven claims nothing: it signs in to nothing, and the first to prove it keeps it', async () => {
+  // Someone signs up with another person's address and never proves it.
+  const mallory = await signup(t.db, { username: 'mal', first_name: 'Mal', last_name: 'Example', password: 'correct horse', photo: jpeg, email: 'kim@example.com' }, { profile: true });
+  const b: Client = { cookie: '', ip: '203.0.113.30' };
+  const asked = await call(srv.base, b, 'signin/code', { email: 'kim@example.com' });
+  assert.deepEqual([asked.status, asked.out], [200, { to: 'kim@example.com', expires_in: 900 }], 'answers the same as an unknown email');
+  // The real owner can still sign up with it, and proving it takes it from the other account.
+  const kim = await person1('kim');
+  const box = inbox();
+  await sendCode(t.db, box.mail, kim.id, 'verify');
+  await checkCode(t.db, kim.id, 'verify', box.code());
+  assert.deepEqual([(await profile(t.db, kim.id)).email_verified, (await profile(t.db, mallory.id)).email], [true, null]);
+  await refused(signup(t.db, { username: 'mal2', first_name: 'Mal', last_name: 'Example', password: 'correct horse', photo: jpeg, email: 'KIM@example.com' }, { profile: true }), 409, /already used/);
 });
