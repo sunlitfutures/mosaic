@@ -45,7 +45,7 @@ export function Layout({ children }: { children: ReactNode }) {
       <span>This page changed.</span><Button size="sm" variant="outline" onClick={refreshFromBar}>Refresh</Button>
     </div> : null}
     <main className="mx-auto max-w-5xl px-4 py-8 sm:px-6">{children}</main>
-    <footer className="text-muted-foreground mx-auto max-w-5xl px-4 pb-8 text-xs sm:px-6"><div className="border-t pt-6">Mosaic is an open record. Its data is in the public domain (CC0); its code is Apache 2.0.</div></footer>
+    <footer className="text-muted-foreground mx-auto max-w-5xl px-4 pb-8 text-xs sm:px-6"><div className="border-t pt-6">Mosaic is an open record. Its data is in the public domain (CC0); its code is Apache 2.0. <a href="https://sunlitfutures.com/privacy/" className="underline underline-offset-2">Privacy</a></div></footer>
     {mode === 'preview' ? <footer className="text-muted-foreground mx-auto max-w-5xl px-4 pb-8 text-xs sm:px-6">Preview with example data. It will be reset before Mosaic opens.</footer> : null}
   </div>;
 }
